@@ -18,7 +18,7 @@
   {% endif %}
   {% for r in y.rules %}
   <div class="page-section-title">{{ r.name }} <span class="muted">({{ r.size }}B)</span>
-    <a href="/packs/{{ pack.sha }}/yara/{{ r.name }}?download=1"
+    <a href="/packs/{{ pack.sha }}/yara/{{ r.name }}?download=1{% if pack.mode %}&mode={{ pack.mode }}{% endif %}"
        style="font-size:var(--tx-xs)" class="btn ghost">download</a></div>
   <pre>{{ r.head }}{% if r.size > 1500 %}…(truncated){% endif %}</pre>
   {% endfor %}

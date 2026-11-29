@@ -98,7 +98,8 @@
       {% endfor %}
       </tbody></table></div>
     <p class="muted" style="font-size:var(--tx-xs)">
-      rows total {{ dy.procmon.rows_total }} · sample rows {{ dy.procmon.rows_sample }}</p>
+      rows scanned {{ dy.procmon.rows_total if dy.procmon.rows_total is not none else '—' }} ·
+      process spawns {{ dy.procmon.rows_sample if dy.procmon.rows_sample is not none else '—' }}</p>
     {% if dy.procmon.process_creates %}
     <p class="muted" style="font-size:var(--tx-xs); margin-bottom:2px">process creates:</p>
     {% for name, count in dy.procmon.process_creates %}<div class="mono">{{ name }} ×{{ count }}</div>{% endfor %}
@@ -178,7 +179,7 @@
       {% endif %}
       {% if dy.windbg.ok %}
       <a class="btn ghost" style="margin-left:8px; padding:2px 10px; font-size:var(--tx-xs)"
-         href="/packs/{{ pack.sha }}/dynamic/windbg_analysis.json?download=1">download JSON</a>
+         href="/packs/{{ pack.sha }}/dynamic/windbg_analysis.json?download=1{% if pack.mode %}&mode={{ pack.mode }}{% endif %}">download JSON</a>
       {% endif %}
     </p>
     {% if dy.windbg.highlights %}
@@ -237,7 +238,7 @@
       <tr><td class="mono">{{ a.name }}</td>
           <td class="mono">{{ a.size }}</td>
           <td><a class="btn ghost" style="padding:2px 10px; font-size:var(--tx-xs)"
-                 href="/packs/{{ pack.sha }}/dynamic/{{ a.name }}?download=1">download</a></td></tr>
+                 href="/packs/{{ pack.sha }}/dynamic/{{ a.name }}?download=1{% if pack.mode %}&mode={{ pack.mode }}{% endif %}">download</a></td></tr>
       {% endfor %}
       </tbody></table></div>
     {% endif %}

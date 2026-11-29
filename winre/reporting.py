@@ -595,7 +595,10 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
         set_evidence("findings.json#$.findings.dynamic",
                      "dynamic/STAGE.json#$.detonation_ran")
     elif phase == "static+dynamic-incomplete":
-        set_evidence("dynamic/STAGE.json#$.detonation_ran",
+        set_evidence("META.json#$.mode",
+                     "META.json#$.pack_mode",
+                     "dynamic/STAGE.json#$.stage",
+                     "dynamic/STAGE.json#$.detonation_ran",
                      "dynamic/STAGE.json#$.skipped",
                      "findings.json#$.findings.dynamic")
     elif phase == "static+debugger":
@@ -711,8 +714,7 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
     ida = ev.get("ida") or {}
     if ida.get("func_count") is not None:
         set_evidence("quick/quick.json#$.evidence.ida.func_count",
-                     "quick/quick.json#$.evidence.ida",
-                     *(history_refs_by_tool.get("ida_query") or []))
+                     "quick/quick.json#$.evidence.ida")
         A(f"- IDA: {ida.get('func_count')} functions (.i64 created at quick stage)")
     sink_scan = ev.get("sink_sites") or {}
     if isinstance(sink_scan, dict):
@@ -855,15 +857,22 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
     xs = ev.get("xor_string_search")
     if isinstance(xs, dict) and xs:
         A("### XOR-encoded strings (brute force)")
-        xor_refs = ["quick/quick.json#$.evidence.xor_string_search"]
-        xor_refs.extend(history_refs_by_tool.get("xor_string_search") or [])
-        set_evidence(*xor_refs)
-        for c in (xs.get("candidates") or [])[:10]:
+        xor_hist_refs = history_refs_by_tool.get("xor_string_search") or []
+        xor_refs = ["quick/quick.json#$.evidence.xor_string_search", *xor_hist_refs]
+        for idx, c in enumerate((xs.get("candidates") or [])[:10]):
+            c_refs = [f"quick/quick.json#$.evidence.xor_string_search.candidates[{idx}]"]
+            c_refs.extend(f"{href}.candidates[{idx}]" for href in xor_hist_refs)
+            set_evidence(*c_refs, *xor_refs)
+            s_val = str(c.get("string"))[:100]
+            fence = "``" if "`" in s_val else "`"
+            pad = " " if "`" in s_val and (s_val.startswith("`") or s_val.endswith("`")) else ""
             A(f"- [{c.get('mode')} key={c.get('key')}] offset {c.get('offset')}: "
-              f"`{str(c.get('string'))[:100]}`")
+              f"{fence}{pad}{s_val}{pad}{fence}")
         if xs.get("ok") is True and not xs.get("candidates"):
+            set_evidence(*xor_refs)
             A("- Search completed; candidate count: 0.")
         elif xs.get("ok") is not True:
+            set_evidence(*xor_refs)
             A(f"- Search did not complete: {xs.get('error') or xs.get('skipped') or 'status unavailable'}.")
         A("")
     sig = ev.get("signature_match")
@@ -1491,8 +1500,9 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
             if mem.get("dumps"):
                 set_evidence("findings.json#$.findings.memory",
                              "artifact-manifest.json#$.coverage.memory")
-                A(f"  - memory: {mem['dumps']} dumps, "
-                  f"{mem.get('bytes', 0) / 1e6:.0f} MB")
+                raw_bytes = int(mem.get("bytes") or 0)
+                A(f"  - memory: {mem['dumps']} dumps, {raw_bytes} bytes "
+                  f"({raw_bytes / 1e6:.1f} MB / {raw_bytes / 1048576:.1f} MiB)")
             lim = dvi.get("limitations") or []
             if lim:
                 lim_cov_refs = [

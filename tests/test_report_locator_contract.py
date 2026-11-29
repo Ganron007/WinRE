@@ -1090,3 +1090,44 @@ def test_behavior_context_and_oversized_capture_keep_leaf_locators(tmp_path):
     assert "quick/quick.json#$.evidence.strings_tool.strings[6]" in refs
     assert "quick/quick.json#$.evidence.strings_tool.strings[7]" in refs
     assert "dynamic/network_intel.json#$.captures[0].dns_queries" in refs
+
+
+def test_incomplete_dynamic_phase_still_cites_pack_mode(tmp_path):
+    """When dynamic detonation failed before writing dynamic/META.json
+    (detonation_ran=None), the '- **Phase:** dynamic' claim must still cite
+    META.json#$.mode so claim review never marks it insufficient."""
+    pack_root = _pack(tmp_path)
+    (pack_root / "META.json").write_text(json.dumps({
+        "sha256": SHA, "mode": "dynamic", "pack_mode": "dynamic",
+        "run_id": "b" * 32, "status": "completed",
+    }), encoding="utf-8")
+    (pack_root / "dynamic").mkdir(parents=True, exist_ok=True)
+    (pack_root / "dynamic" / "STAGE.json").write_text(json.dumps({
+        "stage": "dynamic", "ok": False, "detonation_ran": None,
+        "error": "ssh disconnect",
+    }), encoding="utf-8")
+    reporting.build_report_v3(pack_root, review_claims=False)
+    manifest = json.loads(
+        (pack_root / "report" / "evidence-locators.json").read_text(encoding="utf-8"))
+    phase_claims = [c for c in manifest["claims"] if "**Phase:**" in c["text"]]
+    assert phase_claims
+    locs = {manifest["locators"][lid]["reference"] for lid in phase_claims[0]["locators"]}
+    assert "META.json#$.mode" in locs
+
+
+def test_memory_coverage_claim_includes_exact_raw_bytes(tmp_path):
+    """Memory coverage claims include raw byte count alongside MB/MiB so binary
+    vs decimal rounding never triggers a claim-review contradiction."""
+    pack_root = _pack(tmp_path)
+    (pack_root / "dynamic").mkdir(parents=True, exist_ok=True)
+    (pack_root / "dynamic" / "STAGE.json").write_text(json.dumps({"detonation_ran": True}), encoding="utf-8")
+    (pack_root / "dynamic" / "META.json").write_text(json.dumps({"detonation_ran": True, "sample_pid": 123}), encoding="utf-8")
+    (pack_root / "findings.json").write_text(json.dumps({
+        "schema": "winre-findings/v1", "mode": "dynamic", "sha256": SHA, "ok": True,
+        "findings": {"memory": {"dumps": 2, "bytes": 128665914}},
+    }), encoding="utf-8")
+    reporting.build_report_v3(pack_root, review_claims=False)
+    md = (pack_root / "report" / "REPORT-TECHNICAL-v3.md").read_text(encoding="utf-8")
+    assert "128665914 bytes" in md
+    assert "128.7 MB" in md
+    assert "122.7 MiB" in md

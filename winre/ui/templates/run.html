@@ -11,6 +11,7 @@
   <div class="board" style="max-width:820px">
     <div class="board-head">
       <span class="dot live"></span><h3>Run in progress</h3>
+      <span class="badge flat" id="runModeBadge" style="margin-left:8px">{{ mode or '' }}</span>
       <span class="badge warn" style="margin-left:auto">live</span>
     </div>
     <div class="board-body">
@@ -31,6 +32,7 @@
     const escapeHtml = x => String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     let autoScroll = true;
     let logFilter = '';
+    let lastLogLines = [];
 
     function timeline(s) {
       const t = s.stage_timings || {};
@@ -50,14 +52,15 @@
     }
 
     document.getElementById('logfilter').addEventListener('input', e => {
-      logFilter = e.target.value; renderLog();
+      logFilter = e.target.value; renderLog(lastLogLines);
     });
     document.getElementById('autoscroll').addEventListener('change', e => {
-      autoScroll = e.target.checked; renderLog();
+      autoScroll = e.target.checked; renderLog(lastLogLines);
     });
 
     function renderLog(lines) {
-      const shown = (lines || []).filter(l => !logFilter ||
+      if (lines !== undefined) lastLogLines = lines || [];
+      const shown = lastLogLines.filter(l => !logFilter ||
         l.toLowerCase().includes(logFilter.toLowerCase()));
       const pre = document.getElementById('logpre');
       pre.textContent = shown.length ? shown.join('\n') : 'waiting for output…';
@@ -67,6 +70,8 @@
     const t = setInterval(async () => {
       const r = await fetch('/run/status');
       const s = await r.json();
+      const mb = document.getElementById('runModeBadge');
+      if (mb && s.mode) mb.textContent = s.mode;
       document.getElementById('timeline').innerHTML = timeline(s);
       const lr = await fetch('/api/run/log?n=60');
       const lj = await lr.json();
@@ -77,11 +82,19 @@
         const last = s.last || {};
         const el = document.getElementById('timeline');
         const esc = escapeHtml;
+        const m = last.mode || s.mode || 'agentic';
         if (last.ok) {
+          const packHref = last.sha
+            ? `/packs/${encodeURIComponent(last.sha)}?mode=${encodeURIComponent(m)}`
+            : '/packs';
           el.innerHTML = timeline(s) +
-            `<p style="margin-top:10px"><span class="badge up">complete</span>
+            `<p style="margin-top:10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap">
+             <span class="badge up">complete</span>
+             <span class="badge flat">${esc(m)}</span>
              <span class="mono">${esc(last.sha ? last.sha.slice(0,16)+'…' : '')}</span>
-             truly_green = <b>${last.audit ? esc(String(last.audit.truly_green)) : '?'}</b></p>
+             truly_green = <b>${last.audit ? esc(String(last.audit.truly_green)) : '?'}</b>
+             <a class="btn" style="margin-left:auto; padding:3px 12px; font-size:var(--tx-xs)"
+                href="${packHref}">Open case pack →</a></p>
              <pre>${esc(JSON.stringify(last, null, 2))}</pre>`;
         } else {
           el.innerHTML = timeline(s) +
@@ -143,17 +156,17 @@
           {% set llm_ok = health and health.llm %}
           <label class="check"><input type="checkbox" name="dry_llm" id="dryChk" {% if not llm_ok %}checked{% endif %}>
             dry-LLM — no LLM call (deep stays deterministic)
-            {%- if not llm_ok %} <span class="muted" style="font-size:var(--tx-xs)">(LLM not reachable — see Settings)</span>{% endif %}</label>
+            <span class="muted" id="llmOffNote" style="font-size:var(--tx-xs)" {% if llm_ok %}hidden{% endif %}>(LLM not reachable — see Settings)</span></label>
           <label class="check"><input type="checkbox" name="agentic_dbg" id="dbgChk">
             <span style="color:var(--warn)">Agentic debugging</span>
-            <span class="muted" style="font-size:var(--tx-xs)">(deep agent gets bounded debugger tools — x64dbg OEP/dump/decrypt + WinDbg dump analysis; no detonation)</span></label>
+            <span class="muted" style="font-size:var(--tx-xs)">(deep agent gets bounded debugger tools — x64dbg OEP/dump/decrypt + WinDbg dump analysis; exclusive with dynamic)</span></label>
           <label class="check"><input type="checkbox" id="dynChk" name="dynamic">
             <span style="color:var(--warn)">Enable dynamic detonation</span>
-            <span class="muted" style="font-size:var(--tx-xs)">(opt-in, last phase)</span></label>
+            <span class="muted" style="font-size:var(--tx-xs)">(opt-in, last phase; exclusive with agentic_dbg)</span></label>
           <label class="check" id="pesLbl" style="margin-left:26px" hidden>
-            <input type="checkbox" name="pesieve"> also run pe-sieve mid-detonation</label>
+            <input type="checkbox" name="pesieve" id="pesChk"> also run pe-sieve mid-detonation</label>
           <label class="check" id="adaptLbl" style="margin-left:26px" hidden>
-            <input type="checkbox" name="adaptive">
+            <input type="checkbox" name="adaptive" id="adaptChk">
             <span style="color:var(--warn)">Adaptive window</span>
             <span class="muted" style="font-size:var(--tx-xs)">— stop the trace after</span>
             <input name="idle_stop_seconds" type="number" value="0" min="0" max="120"
@@ -162,7 +175,8 @@
         </div>
 
         <p style="font-size:var(--tx-sm); margin:8px 0 0">
-          deep mode: <span class="badge flat" id="deepMode">deterministic</span>
+          deep mode: <span class="badge flat" id="deepMode">langgraph</span>
+          &nbsp;&nbsp;pack section: <span class="badge flat" id="packSection">agentic/</span>
         </p>
 
         <div id="dynWarn" class="notice warn" hidden>
@@ -183,10 +197,10 @@
   </div>
 
   <p style="font-size:var(--tx-sm); color:var(--tx-2); margin:6px 0 0">
-    <span class="badge flat">static</span>
-    intake → quick → deep (LangGraph agent) → yara → report → audit
-    &nbsp;&nbsp;<span class="badge warn">+agentic_dbg</span> agent gets x64dbg + WinDbg dump tools (debug, no detonation)
-    &nbsp;&nbsp;<span class="badge warn">+dynamic</span> detonation, segregated last phase
+    <span class="badge flat">static</span> checklist (<code>static/</code>) ·
+    <span class="badge up">agentic</span> LangGraph (<code>agentic/</code>) ·
+    <span class="badge warn">+agentic_dbg</span> x64dbg + WinDbg (<code>dbg/</code>) ·
+    <span class="badge warn">+dynamic</span> segregated detonation (<code>dynamic/</code>)
   </p>
 
   <script>
@@ -194,40 +208,81 @@
     const warn = document.getElementById('dynWarn');
     const pes = document.getElementById('pesLbl');
     const adapt = document.getElementById('adaptLbl');
+    const pesChk = document.getElementById('pesChk');
+    const adaptChk = document.getElementById('adaptChk');
     const dbg = document.getElementById('dbgChk');
     const dry = document.getElementById('dryChk');
+    const llmOffNote = document.getElementById('llmOffNote');
     const mode = document.getElementById('deepMode');
+    const packSec = document.getElementById('packSection');
     const modeRadios = document.querySelectorAll('input[name="mode"]');
+    let gateBlocked = false;
+    let dryTouched = false;
+    if (dry) dry.addEventListener('change', () => { dryTouched = true; });
+    document.addEventListener('winre:health', (ev) => {
+      const h = ev.detail || {};
+      if (llmOffNote) llmOffNote.hidden = !!h.llm;
+      if (dry && !dryTouched && selMode() !== 'static') {
+        dry.checked = !h.llm;
+        refreshMode();
+      }
+    });
+
     function selMode() {
       for (const r of modeRadios) if (r.checked) return r.value;
       return 'agentic';
     }
+    function hideDynamicExtras() {
+      warn.hidden = true;
+      pes.hidden = true;
+      adapt.hidden = true;
+      if (pesChk) pesChk.checked = false;
+      if (adaptChk) adaptChk.checked = false;
+    }
     function refreshMode() {
-      // deep engine preview: static mode => fixed checklist; agentic => dry/dry+dbg
+      // 4-mode UX parity with resolve_pack_mode():
+      // static => static_deterministic (no dry/dbg/dynamic);
+      // agentic => LangGraph with optional dbg OR dynamic (mutually exclusive).
       const m = selMode();
-      let txt, cls;
+      let txt, cls, sec;
       if (m === 'static') {
-        txt = 'static_deterministic'; cls = 'flat';
-        dry.disabled = dbg.disabled = true;
+        txt = 'static_deterministic'; cls = 'flat'; sec = 'static/';
+        dry.checked = false; dbg.checked = false; chk.checked = false;
+        dry.disabled = dbg.disabled = chk.disabled = true;
+        hideDynamicExtras();
       } else {
-        dry.disabled = dbg.disabled = false;
+        dry.disabled = false;
+        if (dbg.checked && chk.checked) chk.checked = false;
+        dbg.disabled = gateBlocked || chk.checked;
+        chk.disabled = gateBlocked || dbg.checked;
+        if (!chk.checked) {
+          hideDynamicExtras();
+        } else {
+          warn.hidden = false;
+          pes.hidden = false;
+          adapt.hidden = false;
+        }
         if (dry.checked) { txt = 'deterministic'; cls = 'flat'; }
         else if (dbg.checked) { txt = 'langgraph+dbg'; cls = 'warn'; }
         else { txt = 'langgraph'; cls = 'up'; }
+        sec = dbg.checked ? 'dbg/' : (chk.checked ? 'dynamic/' : 'agentic/');
       }
       mode.textContent = txt;
       mode.className = 'badge ' + cls;
+      if (packSec) {
+        packSec.textContent = sec;
+        packSec.className = 'badge ' + (sec === 'dbg/' || sec === 'dynamic/' ? 'warn' : (sec === 'agentic/' ? 'up' : 'flat'));
+      }
     }
     for (const r of modeRadios) r.addEventListener('change', refreshMode);
     chk.addEventListener('change', () => {
-      warn.hidden = !chk.checked;
-      pes.hidden = !chk.checked;
-      adapt.hidden = !chk.checked;
-      // uncheck the dynamic-only options with their label (2026-11-07 review
-      // F9: the boxes kept their state hidden and pesieve was read anyway)
-      if (!chk.checked) { pes.checked = false; adapt.checked = false; }
+      if (chk.checked) dbg.checked = false;
+      refreshMode();
     });
-    dbg.addEventListener('change', refreshMode);
+    dbg.addEventListener('change', () => {
+      if (dbg.checked) chk.checked = false;
+      refreshMode();
+    });
     dry.addEventListener('change', refreshMode);
     refreshMode();
 
@@ -267,24 +322,18 @@
           `${st.ts ? ' <span class=muted>(' + st.ts + ')</span>' : ''}` +
           ` · hypervisor (report-only) <b>${g.hypervisor ? g.hypervisor.hypervisor + ' / ' + g.hypervisor.snapshot : 'not configured'}</b>` +
           `<br><span class=muted>${g.reason || ''}</span>`;
-        // Restoring is operator-owned; hypervisor configuration never changes
-        // whether the control-plane attestation buttons are available.
         actEl.style.display = (g.mode !== 'off') ? 'flex' : 'none';
-        // enforce (default) locks the detonation checkbox while blocked;
-        // observe is the explicit benign-test override and never blocks.
-        // The gate blocks EVERY mode (the driver refuses before any stage),
-        // so the Run button itself is disabled too (2026-11-07 review F5).
+        gateBlocked = !!(enforce && g.blocked);
         const runBtn = document.getElementById('runBtn');
         const runNote = document.getElementById('runBlockNote');
-        if (chk) {
-          chk.disabled = enforce && g.blocked;
-          chk.title = (enforce && g.blocked) ? 'gate blocked — restore/attest first' : '';
-        }
+        if (chk) chk.title = gateBlocked ? 'gate blocked — restore/attest first' : '';
+        if (dbg) dbg.title = gateBlocked ? 'gate blocked — restore/attest first' : '';
+        refreshMode();
         if (runBtn) {
-          runBtn.disabled = enforce && g.blocked;
-          runBtn.title = (enforce && g.blocked) ? 'gate blocked — restore/attest first' : '';
+          runBtn.disabled = gateBlocked;
+          runBtn.title = gateBlocked ? 'gate blocked — restore/attest first' : '';
         }
-        if (runNote) runNote.hidden = !(enforce && g.blocked);
+        if (runNote) runNote.hidden = !gateBlocked;
       } catch (e) { /* keep probing text */ }
     }
     gateRefresh();

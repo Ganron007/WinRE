@@ -284,6 +284,7 @@ input:focus { outline: none; border-color: var(--accent-dim); }
 .check { display: flex; align-items: center; gap: 8px; margin: var(--sp-3) 0 0;
          font-size: var(--tx-sm); color: var(--tx-0); cursor: pointer; text-transform: none;
          letter-spacing: 0; font-weight: 450; }
+.check[hidden], [hidden] { display: none !important; }
 .check input { accent-color: var(--accent); }
 
 /* notices */

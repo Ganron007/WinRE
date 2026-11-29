@@ -100,9 +100,11 @@
       if (pill) {
         pill.classList.remove('up', 'down');
         pill.classList.add(h.ssh ? 'up' : 'down');
+        pill.dataset.tip = h.ssh ? 'FlareVM reachable' : 'FlareVM unreachable';
         const txt = document.getElementById('pill-flare-text');
         if (txt) txt.textContent = h.ssh ? 'Flare' : 'DOWN';
       }
+      document.dispatchEvent(new CustomEvent('winre:health', {detail: h}));
       document.querySelectorAll('[data-mcp]').forEach(el => {
         const up = !!(h.mcp && h.mcp[el.dataset.mcp]);
         el.classList.remove('up', 'down', 'danger', 'accent');

@@ -178,3 +178,43 @@ def test_pack_page_manual_controls_and_snapshot_defaults(tmp_path, monkeypatch):
     assert "max_seconds: 150" in page
     for m in ("agentic", "static", "dbg", "dynamic"):
         assert f"/packs/{SHA}?mode={m}" in page
+
+
+def test_four_mode_ui_contracts_and_download_mode_links(tmp_path, monkeypatch):
+    """4-mode UI checks: /run has #packSection & option IDs; dynamic procmon
+    reads rows_scanned fallback (no None); artifact/yara downloads keep &mode=."""
+    client = _client(tmp_path, monkeypatch)
+
+    run_html = client.get("/run").get_data(as_text=True)
+    for token in ('id="packSection"', 'id="pesChk"', 'id="adaptChk"'):
+        assert token in run_html
+    monkeypatch.setitem(ui_app._run_state, "running", True)
+    running_html = client.get("/run").get_data(as_text=True)
+    monkeypatch.setitem(ui_app._run_state, "running", False)
+    for token in ('id="runModeBadge"', "Open case pack"):
+        assert token in running_html
+
+    pack_root = tmp_path / SHA / "dynamic"
+    for st in ("intake", "quick", "deep", "dynamic", "yara", "report"):
+        (pack_root / st).mkdir(parents=True, exist_ok=True)
+    (pack_root / "META.json").write_text(json.dumps({
+        "sha256": SHA, "mode": "dynamic", "pack_mode": "dynamic", "status": "completed",
+    }), encoding="utf-8")
+    (pack_root / "dynamic" / "META.json").write_text(json.dumps({
+        "ok": True, "frida_events": 4,
+    }), encoding="utf-8")
+    (pack_root / "dynamic" / "procmon_summary.json").write_text(json.dumps({
+        "status": "ok", "rows_scanned": 4321, "process_spawns": 7,
+        "top_operations": [["CreateFile", 12]],
+    }), encoding="utf-8")
+    (pack_root / "dynamic" / "windbg_analysis.json").write_text(json.dumps({
+        "ok": True, "dump": "a.dmp", "dump_size": 1048576,
+    }), encoding="utf-8")
+    (pack_root / "yara" / "rule.yar").write_text("rule t { condition: true }\n", encoding="utf-8")
+
+    page = client.get(f"/packs/{SHA}?mode=dynamic").get_data(as_text=True)
+    assert "rows scanned 4321" in page
+    assert "process spawns 7" in page
+    assert "rows total None" not in page
+    assert f"/packs/{SHA}/dynamic/windbg_analysis.json?download=1&mode=dynamic" in page
+    assert f"/packs/{SHA}/yara/rule.yar?download=1&mode=dynamic" in page

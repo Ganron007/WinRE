@@ -30,7 +30,10 @@
       {% if p.audit %}
         {% set c = p.audit.checks or [] %}
         {% set dyn = c|selectattr('stage','equalto','dynamic')|first %}
-        <td>{% if dyn and dyn.ran %}<span class="badge warn">static+dyn</span>
+        {% set m = p.mode or p.verdicts.mode or 'agentic' %}
+        <td>{% if m == 'dynamic' %}<span class="badge warn">static+dyn</span>
+            {% elif m == 'dbg' %}<span class="badge warn">agentic+dbg</span>
+            {% elif m == 'agentic' %}<span class="badge flat">agentic</span>
             {% else %}<span class="badge flat">static</span>{% endif %}</td>
         {% set qv = p.verdicts.quick %}{% set dv = p.verdicts.deep %}
         <td>{% if qv == 'malicious' %}<span class="badge malware">malicious</span>
@@ -41,7 +44,7 @@
             {% elif dv == 'benign' %}<span class="badge up">benign</span>
             {% elif dv %}<span class="badge warn">{{ dv }}</span>
             {% else %}<span class="badge flat">—</span>{% endif %}
-            {% if p.verdicts.mode %}<span class="badge flat" title="deep-dive mode">{{ {'agentic':'A','static':'S','dbg':'D','dynamic':'Y'}.get(p.verdicts.mode, '?') }}</span>{% endif %}</td>
+            <span class="badge flat" title="pack section / deep-dive mode">{{ {'agentic':'A','static':'S','dbg':'D','dynamic':'Y'}.get(m, '?') }}</span></td>
         {% for s in ['intake','yara','report'] %}
           {% set row = c|selectattr('stage','equalto',s)|first %}
           <td>{% if row and row.ran %}<span class="badge up">ok</span>

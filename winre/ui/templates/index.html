@@ -98,11 +98,14 @@
               {% elif v == 'benign' %}<span class="badge up">benign</span>
               {% elif v %}<span class="badge warn">{{ v }}</span>{% endif %}
               {% set dyn = ((p.audit.checks or [])|selectattr('stage','equalto','dynamic')|first) if p.audit else none %}
-              {% if p.verdicts.mode == 'static' %}<span class="badge flat" title="deterministic deep analysis; report claim review uses the configured LLM">S</span>
-              {% elif p.verdicts.mode == 'agentic' %}<span class="badge flat" title="LangGraph agentic deep dive">A</span>{% endif %}
+              {% set pm = p.mode or p.verdicts.mode or 'agentic' %}
+              {% if pm == 'static' %}<span class="badge flat" title="deterministic deep analysis; report claim review uses the configured LLM">S</span>
+              {% elif pm == 'agentic' %}<span class="badge flat" title="LangGraph agentic deep dive">A</span>
+              {% elif pm == 'dbg' %}<span class="badge warn" title="agentic + x64dbg debugger probe">D</span>
+              {% elif pm == 'dynamic' %}<span class="badge warn" title="agentic + dynamic detonation">Y</span>{% endif %}
               {% if p.audit and p.audit.truly_green %}<span class="badge up">green</span>
-              {% elif p.audit %}<span class="badge {{ 'warn' if dyn and dyn.ran else 'flat' }}">
-                {{ 'static+dyn' if dyn and dyn.ran else 'static' }}{{ '+dbg' if p.verdicts.engine == 'langgraph+dbg' }}</span>
+              {% elif p.audit %}<span class="badge {{ 'warn' if (pm in ('dynamic', 'dbg') or (dyn and dyn.ran)) else 'flat' }}">
+                {{ 'static+dyn' if pm == 'dynamic' or (dyn and dyn.ran) else ('agentic+dbg' if pm == 'dbg' else pm) }}</span>
               {% else %}<span class="badge flat">no audit</span>{% endif %}
             </a>
             {% else %}

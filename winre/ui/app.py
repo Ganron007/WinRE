@@ -75,14 +75,17 @@ class _Tee(io.TextIOBase):
         self._real = real
 
     def write(self, s):
-        for ln in str(s).splitlines():
-            _ring_emit(ln)
+        txt = str(s)
+        if txt != "\n":
+            for ln in txt.splitlines():
+                if ln.strip():
+                    _ring_emit(ln)
         try:
-            self._real.write(str(s))
+            self._real.write(txt)
             self._real.flush()
         except Exception:
             pass
-        return len(s)
+        return len(txt)
 
     def flush(self):
         try:
@@ -453,8 +456,10 @@ def _pack_views(root: Path, files: dict) -> dict:
                   "hook_coverage": fr.get("hook_coverage"),
                   "file_effects_truncated": fr.get("file_effects_truncated"),
                   "unmatched_calls": fr.get("unmatched_calls")} if fr.get("status") == "ok" else None,
-        "procmon": {"rows_total": pm.get("rows_total"),
-                    "rows_sample": pm.get("rows_sample"),
+        "procmon": {"rows_total": pm.get("rows_total") if pm.get("rows_total") is not None else pm.get("rows_scanned"),
+                    "rows_scanned": pm.get("rows_scanned"),
+                    "rows_sample": pm.get("rows_sample") if pm.get("rows_sample") is not None else pm.get("process_spawns"),
+                    "process_spawns": pm.get("process_spawns"),
                     "top_operations": (pm.get("top_operations") or [])[:12],
                     "top_paths": (pm.get("top_paths") or [])[:10],
                     "top_registry": (pm.get("top_registry") or [])[:10],
@@ -632,70 +637,77 @@ def _vm_health() -> dict:
                  "logs_dir": str(LOGS_DIR)}
     results: dict = {}
 
-    def _probe_ssh():
+    def _probe_vm_single_ssh():
+        """Probe SSH reachability, VM UTC clock, and loopback MCP ports in ONE
+        SSH invocation so concurrent OpenSSH+PowerShell spawns never starve."""
         cfg = flare_cfg()
+        ps = (
+            "powershell -NoProfile -Command \""
+            "$u=[datetime]::UtcNow.ToString('o');"
+            "$p=@(Get-NetTCPConnection -LocalPort 9009,9097 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort);"
+            "Write-Output ('OK|' + $u + '|' + ($p -join ','))\""
+        )
+        t_req = time.time()
         try:
-            r = remote_driver.ssh_run(cfg, "echo WINRE_UI_OK", timeout=6)
-            results["ssh"] = r.returncode == 0 and "WINRE_UI_OK" in (r.stdout or "")
+            r = remote_driver.ssh_run(cfg, ps, timeout=12)
+            out_txt = (r.stdout or "").strip()
+            line = next((ln for ln in reversed(out_txt.splitlines())
+                         if ln.startswith("OK|")), "")
+            if r.returncode == 0 and line:
+                parts = line.split("|", 2)
+                results["ssh"] = True
+                ports = {p.strip() for p in (parts[2] if len(parts) > 2 else "").split(",") if p.strip()}
+                results["vm_ports"] = ports
+                try:
+                    import datetime as _dt
+                    vm_t = _dt.datetime.fromisoformat(parts[1].replace("Z", "+00:00"))
+                    cp_t = _dt.datetime.now(_dt.timezone.utc)
+                    results["clock"] = {
+                        "clock_skew_s": round((vm_t - cp_t).total_seconds(), 1),
+                        "vm_time": parts[1],
+                        "control_plane_utc": cp_t.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "rtt_s": round(time.time() - t_req, 2),
+                    }
+                except Exception as ce:
+                    results["clock"] = {"clock_skew_s": None, "error": str(ce)[:120]}
+            else:
+                results["ssh"] = False
+                results["ssh_error"] = (r.stderr or out_txt or f"rc={r.returncode}")[:200]
         except Exception as e:
             results["ssh"] = False
             results["ssh_error"] = str(e)[:200]
 
-    def _probe_mcp():
+    def _probe_x64dbg():
         cfg = flare_cfg()
-        mcp: dict = {}
-        lock = threading.Lock()
-
-        def _one(name: str, fn):
+        up = False
+        for port in (9094, 9095):
             try:
-                ok = bool(fn())
+                req = urllib.request.Request(f"http://{cfg['host']}:{port}/",
+                                             data=b"{}", method="POST")
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        up = True
+                        break
             except Exception:
-                ok = False
-            with lock:
-                mcp[name] = ok
-
-        def _x64dbg() -> bool:
-            req = urllib.request.Request(f"http://{cfg['host']}:9094/",
-                                         data=b"{}", method="POST")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                return resp.status == 200
-
-        checks = (
-            ("x64dbg", _x64dbg),
-            ("malcat", lambda: remote_driver.malcat_remote_is_up(timeout=15)),
-            ("windbg", lambda: remote_driver.vm_port_listening(9097, cfg,
-                                                               timeout=30)),
-        )
-        ts = [threading.Thread(target=_one, args=(n, f), daemon=True)
-              for n, f in checks]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join(timeout=8)
-        # anything still missing after the cap counts as down
-        for n, _ in checks:
-            mcp.setdefault(n, False)
-        results["mcp"] = mcp
+                continue
+        results["x64dbg"] = up
 
     def _probe_llm():
         results["llm"] = _llm_cached()
 
-    def _probe_clock():
-        # clock skew is a DIAGNOSTIC (RevAI handoff item 4): freshness uses
-        # the run nonce, not timestamps — but an operator still wants to see
-        # whether the VM and this console agree on the time.
-        try:
-            results["clock"] = remote_driver.clock_skew_s(timeout=8)
-        except Exception as e:
-            results["clock"] = {"clock_skew_s": None, "error": str(e)[:120]}
-
     threads = [threading.Thread(target=f, daemon=True) for f in
-               (_probe_ssh, _probe_mcp, _probe_llm, _probe_clock)]
+               (_probe_vm_single_ssh, _probe_x64dbg, _probe_llm)]
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=8)  # hard cap on page-load probe time
+        t.join(timeout=14)
 
+    vm_ports = results.pop("vm_ports", set())
+    results["mcp"] = {
+        "x64dbg": bool(results.pop("x64dbg", False)),
+        "malcat": "9009" in vm_ports,
+        "windbg": "9097" in vm_ports,
+    }
     out.update(results)
     _vm_health_cache.update({"t": now, "data": out})
     return out
@@ -768,47 +780,54 @@ def _run_pipeline_in_thread(sample_path: str, max_seconds: int,
         with _run_lock:
             _run_state["running"] = True
             _run_state["log"] = []
-            # set sha up-front so /run/status can report live stage progress
-            try:
-                from winre.evidence import sha256_file
-                _run_state["sha"] = sha256_file(Path(sample_path))
-            except Exception:
-                pass
+            run_mode = _run_state.get("mode") or "agentic"
+        # set sha up-front so /run/status can report live stage progress
+        try:
+            from winre.evidence import sha256_file
+            sha0 = sha256_file(Path(sample_path))
+            with _run_lock:
+                _run_state["sha"] = sha0
+        except Exception:
+            pass
 
-            # capture pipeline stdout into the in-memory ring log
-            # (module-level _Tee — shared with stage/tool runs)
-            real_out, real_err = sys.stdout, sys.stderr
-            sys.stdout = sys.stderr = _Tee(real_out)
-            try:
-                started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                res = remote_driver.run_remote_pipeline(
-                    Path(sample_path), max_seconds=max_seconds,
-                    enable_pesieve=pesieve, enable_dynamic=dynamic,
-                    dry_llm=dry_llm, enable_agentic_dbg=agentic_dbg,
-                    mode=mode,
-                    adaptive=adaptive,
-                    idle_stop_seconds=idle_stop_seconds)
+        # capture pipeline stdout into the in-memory ring log
+        # (module-level _Tee — shared with stage/tool runs)
+        real_out, real_err = sys.stdout, sys.stderr
+        sys.stdout = sys.stderr = _Tee(real_out)
+        try:
+            started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            res = remote_driver.run_remote_pipeline(
+                Path(sample_path), max_seconds=max_seconds,
+                enable_pesieve=pesieve, enable_dynamic=dynamic,
+                dry_llm=dry_llm, enable_agentic_dbg=agentic_dbg,
+                mode=mode,
+                adaptive=adaptive,
+                idle_stop_seconds=idle_stop_seconds)
+            if res.get("aborted"):
+                # The driver refused BEFORE any stage ran (snapshot gate /
+                # execution budget). The board must say so: it used to set
+                # ok=True with a red audit, so the operator saw "success"
+                # for a run that executed nothing.
+                last_payload = {
+                    "ok": False,
+                    "error": res.get("error") or "aborted before any stage",
+                    "sha": res.get("sha"), "mode": run_mode, "started": started,
+                    "aborted": True,
+                    "audit": res["results"].get("audit")}
+            else:
+                last_payload = {"ok": True, "sha": res["sha"],
+                                "mode": run_mode, "started": started,
+                                "audit": res["results"].get("audit")}
+            with _run_lock:
                 _run_state["sha"] = res["sha"]
-                if res.get("aborted"):
-                    # The driver refused BEFORE any stage ran (snapshot gate /
-                    # execution budget). The board must say so: it used to set
-                    # ok=True with a red audit, so the operator saw "success"
-                    # for a run that executed nothing.
-                    _run_state["last"] = {
-                        "ok": False,
-                        "error": res.get("error") or "aborted before any stage",
-                        "sha": res.get("sha"), "started": started,
-                        "aborted": True,
-                        "audit": res["results"].get("audit")}
-                else:
-                    _run_state["last"] = {"ok": True, "sha": res["sha"],
-                                          "started": started,
-                                          "audit": res["results"].get("audit")}
-            except Exception as e:
-                print("[winre-ui] run failed:", traceback.format_exc(), flush=True)
-                _run_state["last"] = {"ok": False, "error": str(e)}
-            finally:
-                sys.stdout, sys.stderr = real_out, real_err
+                _run_state["last"] = last_payload
+        except Exception as e:
+            print("[winre-ui] run failed:", traceback.format_exc(), flush=True)
+            with _run_lock:
+                _run_state["last"] = {"ok": False, "mode": run_mode, "error": str(e)}
+        finally:
+            sys.stdout, sys.stderr = real_out, real_err
+            with _run_lock:
                 _run_state["running"] = False
 
     t = threading.Thread(target=_do, daemon=True)
@@ -994,6 +1013,7 @@ def create_app() -> "Flask":
                     with _run_lock:
                         _run_state["running"] = False  # release the reservation
         return render_template("run.html", running=_run_state["running"],
+                               mode=_run_state.get("mode"),
                                last=_run_state["last"])
 
     @app.route("/run/status")

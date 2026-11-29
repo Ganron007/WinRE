@@ -76,8 +76,9 @@ def _dynamic_status_label(result: dict | None) -> str:
 
 def _ssh_base(cfg: dict) -> list[str]:
     cmd = [
-        "ssh", "-i", cfg["key"], "-o", "StrictHostKeyChecking=no",
+        "ssh", "-n", "-i", cfg["key"], "-o", "StrictHostKeyChecking=no",
         "-o", "ConnectTimeout=15", "-o", "BatchMode=yes",
+        "-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=5",
         "-p", str(cfg["port"]),
     ]
     proxy = str(cfg.get("proxy_command") or "").strip()
@@ -91,6 +92,7 @@ def _scp_base(cfg: dict) -> list[str]:
     cmd = [
         "scp", "-i", cfg["key"], "-o", "StrictHostKeyChecking=no",
         "-o", "ConnectTimeout=15", "-o", "BatchMode=yes",
+        "-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=5",
         "-P", str(cfg["port"]),
     ]
     proxy = str(cfg.get("proxy_command") or "").strip()
@@ -101,7 +103,8 @@ def _scp_base(cfg: dict) -> list[str]:
 
 def ssh_run(cfg: dict, remote_cmd: str, timeout: int = 600) -> subprocess.CompletedProcess:
     """Run a command on the FlareVM (quoted as ONE remote command string)."""
-    return subprocess.run(_ssh_base(cfg) + [remote_cmd], capture_output=True,
+    return subprocess.run(_ssh_base(cfg) + [remote_cmd],
+                          stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, timeout=timeout, encoding="utf-8",
                           errors="replace")
 
@@ -121,7 +124,8 @@ def ssh_ps(cfg: dict, script: str, timeout: int = 120) -> subprocess.CompletedPr
 def scp_to(cfg: dict, local: Path, remote: str) -> None:
     cmd = _scp_base(cfg) + [
         str(local), f"{cfg['user']}@{cfg['host']}:{remote}"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=600)
     if r.returncode != 0:
         raise RuntimeError(f"scp to flare failed: {r.stderr[:300]}")
 
@@ -137,7 +141,8 @@ def scp_from(cfg: dict, remote: str, local: Path,
     if recursive:
         cmd.append("-r")
     cmd += [f"{cfg['user']}@{cfg['host']}:{remote}", str(local)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=900)
     if r.returncode != 0:
         raise RuntimeError(f"scp from flare failed: {r.stderr[:300]}")
 
@@ -899,6 +904,68 @@ def _requested_sources(pack, meta: dict) -> dict:
     return req
 
 
+def _probe_remote_dynamic_state(cfg: dict, remote_dyn: str) -> dict | None:
+    """Inspect a remote dynamic run dir after an SSH drop mid-detonation."""
+    escaped = remote_dyn.replace("/", "\\").replace("'", "''")
+    script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        f"$d='{escaped}'; "
+        "if (-not (Test-Path -LiteralPath $d -PathType Container)) { Write-Output '{\"exists\":false}'; exit 0 }; "
+        "$mp=Join-Path $d 'META.json'; $jp=Join-Path $d 'job.log'; "
+        "$meta=$null; if (Test-Path -LiteralPath $mp) { try { $meta=Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json } catch { $meta=$null } }; "
+        "$done=$false; if (Test-Path -LiteralPath $jp) { try { $tail=(Get-Content -LiteralPath $jp -Tail 20) -join \"`n\"; if ($tail -match 'DONE ok=') { $done=$true } } catch {} }; "
+        "Write-Output (@{exists=$true; meta=$meta; job_done=$done} | ConvertTo-Json -Compress -Depth 6)"
+    )
+    try:
+        res = ssh_ps(cfg, script, timeout=45)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    for line in reversed((res.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                pass
+    return None
+
+
+def _recover_remote_dynamic_completion(cfg: dict, remote_dyn: str,
+                                     run_id: str, sha: str,
+                                     max_wait_s: int) -> dict | None:
+    """When FakeNet or VM network churn resets the blocking SSH session mid-window,
+    poll until the guest helper actually finishes writing META.json."""
+    deadline = time.time() + max(10, int(max_wait_s))
+    announced = False
+    while True:
+        st = _probe_remote_dynamic_state(cfg, remote_dyn)
+        if st is None:
+            if time.time() >= deadline:
+                return None
+            if not announced:
+                print(f"[winre-remote] dynamic SSH dropped; polling guest completion for run_id={run_id}",
+                      flush=True)
+                announced = True
+            time.sleep(10)
+            continue
+        if not isinstance(st, dict) or not st.get("exists"):
+            return None
+        meta = st.get("meta")
+        if (isinstance(meta, dict) and meta.get("sha256") == sha
+                and meta.get("run_id") == run_id
+                and not meta.get("running") and meta.get("finished_at")):
+            return meta
+        if time.time() >= deadline:
+            return meta if isinstance(meta, dict) else None
+        if not announced:
+            print(f"[winre-remote] dynamic SSH dropped; polling guest completion for run_id={run_id}",
+                  flush=True)
+            announced = True
+        time.sleep(10)
+
+
 def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
                    max_seconds: int, enable_pesieve: bool,
                    adaptive: bool = False,
@@ -1120,11 +1187,18 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
             break
     job_ran = r.returncode == 0 and helper_rc is not None and helper_rc >= 0
 
-    ok = False
-    err = None
     remote_root = str(cfg["remote_pipeline"]).replace("\\", "/").rstrip("/")
     remote_dyn = (f"{remote_root}/logs/{sha}/{pack.mode or 'agentic'}"
                   f"/dynamic/runs/{run_id}")
+    recovered_meta = None
+    if not job_ran:
+        recovered_meta = _recover_remote_dynamic_completion(
+            cfg, remote_dyn, run_id, sha, max_wait_s=max(30, int(max_seconds) + 180))
+        if isinstance(recovered_meta, dict) and (
+                recovered_meta.get("job_rc") == 0 or recovered_meta.get("ok")):
+            job_ran = True
+    ok = False
+    err = None
     if not job_ran:
         err = (f"detonation did not run: ssh rc={r.returncode} "
                f"helper_rc={helper_rc}; stderr={(r.stderr or '')[:200]}")
@@ -1320,7 +1394,18 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
                if not fresh else f"orchestrator error: {meta.get('error')}")
     # clock skew is a DIAGNOSTIC only (never part of the freshness decision)
     skew = clock_skew_s(cfg, cached=clock)
-    restore_required = bool(meta.get("restore_required"))
+    remote_dirty = bool(
+        (isinstance(recovered_meta, dict)
+         and (recovered_meta.get("detonation_ran") or recovered_meta.get("vm_dirty")))
+        or incoming_meta.get("detonation_ran") or incoming_meta.get("vm_dirty"))
+    restore_required = bool(meta.get("restore_required") or remote_dirty)
+    if remote_dirty and not transfer_complete:
+        try:
+            snapshot_gate.record(
+                "detonated", sha=sha,
+                detail="guest dynamic META showed detonation after SSH disconnect")
+        except Exception:
+            pass
 
     # phase 3: the analysis half of _post_pull_enrich runs HERE after a
     # verified pull. The guest always defers interpretation.

@@ -35,6 +35,7 @@ def test_agent_result_carries_dbg_ensure():
     assert n >= 4, f"only {n} return sites carry dbg_ensure"
     # and it must be trimmed to the fields that matter, not dumped raw
     assert "replaced_wrong_arch" in src
+    assert src.count('"replaced_wrong_arch", "port"') >= 2
 
 
 def test_agentic_dbg_starts_the_debugger_before_the_planner_runs():

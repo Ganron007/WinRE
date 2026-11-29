@@ -176,6 +176,9 @@ class ToolRegistry:
         if fn is None:
             return {"status": "failed", "reason_code": "unknown_tool",
                     "error": f"unknown tool {name}"}
+        import time as _time
+        t0 = _time.time()
+        print(f"[agentic] tool={name} started", flush=True)
         try:
             result = fn(**args)
         except TypeError as e:
@@ -186,6 +189,8 @@ class ToolRegistry:
                       "error": f"{name} failed: {e}"}
         from .capabilities import decorate_result
         result = decorate_result(name, result)
+        _st = (result.get("status") if isinstance(result, dict) else None) or "ok"
+        print(f"[agentic] tool={name} {_st} ({_time.time() - t0:.1f}s)", flush=True)
         # Applicability is based on a producer's structured format field, not
         # on English skip text. Preserve the check itself as an explicit state.
         if isinstance(result, dict) and name == "peepdf_analyze" \
@@ -576,8 +581,9 @@ class ToolRegistry:
                         "hint": "use ghidra_query instead"}
             return res
         # remote mode: SSH existence check + scp'd helper
+        i64_remote = f"{self.remote_sample}.i64"
         r = remote_driver.ssh_run(self.cfg, f'powershell -NoProfile -Command "Test-Path '
-                                  f"'C:\\samples\\{Path(self.remote_sample).name}.i64'\"",
+                                  f"-LiteralPath '{i64_remote}'\"",
                                   timeout=30)
         if "True" not in (r.stdout or ""):
             return {"status": "unavailable", "reason_code": "ida_database_missing",
@@ -1772,7 +1778,7 @@ process observer closes. Do not start another sample session.
         if isinstance(_i, dict):
             dbg_ensure = {k: _i.get(k) for k in
                           ("arch", "debugger", "exe", "already_up",
-                           "launched", "replaced_wrong_arch", "error")
+                           "launched", "replaced_wrong_arch", "port", "error")
                           if _i.get(k) is not None}
     except Exception:
         dbg_ensure = None

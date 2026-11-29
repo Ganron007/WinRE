@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 param(
   [Parameter(Mandatory = $true)][string]$Sha256,
   [string]$SamplePath = "",
@@ -38,6 +38,17 @@ if ($networkModeEnv -eq "passive") { $NetworkMode = $networkModeEnv }
 $Sha256 = $Sha256.Trim().ToLower()
 if (-not $WorkRoot) { $WorkRoot = "C:\samples\$Sha256" }
 if (-not $SamplePath) { $SamplePath = Join-Path $WorkRoot "sample.exe" }
+$OutDir = Join-Path $WorkRoot "out"
+$LogFile = Join-Path $WorkRoot "job.log"
+$ZipPath = Join-Path $WorkRoot "artifacts.zip"
+
+function Log {
+  param([string]$Message)
+  $line = "[{0}] {1}" -f (Get-Date -Format "o"), $Message
+  Add-Content -Path $LogFile -Value $line -Encoding UTF8
+  Write-Host $line
+}
+
 # SSH mode normalizes the sample to sample.exe; LOCAL mode passes the real
 # name (e.g. invoice.exe). Derive the process name so pe-sieve wait and
 # target cleanup work in both modes.
@@ -69,17 +80,6 @@ try {
 if ($IsDllSample) {
   $SampleProcName = if ($DllIs64) { "rundll32" } else { "rundll32" }
   Log ("sample is a DLL ({0}-bit) - will be hosted by rundll32" -f $(if ($DllIs64) { "64" } else { "32" }))
-}
-
-$OutDir = Join-Path $WorkRoot "out"
-$LogFile = Join-Path $WorkRoot "job.log"
-$ZipPath = Join-Path $WorkRoot "artifacts.zip"
-
-function Log {
-  param([string]$Message)
-  $line = "[{0}] {1}" -f (Get-Date -Format "o"), $Message
-  Add-Content -Path $LogFile -Value $line -Encoding UTF8
-  Write-Host $line
 }
 
 # -Adaptive used to mean "stop after IdleStopSeconds of quiet" and defaulted
