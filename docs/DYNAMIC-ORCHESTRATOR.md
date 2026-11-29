@@ -36,6 +36,14 @@ collection active after the gate fires. `--adaptive` enables the additional
 idle-based stop and should be used with care because delayed behavior can look
 idle.
 
+Because FakeNet-NG or guest network churn can reset an active blocking SSH
+socket mid-detonation, `remote_driver.remote_dynamic` probes the remote run
+directory and polls guest `META.json` completion until `finished_at` lands (up
+to the bounded window timeout) before pulling the evidence pack back to the
+control plane. A background process monitor also scans matching guest PIDs with
+PE-sieve during the window while post-mortem `procdump` minidumps are pulled
+for host-side `cdb.exe` analysis.
+
 ## Standalone interface
 
 The lower-level `winre.orchestrator` entry point supports `ssh` and `local`

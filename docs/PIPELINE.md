@@ -7,22 +7,13 @@ WinRE uses deterministic tools to produce evidence. The agentic engine can
 interpret that evidence through an OpenAI-compatible LLM. It does not ask the
 LLM to execute samples or replace deterministic collection.
 
-## Current validation boundary — 2026-11-13
+## Current validation boundary — 2026-11-29
 
-Revision `b8138b8` (the 2026-11-07 review, handoff cycle items a-h, Decision
-Briefs 1-4 Option A — host venv, dead local dynamic path removed, legacy windbg
-bridge removed, UI gate binding — Noriben Procmon approvelists, window-telemetry
-verification, and the Frida summary key-casing fallback) passes the full local
-suite (**889 passed, 4 skipped**). The reference FlareVM (GOLD snapshot
-`GOLD-2026-11-10`, with current code and tools baked in) is deployed at parity
-with the verifier at **0 failures** and **43/43 required tools**; the single
-warning is the expected on-demand x64dbg MCP listener.
+Current `master` (`0477454`+) passes the full local contract suite (**913 passed, 2 skipped**), and the reference FlareVM (`GOLD-2026-11-29`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) is deployed at `191/191` byte-for-byte parity; the single warning in `verify-flarevm.ps1` is the expected on-demand x64dbg MCP listener.
 
-**Current default GOLD snapshot (2026-11-29):** `GOLD-2026-11-29` (syncs
-commit `29a4afd` at byte-for-byte parity with `43/43` required tools and
-`0 FAIL` in `verify-flarevm.ps1`).
+All four standalone modes (`static`, `agentic`, `agentic --agentic-dbg`, and `agentic --dynamic`) were also verified live through the WinRE Web UI (`:5001`) against `GOLD-2026-11-10` prior to capturing `GOLD-2026-11-29` (including FakeNet SSH-drop recovery and `100%` supported claim-review passes on `static` `73/73`, `agentic` `60/60`, `dbg` `57/57`, and `dynamic` `85/85`).
 
-**Standalone validation campaign: COMPLETE.** Seven samples reached 4/4
+**Prior standalone validation campaign (`b8138b8`, 2026-11-13): COMPLETE.** Seven samples reached 4/4
 MATRIX COMPLETE (static, agentic, agentic-dbg, dynamic all green:
 s07, s09, s13, s14, s15, s16, s17); s10 stands at 3/4 (Frida refuses its
 UPX+signed stub — a sample limitation) and s08 at 2/4 (an x64dbg

@@ -385,6 +385,7 @@ Common failures:
 | Malcat calls fail from host | expected — localhost-bound; the SSH bridge handles it. If the bridge fails, restart `start_servers.ps1` on the VM |
 | `orchestrator lock held` | a run is live (check writer pid in the error) or break with `--force` |
 | IDA queries flaky | the agent uses idasql HTTP-first with one-shot fallback; Ghidra+Malcat cover the rest |
+| FakeNet drops dynamic SSH mid-window | `remote_driver` automatically polls guest `META.json` until `finished_at` lands before pulling the pack; prior `run_id` root artifacts are preserved under `previous_runs/` |
 
 ## Manual detonation (UI-free)
 
