@@ -18,6 +18,10 @@ suite (**889 passed, 4 skipped**). The reference FlareVM (GOLD snapshot
 with the verifier at **0 failures** and **43/43 required tools**; the single
 warning is the expected on-demand x64dbg MCP listener.
 
+**Current default GOLD snapshot (2026-11-29):** `GOLD-2026-11-29` (syncs
+commit `29a4afd` at byte-for-byte parity with `43/43` required tools and
+`0 FAIL` in `verify-flarevm.ps1`).
+
 **Standalone validation campaign: COMPLETE.** Seven samples reached 4/4
 MATRIX COMPLETE (static, agentic, agentic-dbg, dynamic all green:
 s07, s09, s13, s14, s15, s16, s17); s10 stands at 3/4 (Frida refuses its
