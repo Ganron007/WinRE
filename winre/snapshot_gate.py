@@ -363,7 +363,7 @@ def attest(action: str, *, sha: str = "", verify_marker: bool = True) -> dict:
 # can say so out loud.
 # -------------------------------------------------------------------------
 
-DEFAULT_SNAPSHOT = "GOLD-2026-11-29"
+DEFAULT_SNAPSHOT = "GOLD-2026-11-30"
 
 
 def hypervisor_cfg() -> dict | None:

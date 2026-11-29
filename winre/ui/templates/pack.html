@@ -119,7 +119,7 @@
 
 <script>
 const PACK_MODE = '{{ pack.mode or "" }}';
-const SNAPSHOT_NAME = {{ (snapshot_name or 'GOLD-2026-11-29')|tojson }};
+const SNAPSHOT_NAME = {{ (snapshot_name or 'GOLD-2026-11-30')|tojson }};
 const TOOL_DEFAULTS = {{ tool_defaults|tojson }};
 async function hitl(action) {
   const r = await fetch('/api/hitl/snapshot', {

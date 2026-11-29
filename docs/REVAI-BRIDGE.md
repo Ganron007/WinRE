@@ -229,7 +229,7 @@ bridge code. The restore is performed BY the operator layer: either the human
 operator, or the RevAI driver agent acting AS the operator (an agent shell on
 the workstation, where VMware Workstation and `vmrun` live — code running
 inside `.43` cannot revert sibling VMs). The driver agent performs the
-documented restore card: vmrun stop → revertToSnapshot `GOLD-2026-11-29` →
+documented restore card: vmrun stop → revertToSnapshot `GOLD-2026-11-30` →
 start → wait for guest SSH → `python -m winre.snapshot_gate attest --action
 verified_clean` → `status` (expect `ledger_clean=true, blocked=false`).
 The attestation is never skippable: the marker proves the snapshot, the

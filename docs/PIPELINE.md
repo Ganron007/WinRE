@@ -9,9 +9,9 @@ LLM to execute samples or replace deterministic collection.
 
 ## Current validation boundary — 2026-11-29
 
-Current `master` passes the full local contract suite (**919 passed, 2 skipped**), and the reference FlareVM (`GOLD-2026-11-29`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) is deployed at `191/191` byte-for-byte parity; the single warning in `verify-flarevm.ps1` is the expected on-demand x64dbg MCP listener.
+Current `master` passes the full local contract suite (**919 passed, 2 skipped**), and the reference FlareVM (`GOLD-2026-11-30`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) is deployed at `191/191` byte-for-byte parity; the single warning in `verify-flarevm.ps1` is the expected on-demand x64dbg MCP listener.
 
-All four standalone modes (`static`, `agentic`, `agentic --agentic-dbg`, and `agentic --dynamic`) were also verified live through the WinRE Web UI (`:5001`) against `GOLD-2026-11-10` prior to capturing `GOLD-2026-11-29` (including FakeNet SSH-drop recovery and `100%` supported claim-review passes on `static` `73/73`, `agentic` `60/60`, `dbg` `57/57`, and `dynamic` `85/85`).
+All four standalone modes (`static`, `agentic`, `agentic --agentic-dbg`, and `agentic --dynamic`) were verified live through the WinRE Web UI (`:5001`) against `GOLD-2026-11-10` prior to `W12`–`W16` and capturing `GOLD-2026-11-30` (including FakeNet SSH-drop recovery and `100%` supported claim-review passes on `static` `73/73`, `agentic` `60/60`, `dbg` `57/57`, and `dynamic` `85/85`).
 
 **Prior standalone validation campaign (`b8138b8`, 2026-11-13): COMPLETE.** Seven samples reached 4/4
 MATRIX COMPLETE (static, agentic, agentic-dbg, dynamic all green:
