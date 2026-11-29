@@ -108,6 +108,51 @@ def _parse_csv(path: Path, max_rows: int = 3_000_000) -> list[dict]:
     return rows
 
 
+_HARNESS_CMD_MARKERS = (
+    "c:\\winre\\local-runs",
+    "frida_api_trace",
+    "_delayed_procdump",
+    "taskkill.exe /f /im rundll32.exe",
+)
+
+
+def _seed_sample_pids(dyn_dir: Path, spawns: list[dict]) -> set[str]:
+    pids: set[str] = set()
+    for fname, keys in (
+        ("META.json", ("sample_pid", "pe_sieve_pid")),
+        ("frida_summary.json", ("hook_coverage", "coverage_tree")),
+    ):
+        p = dyn_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        if fname == "META.json":
+            for k in keys:
+                if d.get(k):
+                    pids.add(str(d[k]))
+        else:
+            hc = d.get("hook_coverage") or {}
+            ct = hc.get("coverage_tree") or d.get("coverage_tree") or {}
+            for pid in (ct.get("instrumented_pids") or []):
+                pids.add(str(pid))
+            if hc.get("pid"):
+                pids.add(str(hc["pid"]))
+    # Propagate Process Create descendant PIDs whose parent is already in sample_pids
+    changed = True
+    while changed and pids:
+        changed = False
+        for r in spawns:
+            if str(r.get("pid") or "") in pids:
+                m = re.search(r"\bPID:\s*(\d+)\b", r.get("detail") or "")
+                if m and m.group(1) not in pids:
+                    pids.add(m.group(1))
+                    changed = True
+    return pids
+
+
 def build_procmon_report(dyn_dir: Path) -> dict:
     csv_path = dyn_dir / "procmon.csv"
     if not csv_path.is_file():
@@ -116,12 +161,16 @@ def build_procmon_report(dyn_dir: Path) -> dict:
     if not rows:
         return {"status": "error", "ok": False, "error": "procmon.csv empty"}
 
+    spawns: list[dict] = [r for r in rows if r["operation"] == "Process Create"]
+    sample_pids = _seed_sample_pids(dyn_dir, spawns)
     persistence: dict[str, dict] = {}
+    sample_persistence: dict[str, dict] = {}
     drops: list[str] = []
-    spawns: list[dict] = []
     cmdlines: dict[str, str] = {}
+    sample_creates: list[dict] = []
     for r in rows:
         path = r["path"]
+        is_sample_pid = str(r.get("pid") or "") in sample_pids
         for fam, (label, fn) in PERSISTENCE_FAMILIES.items():
             try:
                 if fn(r["operation"], path):
@@ -130,13 +179,24 @@ def build_procmon_report(dyn_dir: Path) -> dict:
                     p["count"] += 1
                     if len(p["samples"]) < 6 and path:
                         p["samples"].append(path[:160])
+                    if is_sample_pid:
+                        sp = sample_persistence.setdefault(
+                            fam, {"label": label, "count": 0, "samples": []})
+                        sp["count"] += 1
+                        if len(sp["samples"]) < 6 and path:
+                            sp["samples"].append(path[:160])
             except Exception:
                 continue
         if r["operation"] == "Process Create":
-            spawns.append(r)
             if r["detail"]:
                 # Procmon Detail column carries the command line
                 cmdlines.setdefault(r["pid"], r["detail"][:300])
+            if is_sample_pid:
+                sample_creates.append({
+                    "pid": r["pid"],
+                    "process": r["process"],
+                    "detail": (r["detail"] or "")[:160],
+                })
         if (r["operation"] in ("WriteFile", "CreateFile")
                 and _APPDATA_RE.search(path or "")
                 and not is_file_noise(path or "")):
@@ -144,7 +204,8 @@ def build_procmon_report(dyn_dir: Path) -> dict:
                 drops.append(path[:160])
 
     # argument-spoofing suspects: processes created with a cmdline that
-    # contains the sample or is empty/odd vs the parent chain — heuristic
+    # contains the sample or is empty/odd vs the parent chain — exclude
+    # WinRE's own runner harness invocations so they never appear as threats.
     spoof_suspects = []
     parent_map: dict[str, str] = {}
     for r in spawns:
@@ -152,9 +213,12 @@ def build_procmon_report(dyn_dir: Path) -> dict:
         parent_map[pid] = r["path"]  # path column of Process Create = parent
     for r in spawns:
         pid, cmd = r["pid"], r["detail"]
-        if cmd and (cmd.lower().startswith("powershell") or " -enc " in cmd.lower()
-                    or " -e " in cmd.lower() or "%temp%" in cmd.lower()
-                    or "rundll32" in cmd.lower()):
+        low = (cmd or "").lower()
+        if any(m in low for m in _HARNESS_CMD_MARKERS):
+            continue
+        if cmd and (low.startswith("powershell") or " -enc " in low
+                    or " -e " in low or "%temp%" in low
+                    or "rundll32" in low):
             spoof_suspects.append({
                 "pid": pid,
                 "process": r["process"],
@@ -216,9 +280,13 @@ def build_procmon_report(dyn_dir: Path) -> dict:
         "status": "ok",
         "ok": True,
         "rows_scanned": len(rows),
+        "sample_pids": sorted(sample_pids),
         "persistence": persistence,
+        "sample_persistence": sample_persistence,
         "dropped_files_appdata": drops[:20],
         "process_spawns": len(spawns),
+        "sample_process_spawns": len(sample_creates),
+        "sample_process_creates": sample_creates[:20],
         "spoofing_suspects": spoof_suspects[:10],
         "behavior_timeline_csv": tl_path.name,
         "behavior_timeline_events": len(timeline),

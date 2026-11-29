@@ -473,7 +473,6 @@ const wcharArgs = {{
   LoadLibraryW: [0],
   LoadLibraryA: [0],
   LoadLibraryExW: [0],
-  GetProcAddress: [1],
   CreateProcessW: [0, 1],
   CreateProcessA: [0, 1],
   WinHttpOpen: [0],

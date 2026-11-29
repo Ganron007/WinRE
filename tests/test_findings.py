@@ -271,3 +271,27 @@ def test_static_basis_clips_long_evidence_at_a_word_boundary(tmp_path):
     assert entry, f"the long key_evidence never reached the basis: {basis}"
     assert entry[0] == ("evidence:decrypt-gate: none packing "
                         "— imports=222 strings sparse…"), entry[0]
+
+
+def test_findings_surfaces_pe_sieve_scan_report_with_frida_context(tmp_path):
+    d = tmp_path / "dynamic"
+    dyn = d / "dynamic"
+    mem = dyn / "memory" / "process_5804"
+    mem.mkdir(parents=True)
+    (d / "quick").mkdir(parents=True)
+    (d / "quick" / "quick.json").write_text(json.dumps({"evidence": {}}), encoding="utf-8")
+    (dyn / "META.json").write_text(json.dumps({"ok": True, "detonation_ran": True, "sample_pid": 5804}), encoding="utf-8")
+    (mem / "rundll32.exe.dmp").write_bytes(b"MDMP" + b"\x00" * 32)
+    (mem / "714b0000.frida-agent.dll").write_bytes(b"MZ" + b"\x00" * 16)
+    (mem / "scan_report.json").write_text(json.dumps({
+        "pid": 5804,
+        "scanned": {"modified": {"total": 8, "patched": 3, "iat_hooked": 0, "implanted_pe": 0, "implanted_shc": 5}},
+    }), encoding="utf-8")
+
+    out = findings.build("dynamic", d, sha="d" * 64)
+    psf = out["findings"]["memory"]["pe_sieve_findings"]
+    assert psf["pids_scanned"] == [5804]
+    assert psf["modified_total"] == 8
+    assert psf["patched"] == 3
+    assert psf["implanted_shc"] == 5
+    assert psf["frida_present"] is True

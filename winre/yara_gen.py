@@ -46,10 +46,11 @@ def _sanitize_hex(s: str) -> str:
 
 
 def _is_url_or_host(s: str) -> bool:
-    s = s.lower()
+    s = s.lower().strip()
     return bool("://" in s or s.startswith("http") or s.startswith("www.")
-            or s.endswith(".com") or s.endswith(".net") or s.endswith(".org")
-            or ".onion" in s or re.match(r"^\d{1,3}(\.\d{1,3}){3}(:\d+)?$", s))
+            or ".onion" in s
+            or re.match(r"^\d{1,3}(\.\d{1,3}){3}(:\d+)?$", s)
+            or re.match(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.[a-z]{2,12}(:\d+)?$", s))
 
 
 # ── YARA curation pass (Z2A 8_ Hunting: sound rules, meta, review gate) ─────
@@ -95,40 +96,160 @@ def _curate(strings: list[str], imports: list[str]) -> dict:
     }
 
 
-def _strings_from_evidence(quick: dict, dynamic: dict | None) -> list[str]:
-    """Collect candidate strings: quick (malcat + floss + strings64) +
-    dynamic (frida/network). Deterministic only."""
-    seen: set[str] = set()
-    out: list[str] = []
-    # quick scan: malcat strings
-    malcat = (quick or {}).get("malcat") or {}
-    for s in (malcat.get("strings") or []):
-        if isinstance(s, str) and 8 <= len(s) <= 256 and s not in seen:
-            seen.add(s)
-            out.append(s)
-    # quick scan: floss decoded strings (deobfuscated — high signal)
-    for s in ((quick or {}).get("floss") or {}).get("decoded_strings") or []:
-        if isinstance(s, str) and 6 <= len(s) <= 256 and s not in seen:
-            seen.add(s)
-            out.append(s)
-    # quick scan: raw strings tool
-    for s in ((quick or {}).get("strings") or {}).get("strings") or []:
-        if isinstance(s, str) and 8 <= len(s) <= 256 and s not in seen:
-            seen.add(s)
-            out.append(s)
-    # dynamic: network intel
+_CRT_SUBSTRINGS = (
+    "this program cannot be run in dos mode",
+    "microsoft visual c++ runtime library",
+    "runtime error!",
+    "tloss error",
+    "sing error",
+    "domain error",
+    "- unable to initialize heap",
+    "- not enough space for",
+    "- pure virtual function call",
+    "- unable to open console device",
+    "- unexpected heap error",
+    "- unexpected multithread lock error",
+    "- floating point not loaded",
+    "active version of the microsoft .net runtime",
+    "please contact the application's support team",
+    "a buffer overrun has been detected",
+    "internal state.  the program cannot safely",
+    "now be terminated.",
+    "requested the runtime to terminate it in an unusual way",
+    "<program name unknown>",
+    "corexitprocess",
+    "mscoree.dll",
+    "flssetvalue",
+    "flsgetvalue",
+    "flsalloc",
+    "flsfree",
+    "getprocesswindowstation",
+    "getuserobjectinformation",
+    "getactivewindow",
+    "getlastactivepopup",
+    "vc20xc00u",
+    "pppppppp",
+    "t2wwvpvsw",
+    "t.;t$$t(",
+    "h((((                  h",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+_CRT_EXACT = {
+    "runtime error",
+    "program:",
+    "kernel32.dll",
+    "user32.dll",
+    "advapi32.dll",
+    "ntdll.dll",
+    "ws2_32.dll",
+    "abcdefghijklmnopqrstuvwxyz",
+    "e+000",
+    "(null)",
+}
+
+
+def _is_crt_or_noise_string(s: str) -> bool:
+    low = s.strip().lower()
+    if not low or low in _CRT_EXACT or low in _NOISE_WORDS:
+        return True
+    if any(tok in low for tok in _CRT_SUBSTRINGS):
+        return True
+    if re.fullmatch(r"r60\d{2}", low):
+        return True
+    return False
+
+
+def _is_background_host(s: str) -> bool:
+    low = s.strip().lower()
+    return (
+        low.endswith((".in-addr.arpa", ".ip6.arpa", ".local"))
+        or low.endswith((".lencr.org", ".windowsupdate.com", ".digicert.com"))
+    )
+
+
+def _resolve_pack_sha(evidence: Path) -> str:
+    """Resolve sample SHA-256 across both legacy (<sha>/) and 4-mode (<sha>/<mode>/) packs."""
+    meta_p = evidence / "META.json"
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8")) or {}
+            cand = str(meta.get("sha256") or "").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{64}", cand):
+                return cand.lower()
+        except Exception:
+            pass
+    if evidence.name in ("static", "agentic", "dbg", "dynamic"):
+        parent_name = evidence.parent.name
+        if parent_name:
+            return parent_name
+    return evidence.name
+
+
+def _strings_from_evidence(quick: dict, dynamic: dict | None,
+                           deep: dict | None = None) -> list[str]:
+    """Collect candidate strings: prioritize high-signal decoded/IOC/export
+    strings while filtering compiler CRT boilerplate and case dupes."""
+    seen_lower: set[str] = set()
+    high_signal: list[str] = []
+    general: list[str] = []
+
+    def _add(bucket: list[str], s: object, min_len: int = 8) -> None:
+        if not isinstance(s, str):
+            return
+        val = s.strip()
+        if not (min_len <= len(val) <= 256):
+            return
+        low = val.lower()
+        if low in seen_lower or _is_crt_or_noise_string(val):
+            return
+        seen_lower.add(low)
+        bucket.append(val)
+
+    # 1. Dynamic IOCs / Frida decoded paths (never starve behind 40 static strings)
     if dynamic:
         net = dynamic.get("network_intel") or {}
         for cap in (net.get("captures") or []):
             for d in (cap.get("dns_queries") or []):
-                if _is_url_or_host(d) and d not in seen:
-                    seen.add(d)
-                    out.append(d)
+                if _is_url_or_host(d) and not _is_background_host(d):
+                    _add(high_signal, d, min_len=6)
             for h in (cap.get("http_requests") or []):
-                if _is_url_or_host(h) and h not in seen:
-                    seen.add(h)
-                    out.append(h)
-    return out[:40]
+                if _is_url_or_host(h) and not _is_background_host(h):
+                    _add(high_signal, h, min_len=6)
+        frida = dynamic.get("frida_summary") or {}
+        for path in (frida.get("decoded_paths") or []):
+            _add(high_signal, path, min_len=6)
+
+    # 2. Agent-recovered XOR/decoded strings and PE exports
+    agent_hist = ((deep or {}).get("agent") or {}).get("history") or []
+    for entry in agent_hist:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("tool") == "xor_string_search":
+            res = entry.get("result") or {}
+            for cand in (res.get("candidates") or []):
+                txt = cand.get("text") if isinstance(cand, dict) else cand
+                _add(high_signal, txt, min_len=6)
+    for exp in ((quick or {}).get("pe") or {}).get("exports") or []:
+        name = exp.get("name") if isinstance(exp, dict) else exp
+        _add(high_signal, name, min_len=6)
+
+    # 3. Quick floss decoded (non-CRT) + malcat + raw strings (non-CRT)
+    for s in ((quick or {}).get("floss") or {}).get("decoded_strings") or []:
+        _add(high_signal, s, min_len=6)
+    malcat = (quick or {}).get("malcat") or {}
+    for s in (malcat.get("strings") or []):
+        _add(general, s, min_len=8)
+    for s in ((quick or {}).get("strings") or {}).get("strings") or []:
+        _add(general, s, min_len=8)
+
+    merged = (high_signal[:20] + general)[:40]
+    if len(merged) < 40 and len(high_signal) > 20:
+        for s in high_signal[20:]:
+            if len(merged) >= 40:
+                break
+            merged.append(s)
+    return merged[:40]
 
 
 def _imports_from_evidence(quick: dict) -> list[str]:
@@ -204,7 +325,7 @@ detection:
 
 def generate_rules(evidence: Path, out_dir: Path) -> dict:
     """Generate YARA + Sigma from a WinRE evidence pack. Returns rule_report."""
-    sha = evidence.name
+    sha = _resolve_pack_sha(evidence)
     quick = None
     qj = evidence / "quick" / "quick.json"
     if qj.is_file():
@@ -213,15 +334,28 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
             quick = (json.loads(qj.read_text(encoding="utf-8")) or {}).get("evidence")
         except json.JSONDecodeError:
             quick = None
-    dynamic = None
+    deep = None
+    dp = evidence / "deep" / "deep.json"
+    if dp.is_file():
+        try:
+            deep = json.loads(dp.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            deep = None
+    dynamic: dict = {}
     dj = evidence / "dynamic" / "network_intel.json"
     if dj.is_file():
         try:
-            dynamic = {"network_intel": json.loads(dj.read_text(encoding="utf-8"))}
+            dynamic["network_intel"] = json.loads(dj.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
-            dynamic = None
+            pass
+    fj = evidence / "dynamic" / "frida_summary.json"
+    if fj.is_file():
+        try:
+            dynamic["frida_summary"] = json.loads(fj.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
 
-    strings = _strings_from_evidence(quick or {}, dynamic)
+    strings = _strings_from_evidence(quick or {}, dynamic or None, deep=deep)
     imports = _imports_from_evidence(quick or {})
     family = (quick or {}).get("family") or None
     rule_id = _safe_rule_id(sha, family)

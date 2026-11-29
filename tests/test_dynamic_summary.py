@@ -83,3 +83,47 @@ def test_remote_capture_job_keeps_guest_network_summarization_enabled():
     assert "$jobOk = (-not $jobError)" in script
     assert "ok = $jobOk" in script
     assert 'Log ("DONE ok={0}' in script
+
+
+def test_frida_trace_decodes_getprocaddress_as_ansi_not_utf16():
+    src = (Path(__file__).resolve().parents[1]
+           / "tools" / "frida_api_trace.py").read_text(encoding="utf-8")
+    wchar_blk = src.split("const wcharArgs = {{", 1)[1].split("}};", 1)[0]
+    ansi_blk = src.split("const ansiArgs = {{", 1)[1].split("}};", 1)[0]
+    assert "GetProcAddress" not in wchar_blk
+    assert "GetProcAddress: [1]" in ansi_blk
+
+
+def test_speakeasy_wrapper_enables_all_entrypoints_and_parses_entry_points(
+        tmp_path, monkeypatch):
+    from tools import flare_static_tools
+    pe_file = tmp_path / "sample.dll"
+    pe_file.write_bytes(b"MZ" + b"\x00" * 128)
+    captured = {}
+
+    def fake_run(cmd, timeout, env=None):
+        captured["script"] = cmd[2]
+        out = json.dumps({
+            "speakeasy_ok": True,
+            "module_base": "0x10000000",
+            "entry_point": "0x10001000",
+            "entry_points_run": 2,
+            "key_events": [],
+            "api_calls": [{"api_name": "KERNEL32.GetProcAddress",
+                           "args": ["0x765b0000", "OpenClipFn"],
+                           "ret_val": "0x10001000"}],
+            "strings": [],
+        })
+        return 0, out, ""
+
+    import importlib.util
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name: object() if name == "speakeasy" else None)
+    monkeypatch.setattr(flare_static_tools, "_is_dotnet", lambda *_a: False)
+    monkeypatch.setattr(flare_static_tools, "_run", fake_run)
+
+    res = flare_static_tools.speakeasy_emulate(str(pe_file))
+    assert res["ok"] is True
+    assert res["api_calls"][0]["api_name"] == "KERNEL32.GetProcAddress"
+    assert "all_entrypoints=True" in captured["script"]
+    assert "report.get('entry_points')" in captured["script"]

@@ -99,7 +99,8 @@
       </tbody></table></div>
     <p class="muted" style="font-size:var(--tx-xs)">
       rows scanned {{ dy.procmon.rows_total if dy.procmon.rows_total is not none else '—' }} ·
-      process spawns {{ dy.procmon.rows_sample if dy.procmon.rows_sample is not none else '—' }}</p>
+      {% if dy.procmon.rows_sample is not none %}sample rows {{ dy.procmon.rows_sample }} · {% endif %}
+      process spawns {{ dy.procmon.process_spawns if dy.procmon.process_spawns is not none else (dy.procmon.rows_sample if dy.procmon.rows_sample is not none else '—') }}</p>
     {% if dy.procmon.process_creates %}
     <p class="muted" style="font-size:var(--tx-xs); margin-bottom:2px">process creates:</p>
     {% for name, count in dy.procmon.process_creates %}<div class="mono">{{ name }} ×{{ count }}</div>{% endfor %}

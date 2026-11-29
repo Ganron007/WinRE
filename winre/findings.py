@@ -512,6 +512,14 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
     findings["process_spawns"] = ps.get("process_spawns") if isinstance(ps, dict) else None
     findings["process_spawns_scope"] = (
         "system-wide Procmon count; no sample process attribution")
+    if isinstance(ps, dict) and ps.get("sample_pids"):
+        findings["sample_process_spawns"] = ps.get("sample_process_spawns")
+        findings["sample_persistence"] = [
+            {"kind": k, "label": (rec or {}).get("label"),
+             "count": int((rec or {}).get("count") or 0)}
+            for k, rec in (ps.get("sample_persistence") or {}).items()
+            if isinstance(rec, dict)
+        ]
 
     # --- network ---------------------------------------------------------
     net = {"c2": [], "leads": [], "beacons": [], "pcaps": [],
@@ -659,6 +667,37 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
     mem_dir = dyn_dir / "memory"
     dumps = [f for f in mem_dir.rglob("*.dmp")] if mem_dir.is_dir() else []
     mh = (pm.get("memory_harvest") or {}) if isinstance(pm, dict) else {}
+    pe_sieve_findings = None
+    if mem_dir.is_dir():
+        scan_reports = sorted(mem_dir.rglob("scan_report.json"))
+        if scan_reports:
+            patched = iat_hooked = implanted_pe = implanted_shc = modified_total = 0
+            pids_scanned: list[int] = []
+            for sr_path in scan_reports:
+                sr = _read(sr_path)
+                if not isinstance(sr, dict):
+                    continue
+                if sr.get("pid") is not None:
+                    pids_scanned.append(int(sr["pid"]))
+                mod = ((sr.get("scanned") or {}).get("modified") or {})
+                modified_total += int(mod.get("total") or 0)
+                patched += int(mod.get("patched") or 0)
+                iat_hooked += int(mod.get("iat_hooked") or 0)
+                implanted_pe += int(mod.get("implanted_pe") or 0)
+                implanted_shc += int(mod.get("implanted_shc") or 0)
+            frida_present = any("frida-agent" in f.name.lower() for f in mem_dir.rglob("*.dll"))
+            pe_sieve_findings = {
+                "pids_scanned": pids_scanned,
+                "modified_total": modified_total,
+                "patched": patched,
+                "iat_hooked": iat_hooked,
+                "implanted_pe": implanted_pe,
+                "implanted_shc": implanted_shc,
+                "frida_present": frida_present,
+                "note": ("frida-agent.dll detected in scanned process; API hook "
+                         "trampolines account for patched/shellcode artifacts unless correlated"
+                         if frida_present else "scanned process memory anomalies"),
+            }
     findings["memory"] = {
         "dumps": len(dumps),
         "bytes": sum(f.stat().st_size for f in dumps if f.is_file()),
@@ -675,6 +714,7 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
             "reason": windbg.get("skipped") or windbg.get("error"),
         },
         "triage": _triage_dumps(dyn_dir, dumps),
+        **({"pe_sieve_findings": pe_sieve_findings} if pe_sieve_findings is not None else {}),
     }
     if not dumps:
         if transfer_incomplete:

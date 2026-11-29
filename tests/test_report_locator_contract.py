@@ -1131,3 +1131,92 @@ def test_memory_coverage_claim_includes_exact_raw_bytes(tmp_path):
     assert "128665914 bytes" in md
     assert "128.7 MB" in md
     assert "122.7 MiB" in md
+
+
+def test_report_section_9_is_populated_and_yara_filters_crt(tmp_path):
+    """W13 + W14 + W15: Section 9 must render cited quality/interpretation lines,
+    PE-sieve findings must cite findings.json, and yara_gen must resolve the parent
+    SHA on 4-mode packs while filtering MSVC CRT boilerplate strings."""
+    from winre import yara_gen
+
+    pack_root = _pack(tmp_path)
+    (pack_root / "dynamic").mkdir(parents=True, exist_ok=True)
+    (pack_root / "dynamic" / "STAGE.json").write_text(json.dumps({"detonation_ran": True}), encoding="utf-8")
+    (pack_root / "dynamic" / "META.json").write_text(json.dumps({"detonation_ran": True, "sample_pid": 5804}), encoding="utf-8")
+    (pack_root / "dynamic" / "network_intel.json").write_text(json.dumps({
+        "captures": [{"name": "eth0", "dns_queries": ["evil.c2.example", "1.77.168.192.in-addr.arpa"], "http_requests": []}]
+    }), encoding="utf-8")
+    qj = json.loads((pack_root / "quick" / "quick.json").read_text(encoding="utf-8"))
+    qj["evidence"]["strings"] = {"strings": [
+        "!This program cannot be run in DOS mode.",
+        "CorExitProcess",
+        "mscoree.dll",
+        "Microsoft Visual C++ Runtime Library",
+        "UniquePayloadMutexName_XYZ",
+    ]}
+    (pack_root / "quick" / "quick.json").write_text(json.dumps(qj), encoding="utf-8")
+    dp = json.loads((pack_root / "deep" / "deep.json").read_text(encoding="utf-8"))
+    dp["agent"]["history"].append({
+        "tool": "xor_string_search",
+        "result": {"candidates": [{"text": "DecodedXorCampaignTag"}]},
+    })
+    (pack_root / "deep" / "deep.json").write_text(json.dumps(dp), encoding="utf-8")
+
+    section_dir = tmp_path / SHA / "dynamic"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    import shutil
+    for sub in ("intake", "quick", "deep", "dynamic", "yara", "report"):
+        if (pack_root / sub).exists():
+            shutil.copytree(pack_root / sub, section_dir / sub, dirs_exist_ok=True)
+    shutil.copy2(pack_root / "META.json", section_dir / "META.json")
+
+    yrep = yara_gen.generate_rules(section_dir, section_dir / "yara")
+    assert yrep["rule_id"] == f"CADRE_{SHA[:8]}"
+    assert yrep["sha256"] == SHA
+    yar_txt = Path(yrep["yara"]).read_text(encoding="utf-8")
+    assert "CorExitProcess" not in yar_txt
+    assert "mscoree.dll" not in yar_txt
+    assert "evil.c2.example" in yar_txt
+    assert "DecodedXorCampaignTag" in yar_txt
+    assert "UniquePayloadMutexName_XYZ" in yar_txt
+
+    (section_dir / "composite.json").write_text(json.dumps({
+        "level": "suspicious", "confidence": "medium", "deciding_mode": "static",
+        "sources": {"static": {"level": "suspicious"}},
+        "conflicts": [{"kind": "downgrade", "from": "agentic", "to": "static", "levels": ["malicious", "suspicious"]}],
+    }), encoding="utf-8")
+    (section_dir / "findings.json").write_text(json.dumps({
+        "schema": "winre-findings/v1", "mode": "dynamic", "sha256": SHA, "ok": True,
+        "findings": {
+            "memory": {
+                "dumps": 1, "bytes": 1024,
+                "pe_sieve_findings": {
+                    "pids_scanned": [5804], "modified_total": 8,
+                    "patched": 3, "implanted_pe": 0, "implanted_shc": 5,
+                    "frida_present": True,
+                },
+            },
+        },
+        "correlation": {"status": "partial", "counts": {"confirmed": 0, "unverifiable": 2}},
+    }), encoding="utf-8")
+    (section_dir / "artifact-manifest.json").write_text(json.dumps({
+        "artifact_count": 42, "coverage_gaps": [],
+    }), encoding="utf-8")
+
+    reporting.build_report_v3(section_dir, review_claims=False)
+    md = (section_dir / "report" / "REPORT-TECHNICAL-v3.md").read_text(encoding="utf-8")
+    sec9 = md.split("## 9. Quality and interpretation", 1)[1].split("## Evidence locator keys", 1)[0]
+    assert "Analysis mode `dynamic`" in sec9
+    assert "Composite selection: deciding mode `static`" in sec9
+    assert "Cross-mode conflict (downgrade)" in sec9
+    assert "pe-sieve memory scan:" in md
+    loc_manifest = json.loads((section_dir / "report" / "evidence-locators.json").read_text(encoding="utf-8"))
+    targeted_sec9 = [
+        c for c in loc_manifest["claims"]
+        if any(tok in c["text"] for tok in (
+            "Analysis mode", "Composite selection", "Cross-mode conflict",
+            "Dynamic telemetry scope", "Pack inventory records", "pe-sieve memory scan",
+        ))
+    ]
+    assert len(targeted_sec9) == 6
+    assert all(c["locators"] for c in targeted_sec9)

@@ -116,3 +116,12 @@ def test_agentic_dbg_runs_a_deterministic_oep_probe_when_no_packer_signal(monkey
     window = next(row for row in result["history"]
                   if row.get("tool") == "x64dbg_run_window")
     assert window["reason"] == "mandatory bounded debugger observation window"
+
+
+def test_quick_brief_flags_crt_heavy_strings_for_xor_search():
+    brief = agentic._quick_brief({
+        "evidence": {
+            "strings": {"strings": ["!This program cannot be run in DOS mode.", "CorExitProcess", "mscoree.dll"]},
+        }
+    })
+    assert "xor_string_search" in brief

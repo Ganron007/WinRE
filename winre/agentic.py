@@ -1006,6 +1006,10 @@ def _quick_brief(quick: dict | None) -> str:
         hs = [str(h).split()[0] for h in (ys.get("high_signal") or []) if str(h).strip()]
         if hs:
             parts.append("yarascan high-signal: " + ", ".join(hs[:3]))
+    st = ev.get("strings") or ev.get("strings_tool") or {}
+    raw_strs = [str(x).lower() for x in (st.get("strings") or [])[:40]]
+    if any(tok in s for s in raw_strs for tok in ("corexitprocess", "mscoree.dll", "visual c++ runtime")):
+        parts.append("strings appear CRT/compiler-heavy — run xor_string_search for encoded payloads")
     if not parts:
         return ""
     return "Quick triage already found: " + "; ".join(parts) + ". "
@@ -1949,7 +1953,7 @@ why it held.
 Your job:
 1. Ground the verdict first: pe_parse + capa + malcat_analyze
    (+ pe_import_signals). Then 1-3 targeted calls: ghidra/ida SQL for
-   functions/strings, floss/xor_string_search if strings are garbage,
+   functions/strings, floss/xor_string_search when strings are garbage or CRT/compiler boilerplate,
    ghidra_decompile on the most suspicious function, speakeasy_emulate
    for behavioral confirmation.
    Do not repeat identical calls — reuse earlier outputs.

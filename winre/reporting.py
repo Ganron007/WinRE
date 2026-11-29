@@ -1503,6 +1503,15 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                 raw_bytes = int(mem.get("bytes") or 0)
                 A(f"  - memory: {mem['dumps']} dumps, {raw_bytes} bytes "
                   f"({raw_bytes / 1e6:.1f} MB / {raw_bytes / 1048576:.1f} MiB)")
+            psf = mem.get("pe_sieve_findings") if isinstance(mem, dict) else None
+            if isinstance(psf, dict):
+                set_evidence("findings.json#$.findings.memory.pe_sieve_findings")
+                A(f"  - pe-sieve memory scan: pids={psf.get('pids_scanned')}, "
+                  f"modified={psf.get('modified_total')} "
+                  f"(patched={psf.get('patched')}, "
+                  f"implanted_pe={psf.get('implanted_pe')}, "
+                  f"implanted_shc={psf.get('implanted_shc')}, "
+                  f"frida_present={psf.get('frida_present')})")
             lim = dvi.get("limitations") or []
             if lim:
                 lim_cov_refs = [
@@ -1693,6 +1702,50 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
 
     A("## 9. Quality and interpretation")
     A("")
+    set_evidence("META.json#$.mode", "deep/deep.json#$.agent.source")
+    A(f"- Analysis mode `{pack_mode}` used `{src}` for deep-stage assessment.")
+    if composition.get("deciding_mode"):
+        set_evidence("composite.json#$.level",
+                     "composite.json#$.confidence",
+                     "composite.json#$.deciding_mode",
+                     "composite.json#$.sources")
+        A(f"- Composite selection: deciding mode `{composition['deciding_mode']}` -> "
+          f"**{str(selected_level or 'unknown').upper()}** "
+          f"(confidence: {selected_confidence or 'unknown'}).")
+    for c_idx, c in enumerate(composition.get("conflicts") or []):
+        if not isinstance(c, dict):
+            continue
+        set_evidence(f"composite.json#$.conflicts[{c_idx}]",
+                     "composite.json#$.deciding_mode")
+        if c.get("kind") == "downgrade":
+            A(f"- Cross-mode conflict (downgrade): `{c.get('from')}` -> `{c.get('to')}` "
+              f"({c.get('levels')}).")
+        else:
+            A(f"- Cross-mode conflict ({c.get('kind')}): {c.get('detail') or c.get('from')}.")
+    if verdict.get("verdict_floored"):
+        set_evidence("deep/deep.json#$.agent.verdict.verdict_floored",
+                     "deep/deep.json#$.agent.verdict.floor_source",
+                     "deep/deep.json#$.agent.verdict.original_verdict")
+        A(f"- Verdict floor applied from `{verdict.get('floor_source')}` "
+          f"(original deep verdict `{verdict.get('original_verdict')}` superseded).")
+    corr_obj = finding_record.get("correlation") or {}
+    corr_counts = corr_obj.get("counts") or {}
+    if corr_counts:
+        set_evidence("findings.json#$.correlation.status",
+                     "findings.json#$.correlation.counts")
+        A(f"- Dynamic telemetry scope: correlation status `{corr_obj.get('status')}` "
+          f"(confirmed={corr_counts.get('confirmed', 0)}, "
+          f"unverifiable={corr_counts.get('unverifiable', 0)}).")
+    pack_manifest_obj = _load(pack_root / "artifact-manifest.json")
+    if isinstance(pack_manifest_obj, dict) and pack_manifest_obj.get("artifact_count") is not None:
+        raw_gaps = pack_manifest_obj.get("coverage_gaps")
+        gap_count = (len(raw_gaps) if isinstance(raw_gaps, (list, tuple, set, dict))
+                     else int(raw_gaps or 0))
+        set_evidence("artifact-manifest.json#$.artifact_count",
+                     "artifact-manifest.json#$.coverage_gaps")
+        A(f"- Pack inventory records {pack_manifest_obj.get('artifact_count')} artifact(s) "
+          f"and {gap_count} coverage gap(s).")
+    set_evidence()
     # Each report line cites a stable evidence-key. Keep the full relative file
     # and field locator beside the report, not in a human-readable sentence.
     L.append("")
