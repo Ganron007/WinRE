@@ -384,7 +384,7 @@ def test_debugger_down_refuses_and_falls_back(monkeypatch):
 
     reg = ToolRegistry("s1.exe", SHA, {}, mode="remote")
     r = reg.x64dbg_oep()
-    assert len(ensure_calls) == 1 and ensure_calls[0]["wait_s"] == 45
+    assert len(ensure_calls) == 1 and ensure_calls[0]["wait_s"] == 90
     assert "x64dbg MCP :9094 unavailable" in (r.get("error") or "")
     assert "did not open" in (r.get("error") or "")
     assert not hit

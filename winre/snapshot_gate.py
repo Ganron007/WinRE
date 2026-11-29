@@ -363,6 +363,9 @@ def attest(action: str, *, sha: str = "", verify_marker: bool = True) -> dict:
 # can say so out loud.
 # -------------------------------------------------------------------------
 
+DEFAULT_SNAPSHOT = "GOLD-2026-11-10"
+
+
 def hypervisor_cfg() -> dict | None:
     """Report-only. WinRE does NOT revert snapshots (operator directive).
 
@@ -382,6 +385,15 @@ def hypervisor_cfg() -> dict | None:
                         "OPERATOR action, and it buys no extra execution "
                         "budget."}
     return None
+
+
+def snapshot_name() -> str:
+    """Resolve configured clean baseline snapshot label for UI/restore hints."""
+    hc = hypervisor_cfg()
+    if hc and hc.get("snapshot"):
+        return str(hc["snapshot"])
+    env = os.environ.get("WINRE_SNAPSHOT", "").strip()
+    return env or DEFAULT_SNAPSHOT
 
 
 # --- preflight (the one call sites use) ---------------------------------------
@@ -420,6 +432,7 @@ def gate_status(cfg: dict | None = None, *, probe: bool = True) -> dict:
         blocked, reason = (m == "enforce"), "VM dirty (no clean marker)"
     return {"mode": m, "marker": marker, "vm_state": state,
             "ledger_clean": clean_ledger, "hypervisor": hc,
+            "snapshot": snapshot_name(),
             "blocked": blocked, "reason": reason,
             "marker_path": MARKER}
 

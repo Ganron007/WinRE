@@ -142,3 +142,115 @@ def test_verify_fails_when_the_firewall_is_enabled():
     assert "Windows Firewall is ENABLED on:" in verify
     assert "no inbound block rule shadows the debugger MCP allow rules" in verify
     assert "firewall is disabled - no rule can shadow the debugger MCP" in verify
+
+
+def test_ensure_mcp_retries_launch_mid_wait_and_reports_ports_tried(monkeypatch):
+    """W10: wait_s >= 40 retries _launch_on_vm mid-wait when the scheduled task
+    misses its initial startup, and timeout diagnostics expose ports_tried."""
+    now = [1000.0]
+    launches: list[int] = []
+    heals: list[str] = []
+
+    monkeypatch.setattr(M.time, "time", lambda: now[0])
+    monkeypatch.setattr(M.time, "sleep", lambda s: now.__setitem__(0, now[0] + s + 10.0))
+    monkeypatch.setattr(M, "_heal_firewall_vm", lambda cfg: heals.append("heal") or {})
+    monkeypatch.setattr(M, "_running_arch_vm", lambda cfg: None)
+    monkeypatch.setattr(M, "xdbg_arch", lambda sample, cfg=None: 32)
+    monkeypatch.setattr(M, "_launch_on_vm", lambda cfg, arch: launches.append(arch) or True)
+    monkeypatch.setattr(M.X64DbgClient, "__init__",
+                        lambda self, *a, **k: _FakeClient.__init__(self, *a, **k))
+    monkeypatch.setattr(M.X64DbgClient, "forget_port", classmethod(lambda cls: None))
+    monkeypatch.setattr(M.X64DbgClient, "MCP_PORTS", [9094, 9095], raising=False)
+
+    # First check down, first poll down, then retry fires and next poll succeeds
+    polls = {"n": 0}
+
+    def recover_after_retry(self):
+        polls["n"] += 1
+        return polls["n"] >= 4
+
+    monkeypatch.setattr(M.X64DbgClient, "is_up", recover_after_retry)
+    ok, info = M.ensure_mcp(cfg={"host": "192.168.77.42"}, wait_s=40, sample=None)
+    assert ok is True, info
+    assert info["launched"] is True
+    assert info["launch_retried"] is True
+    assert len(launches) == 2
+
+    # When never up, failure payload names both ports_tried and retried status
+    launches.clear()
+    now[0] = 2000.0
+    monkeypatch.setattr(M.X64DbgClient, "is_up", lambda self: False)
+    ok2, info2 = M.ensure_mcp(cfg={"host": "192.168.77.42"}, wait_s=40, sample=None)
+    assert ok2 is False
+    assert info2["launch_retried"] is True
+    assert info2["ports_tried"] == [9094, 9095]
+    assert "x32dbg.exe" in info2["error"]
+    assert len(launches) == 2
+
+
+def test_agentic_dbg_gate_passes_90s_wait_and_cfg(monkeypatch):
+    """W10: ToolRegistry._dbg_gate passes wait_s=90 and its own cfg to ensure_mcp."""
+    from winre import agentic, snapshot_gate
+
+    seen: dict = {}
+    cfg = {"host": "192.168.77.42", "user": "flare"}
+    reg = agentic.ToolRegistry("sample.exe", "a" * 64, cfg=cfg, mode="remote")
+
+    monkeypatch.setattr(snapshot_gate, "preflight", lambda *_a, **_kw: {"allowed": True})
+    monkeypatch.setattr(agentic.remote_driver, "mcp_autostart_enabled", lambda: True)
+    monkeypatch.setattr(M, "stage_safe_sample", lambda *_a, **_kw: r"C:\samples\sample_safe.exe")
+
+    def fake_ensure(*, wait_s=0, sample=None, cfg=None):
+        seen["wait_s"] = wait_s
+        seen["sample"] = sample
+        seen["cfg"] = cfg
+        return True, {"port": 9095, "launched": True}
+
+    monkeypatch.setattr(M, "ensure_mcp", fake_ensure)
+    err = reg._dbg_gate()
+    assert err is None
+    assert seen["wait_s"] == 90
+    assert seen["cfg"] == cfg
+
+
+def test_remote_deep_refreshes_x64dbg_ports_from_dbg_ensure(tmp_path, monkeypatch):
+    """W10: deep.json -> mcp.x64dbg_ports refreshes from on-demand dbg_ensure so
+    boot-time False health checks don't stay stale after ensure_mcp succeeds."""
+    import json
+    from winre import agentic, debug_monitor, remote_driver
+    from winre.evidence import EvidencePack
+
+    sha = "e" * 64
+    pack = EvidencePack(tmp_path / "logs", sha, mode="dbg").ensure()
+    pack.write("quick", "quick.json", {"verdict": "suspicious"})
+    (pack.root / "META.json").write_text(json.dumps({"run_id": "f" * 32}), encoding="utf-8")
+
+    monkeypatch.setattr(remote_driver, "_verified_remote_sample", lambda *_a, **_kw: r"C:\samples\s.exe")
+    monkeypatch.setattr(remote_driver, "ensure_mcp_servers", lambda cfg: {"ok": True})
+    monkeypatch.setattr(remote_driver, "remote_mcp_health",
+                        lambda cfg: {"x64dbg": False, "x64dbg_ports": {"9094": False, "9095": False}})
+    monkeypatch.setattr(remote_driver, "malcat_installed", lambda cfg: False)
+    monkeypatch.setattr(remote_driver, "_pull_unpack_artifact", lambda *_a, **_kw: None)
+    monkeypatch.setattr(debug_monitor, "start_remote",
+                        lambda cfg, run_id: {"requested": True, "status": "started"})
+    monkeypatch.setattr(debug_monitor, "stop_and_pull",
+                        lambda *_a, **_kw: {"ok": True, "summary": {"observed": True}})
+    monkeypatch.setattr(debug_monitor, "cleanup_active_processes",
+                        lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(M, "keep_debugger", lambda: True)
+    monkeypatch.setattr(agentic, "run_langgraph_deep_dive", lambda *_a, **_kw: {
+        "source": "llm_judge",
+        "verdict": {"verdict": "malicious", "confidence": 0.9, "key_evidence": ["x"]},
+        "history": [],
+        "dbg_ensure": {"port": 9095, "launched": True},
+    })
+
+    res = remote_driver.remote_deep(
+        "s.exe", pack, {"host": "192.168.77.42"}, dry_llm=True, sha=sha,
+        dynamic=True, mode="agentic", run_id="f" * 32,
+    )
+    assert res["mcp"]["x64dbg"] is True
+    assert res["mcp"]["x64dbg_ports"]["9095"] is True
+    deep = json.loads((pack.stages["deep"] / "deep.json").read_text(encoding="utf-8"))
+    assert deep["mcp"]["x64dbg"] is True
+    assert deep["mcp"]["x64dbg_ports"]["9095"] is True

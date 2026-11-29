@@ -447,6 +447,8 @@ def ensure_mcp(base: str | None = None, wait_s: int = 90,
         # wait for MCP to come up (port re-resolved each poll: a freshly
         # launched x32dbg answers on 9095, a killed x64dbg leaves nothing)
         deadline = time.time() + wait_s
+        retried_launch = False
+        half_mark = time.time() + min(max(wait_s // 2, 1), 45)
         while time.time() < deadline:
             time.sleep(3)
             X64DbgClient.forget_port()
@@ -455,7 +457,13 @@ def ensure_mcp(base: str | None = None, wait_s: int = 90,
                 info["launched"] = True
                 info["port"] = _port_of(xc)
                 return True, info
-        return False, {**info, "error": _not_up(wait_s, arch)}
+            if not retried_launch and wait_s >= 40 and time.time() >= half_mark:
+                retried_launch = True
+                info["launch_retried"] = True
+                _heal_firewall_vm(cfg)
+                _launch_on_vm(cfg, arch)
+        return False, {**info, "ports_tried": list(X64DbgClient.MCP_PORTS),
+                       "error": _not_up(wait_s, arch)}
 
 
 def restart_mcp(wait_s: int = 90,

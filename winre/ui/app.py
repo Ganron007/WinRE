@@ -957,12 +957,13 @@ def create_app() -> "Flask":
                 from winre import snapshot_gate
                 gate_st = snapshot_gate.gate_status()
                 if snapshot_gate.mode() == "enforce" and gate_st.get("blocked"):
+                    snap = snapshot_gate.snapshot_name()
                     return jsonify({
                         "ok": False,
                         "blocked": True,
                         "error": (
                             f"VM snapshot gate blocked: {gate_st.get('reason')}. "
-                            "Restore snapshot GOLD-2026-10-23 and reapply before running dynamic or agentic-dbg stage."
+                            f"Restore snapshot {snap} and reapply before running dynamic or agentic-dbg stage."
                         ),
                         "gate": gate_st,
                     }), 412
@@ -1075,12 +1076,13 @@ def create_app() -> "Flask":
             from winre import snapshot_gate
             gate_st = snapshot_gate.gate_status()
             if snapshot_gate.mode() == "enforce" and gate_st.get("blocked"):
+                snap = snapshot_gate.snapshot_name()
                 return jsonify({
                     "ok": False,
                     "blocked": True,
                     "error": (
                         f"VM snapshot gate blocked: {gate_st.get('reason')}. "
-                        "Restore snapshot GOLD-2026-10-23 and reapply before running dynamic stage."
+                        f"Restore snapshot {snap} and reapply before running dynamic stage."
                     ),
                     "gate": gate_st,
                 }), 412
@@ -1113,7 +1115,7 @@ def create_app() -> "Flask":
                 if stage == "dynamic":
                     out = _rd.remote_dynamic(
                         name, sha, pack, cfg,
-                        int(body.get("max_seconds", 45)),
+                        int(body.get("max_seconds", 150)),
                         bool(body.get("pesieve", False)))
                     return {"ok": True, "result": out}
                 if stage == "deep":
@@ -1317,9 +1319,11 @@ def create_app() -> "Flask":
             return render_template("packs.html", packs=_packs(),
                                    error=f"pack not found: {sha}"), 404
         from winre.agentic import TOOL_NAMES
+        from winre import snapshot_gate
         return render_template("pack.html", pack=detail,
                                tools=sorted(TOOL_NAMES),
-                               tool_defaults=_TOOL_DEFAULT_ARGS)
+                               tool_defaults=_TOOL_DEFAULT_ARGS,
+                               snapshot_name=snapshot_gate.snapshot_name())
 
     @app.route("/packs/<sha>/export")
     def pack_export(sha: str):
@@ -1349,7 +1353,7 @@ def create_app() -> "Flask":
         if not _valid_sha(sha):
             abort(400, "invalid sha")
         mode = request.args.get("mode")
-        root = _section_root(sha, mode).resolve()
+        root = (_section_root(sha, mode) if mode else (LOGS_DIR / sha)).resolve()
         if not root.is_dir():
             return jsonify({"error": "not found"}), 404
         cap = EXPORT_SIZE_CAP

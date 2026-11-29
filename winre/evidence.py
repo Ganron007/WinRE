@@ -391,6 +391,92 @@ def archive_stage_for_fresh_run(pack, stage: str = "dynamic") -> dict:
     return out
 
 
+def archive_root_provenance_for_new_run(pack: "EvidencePack",
+                                         new_run_id: str) -> dict:
+    """Preserve prior mode-root provenance before a new run_id takes over.
+
+    W11 (2026-11-29): when standalone `winre.pipeline` runs on a SHA/mode that
+    previously executed under an external caller (e.g. RevAI with its own
+    `run_id`), overwriting `<mode>/META.json` immediately erases the prior
+    run's identity. Snapshot the prior root metadata/audit/findings into
+    `previous_runs/run_<ts>_<prev_run_id>/` and append `previous_runs/runs_index.json`
+    so prior-run provenance stays resolvable without breaking active-run locks.
+    """
+    out: dict = {"archived": False, "previous_run_id": None,
+                 "preserved_previous_run": None}
+    try:
+        import shutil
+        meta_path = pack.root / "META.json"
+        if not meta_path.is_file():
+            return out
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            prev_meta = None
+        if not isinstance(prev_meta, dict):
+            return out
+        prev_run_id = str(prev_meta.get("run_id") or "").strip()
+        if not prev_run_id or prev_run_id == str(new_run_id or "").strip():
+            return out
+        root_candidates = (
+            "META.json", "audit.json", "findings.json", "composite.json",
+            "execution_plan.json", "stage_trace.json", "artifact-manifest.json",
+        )
+        has_state = any((pack.root / name).is_file() for name in root_candidates[1:])
+        dyn_meta = pack.stages["dynamic"] / "META.json"
+        if not has_state and prev_meta.get("status") != "completed" and not dyn_meta.is_file():
+            return out
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        dest = pack.root / "previous_runs" / f"run_{stamp}_{prev_run_id[:12]}"
+        suffix = 1
+        while dest.exists():
+            suffix += 1
+            dest = pack.root / "previous_runs" / f"run_{stamp}_{prev_run_id[:12]}-{suffix}"
+        dest.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        for name in root_candidates:
+            src = pack.root / name
+            if src.is_file():
+                shutil.copy2(src, dest / name)
+                copied += 1
+        for dname, alias in (("META.json", "dynamic_META.json"),
+                             ("META.job.json", "dynamic_META.job.json"),
+                             ("STAGE.json", "dynamic_STAGE.json")):
+            src = pack.stages["dynamic"] / dname
+            if src.is_file():
+                shutil.copy2(src, dest / alias)
+                copied += 1
+        rel_dest = f"previous_runs/{dest.name}"
+        idx_path = pack.root / "previous_runs" / "runs_index.json"
+        try:
+            idx = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.is_file() else {}
+            if not isinstance(idx, dict) or not isinstance(idx.get("runs"), list):
+                idx = {"runs": []}
+        except (OSError, json.JSONDecodeError):
+            idx = {"runs": []}
+        idx["runs"].append({
+            "run_id": prev_run_id,
+            "archived_at": utcnow(),
+            "archive_dir": rel_dest,
+            "mode": prev_meta.get("mode") or pack.mode,
+            "status": prev_meta.get("status"),
+            "verdict": prev_meta.get("verdict"),
+            "truly_green": prev_meta.get("truly_green"),
+            "superseded_by_run_id": new_run_id,
+        })
+        idx_path.write_text(json.dumps(idx, indent=2, default=str) + "\n",
+                            encoding="utf-8")
+        out.update({
+            "archived": True,
+            "previous_run_id": prev_run_id,
+            "preserved_previous_run": rel_dest,
+            "copied_files": copied,
+        })
+    except Exception as e:  # noqa: BLE001
+        out["archive_error"] = str(e)[:160]
+    return out
+
+
 def mark_dynamic_not_requested(pack: "EvidencePack") -> dict:
     """Fresh dynamic/STAGE.json + SKIP.json for a run that never detonated.
 

@@ -142,9 +142,12 @@
       document.body.removeChild(ta); done();
     }
   };
-  // enhance any <span class="copyable" data-copy="...">: needs a sibling button
-  document.addEventListener('DOMContentLoaded', () => {
+  // enhance sortable table headers regardless of whether DOMContentLoaded already fired
+  function wireSortable(){
+    const numRe = /^-?\d+(?:\.\d+)?$/;
     document.querySelectorAll('table th.sortable').forEach(th => {
+      if (th.dataset.sortWired) return;
+      th.dataset.sortWired = '1';
       th.addEventListener('click', () => {
         const table = th.closest('table');
         const idx = Array.from(th.parentElement.children).indexOf(th);
@@ -158,19 +161,26 @@
           .sort((a, b) => {
             const av = a.cells[idx] ? a.cells[idx].textContent.trim() : '';
             const bv = b.cells[idx] ? b.cells[idx].textContent.trim() : '';
-            const an = parseFloat(av), bn = parseFloat(bv);
-            const cmp = (!isNaN(an) && !isNaN(bn)) ? an - bn
+            const cmp = (numRe.test(av) && numRe.test(bv))
+              ? parseFloat(av) - parseFloat(bv)
               : av.localeCompare(bv);
             return asc ? cmp : -cmp;
           })
           .forEach(row => tbody.appendChild(row));
       });
     });
-  });
-  // keyboard: g+h/g+r/g+c/g+m/g+s jumps, / focuses palette, ? shows help
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', wireSortable);
+  } else { wireSortable(); }
+  // keyboard: g+h/g+r/g+c/g+m/g+s jumps, / focuses palette, ? shows help, esc closes help
   const ROUTES = { h: '/', r: '/run', c: '/packs', m: '/mcp', s: '/settings' };
   let pendingG = false;
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const k = document.getElementById('kbdhelp');
+      if (k) { k.remove(); return; }
+    }
     if (e.target.matches('input, textarea, select')) return;
     if (pendingG) {
       pendingG = false;
@@ -178,7 +188,7 @@
       if (r) { e.preventDefault(); location.href = r; return; }
     }
     if (e.key.toLowerCase() === 'g') { pendingG = true;
-      setTimeout(() => { pendingG = false; }, 900); return; }
+      setTimeout(() => { pendingG = false; }, 2000); return; }
     if (e.key === '/') { e.preventDefault(); togglePalette(true); }
     if (e.key === '?') { e.preventDefault(); toggleKbdHelp(); }
   });

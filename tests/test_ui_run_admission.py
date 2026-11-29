@@ -157,4 +157,24 @@ def test_stage_dynamic_refused_with_412_when_gate_blocked(tmp_path,
     assert j["ok"] is False
     assert j["blocked"] is True
     assert "VM snapshot gate blocked" in j["error"]
+    assert "GOLD-2026-10-23" not in j["error"]
+    assert snapshot_gate.DEFAULT_SNAPSHOT in j["error"]
     assert not ui_app._run_state["running"]
+
+
+def test_pack_page_manual_controls_and_snapshot_defaults(tmp_path, monkeypatch):
+    """W8: pack page shows all 4 modes, uses 150s dynamic default, and dynamic snapshot name."""
+    client = _client(tmp_path, monkeypatch)
+    pack_root = tmp_path / SHA / "agentic"
+    for st in ("intake", "quick", "deep", "dynamic", "yara", "report"):
+        (pack_root / st).mkdir(parents=True, exist_ok=True)
+    (pack_root / "META.json").write_text(json.dumps({
+        "sha256": SHA, "mode": "agentic", "pack_mode": "agentic", "status": "completed",
+    }), encoding="utf-8")
+    monkeypatch.setenv("WINRE_SNAPSHOT", "GOLD-CUSTOM-TEST")
+    page = client.get(f"/packs/{SHA}?mode=agentic").get_data(as_text=True)
+    assert "GOLD-2026-10-23" not in page
+    assert "GOLD-CUSTOM-TEST" in page
+    assert "max_seconds: 150" in page
+    for m in ("agentic", "static", "dbg", "dynamic"):
+        assert f"/packs/{SHA}?mode={m}" in page

@@ -750,8 +750,10 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
                                        "aborted": True,
                                        "aborted_reason": str(e)}}}
     from .run_nonce import new_run_id, normalize_run_id
+    from .evidence import archive_root_provenance_for_new_run
     run_id = normalize_run_id(run_id) if run_id else new_run_id()
     pack = EvidencePack(LOGS_DIR, sha, mode=pack_mode).ensure()
+    archive_root_provenance_for_new_run(pack, run_id)
     results: dict = {}
     (pack.root / "META.json").write_text(json.dumps({
         "sha256": sha, "mode": pack_mode, "pack_mode": pack_mode,

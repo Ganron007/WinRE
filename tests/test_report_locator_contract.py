@@ -1013,3 +1013,80 @@ def test_the_created_files_line_reports_unconfirmed_separately(tmp_path):
     assert "without a confirmed write" in md, (
         "unconfirmed entries must still be reported as such")
     assert "confirmed file writes on drop-target paths" not in md
+
+
+def test_large_imports_and_failed_pe_ghidra_never_emit_uncited_claims(tmp_path):
+    """W9: oversized pe.imports and failed pe/ghidra runs must never publish
+    empty locators or contradict error excerpts with '0 functions'."""
+    pack_big = _pack(tmp_path / "big")
+    qj = json.loads((pack_big / "quick" / "quick.json").read_text(encoding="utf-8"))
+    qj["evidence"]["pe"]["imports"] = [
+        {"dll": f"KERNEL{i}.dll", "functions": [f"FuncNameLong_{i}_{j}" for j in range(40)]}
+        for i in range(12)
+    ]
+    qj["evidence"]["pe_import_signals"] = {"import_count": 480, "signals": []}
+    (pack_big / "quick" / "quick.json").write_text(json.dumps(qj), encoding="utf-8")
+    reporting.build_report_v3(pack_big, review_claims=False)
+    manifest = json.loads(
+        (pack_big / "report" / "evidence-locators.json").read_text(encoding="utf-8"))
+    pe_claims = [c for c in manifest["claims"]
+                 if any(tok in c["text"] for tok in ("Imports", "KERNEL0", "import", "Sections", "Machine:"))]
+    assert pe_claims and not [c for c in pe_claims if not c["locators"]], (
+        f"PE claims without locators: {[c for c in pe_claims if not c['locators']]}")
+
+    pack_err = _pack(tmp_path / "err")
+    qj2 = json.loads((pack_err / "quick" / "quick.json").read_text(encoding="utf-8"))
+    qj2["evidence"]["pe"] = {"ok": False, "error": "Unable to read the DOS Header", "tool": "pefile"}
+    qj2["evidence"]["ghidra"] = {"error": "ghidrasql server died during startup"}
+    (pack_err / "quick" / "quick.json").write_text(json.dumps(qj2), encoding="utf-8")
+    reporting.build_report_v3(pack_err, review_claims=False)
+    md_err = (pack_err / "report" / "REPORT-TECHNICAL-v3.md").read_text(encoding="utf-8")
+    manifest2 = json.loads(
+        (pack_err / "report" / "evidence-locators.json").read_text(encoding="utf-8"))
+    assert "Machine: `None`" not in md_err
+    assert "Ghidra: 0 functions" not in md_err
+    assert "Ghidra: failed/unavailable" in md_err
+    err_claims = [c for c in manifest2["claims"]
+                  if any(tok in c["text"] for tok in ("DOS Header", "Ghidra:", "pefile"))]
+    assert err_claims and not [c for c in err_claims if not c["locators"]], (
+        f"error claims without locators: {[c for c in err_claims if not c['locators']]}")
+
+
+def test_behavior_context_and_oversized_capture_keep_leaf_locators(tmp_path):
+    """W9: Section 6 behavior notes and >6 KB network_intel captures must cite
+    resolvable leaf locators instead of losing all refs to the 6 KB cap."""
+    pack_root = _pack(tmp_path)
+    qj = json.loads((pack_root / "quick" / "quick.json").read_text(encoding="utf-8"))
+    pad_strings = [f"PADDING_STRING_{i}_" + ("x" * 60) for i in range(120)]
+    pad_strings[5] = "evil-c2.example.com"
+    pad_strings[6] = "--silent"
+    pad_strings[7] = "Global\\Mtx1"
+    qj["evidence"]["strings_tool"] = {"strings": pad_strings}
+    qj["evidence"]["floss"] = {"decoded_strings": [f"FLOSS_{i}_" + ("y" * 60) for i in range(120)]}
+    (pack_root / "quick" / "quick.json").write_text(json.dumps(qj), encoding="utf-8")
+
+    (pack_root / "dynamic").mkdir(parents=True, exist_ok=True)
+    (pack_root / "dynamic" / "STAGE.json").write_text(json.dumps({"detonation_ran": True}), encoding="utf-8")
+    (pack_root / "dynamic" / "META.json").write_text(json.dumps({"detonation_ran": True, "sample_pid": 123}), encoding="utf-8")
+    big_dns = [f"host-{i}-" + ("a" * 40) + ".example.com" for i in range(130)]
+    (pack_root / "dynamic" / "network_intel.json").write_text(json.dumps({
+        "captures": [{"name": "eth0", "dns_queries": big_dns[:40], "http_requests": ["GET /a"],
+                      "tls_sni": [], "stats": {"packets": 10}, "padding": "z" * 4000}]
+    }), encoding="utf-8")
+    (pack_root / "findings.json").write_text(json.dumps({
+        "schema": "winre-findings/v1", "mode": "dynamic", "sha256": SHA, "ok": True,
+        "findings": {"network": {"pcap_deep_dive": "DNS queries observed on eth0"}},
+    }), encoding="utf-8")
+    reporting.build_report_v3(pack_root, review_claims=False)
+    manifest = json.loads(
+        (pack_root / "report" / "evidence-locators.json").read_text(encoding="utf-8"))
+    targeted = [c for c in manifest["claims"]
+                if any(tok in c["text"] for tok in ("FLOSS_", "evil-c2.example.com", "--silent", "Mtx1", "eth0", "DNS queries"))]
+    empty = [c for c in targeted if not c["locators"]]
+    assert targeted and not empty, f"targeted claims without locators: {empty}"
+    refs = {v["reference"] for v in manifest["locators"].values()}
+    assert "quick/quick.json#$.evidence.floss.decoded_strings[0]" in refs
+    assert "quick/quick.json#$.evidence.strings_tool.strings[5]" in refs
+    assert "quick/quick.json#$.evidence.strings_tool.strings[6]" in refs
+    assert "quick/quick.json#$.evidence.strings_tool.strings[7]" in refs
+    assert "dynamic/network_intel.json#$.captures[0].dns_queries" in refs

@@ -682,8 +682,9 @@ class ToolRegistry:
             if remote_driver.mcp_autostart_enabled():
                 try:
                     from winre.mcp.x64dbg_manager import ensure_mcp
-                    ok, info = ensure_mcp(wait_s=45,
-                                          sample=self._dbg_sample())
+                    ok, info = ensure_mcp(wait_s=90,
+                                          sample=self._dbg_sample(),
+                                          cfg=self.cfg)
                     # recorded on SUCCESS too: the pack must show WHICH
                     # debugger produced the unpack evidence (x32dbg for a PE32
                     # image, x64dbg otherwise - P1-F1), otherwise a

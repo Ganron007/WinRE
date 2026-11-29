@@ -1789,6 +1789,16 @@ def remote_deep(sample_name: str, pack: EvidencePack, cfg: dict, dry_llm: bool,
                                     agent_result.get("unpack_prepass"))
         if art:
             out["unpack_artifact"] = art
+        # Refresh x64dbg MCP visibility from the on-demand ensure outcome so
+        # deep.json -> mcp doesn't leave ports stuck at False after launching.
+        _dbg_ens = agent_result.get("dbg_ensure")
+        if dynamic and isinstance(_dbg_ens, dict) and _dbg_ens.get("port"):
+            _p = str(_dbg_ens["port"])
+            _ports = dict(mcp.get("x64dbg_ports") or {})
+            if not _dbg_ens.get("error"):
+                _ports[_p] = True
+                mcp["x64dbg"] = True
+            mcp["x64dbg_ports"] = _ports
     except Exception as e:
         failures.append(f"agent:{e}")
         agent_result = None
@@ -1964,6 +1974,8 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
                                        "aborted_reason": str(e)}}}
     pack = EvidencePack(LOCAL_LOGS, sha, mode=pack_mode).ensure()
     run_id = run_nonce.normalize_run_id(run_id) if run_id else new_run_id()
+    from .evidence import archive_root_provenance_for_new_run
+    archive_root_provenance_for_new_run(pack, run_id)
     (pack.root / "META.json").write_text(json.dumps({
         "sha256": sha, "mode": pack_mode, "pack_mode": pack_mode,
         "run_id": run_id, "status": "in_progress",

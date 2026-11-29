@@ -58,7 +58,13 @@ def _packs(logs_dir: pathlib.Path | None = None):
 
 PACKS = _packs()
 NEWEST = max(PACKS, key=lambda p: p["stage"].stat().st_mtime) if PACKS else None
-MULTI = next((p for p in PACKS if len(p["modes"]) > 1), None)
+MULTI = max(
+    (p for p in PACKS if len(p["modes"]) > 1
+     and (not ("dynamic" in p["modes"])
+          or (p["root"] / "dynamic" / "dynamic" / "procmon_summary.json").is_file())),
+    key=lambda p: p["stage"].stat().st_mtime,
+    default=None,
+)
 WITH_MANIFEST = next((p for p in PACKS if p["manifest"]), None)
 
 requires_pack = pytest.mark.skipif(
@@ -210,27 +216,53 @@ def test_export_never_drops_a_file_in_silence(client):
 
 
 @requires_pack
-def test_the_export_record_is_accurate_against_the_disk(client):
+def test_the_export_record_is_accurate_against_the_disk(client, tmp_path, monkeypatch):
     """The record must match reality: every file over the cap on disk must be
     named in it, and must NOT also be in the archive."""
-    r = client.get(f"/packs/{NEWEST['sha']}/export")
+    from winre.ui import app as ui_app
+
+    target = next((
+        pk for pk in PACKS
+        if any(f.is_file() and f.stat().st_size > EXPORT_SIZE_CAP
+               for f in (LOGS_DIR / pk["sha"]).resolve().rglob("*"))
+    ), None)
+    temp_dir = None
+    if target is None:
+        # Synthetic >cap fallback only when no pack on disk has an over-cap file
+        sha = "9" * 64
+        sec = tmp_path / sha / "dynamic" / "dynamic"
+        sec.mkdir(parents=True)
+        (sec / "META.json").write_text('{"ok": true}', encoding="utf-8")
+        big = sec / "procmon.pml"
+        with big.open("wb") as fh:
+            fh.seek(EXPORT_SIZE_CAP + 4096)
+            fh.write(b"\0")
+        monkeypatch.setattr(ui_app, "LOGS_DIR", tmp_path)
+        c = ui_app.create_app().test_client()
+        sha_to_test = sha
+        root = (tmp_path / sha).resolve()
+    else:
+        c = client
+        sha_to_test = target["sha"]
+        root = (LOGS_DIR / sha_to_test).resolve()
+
+    r = c.get(f"/packs/{sha_to_test}/export")
     z = zipfile.ZipFile(io.BytesIO(r.get_data()))
     names = set(z.namelist())
-    root = _section_root(NEWEST["sha"], None).resolve()
 
     over = [f for f in root.rglob("*")
             if f.is_file() and f.stat().st_size > EXPORT_SIZE_CAP]
-    if not over:
-        pytest.skip("nothing over the cap in this pack")
+    assert over, "expected over-cap file in selected pack"
     assert "EXPORT-NOT-EMBEDDED.txt" in names, (
         "files over the cap exist on disk and the archive does not name them")
     note = z.read("EXPORT-NOT-EMBEDDED.txt").decode("utf-8")
     for f in over:
-        rel = str(f.relative_to(root))
-        assert rel in note or rel.replace("/", "\\") in note, (
-            f"{rel} is over the cap on disk but is not in the record")
-        assert rel not in names and rel.replace("/", "\\") not in names, (
-            f"{rel} is named as skipped but IS in the archive")
+        rel_native = str(f.relative_to(root))
+        rel_posix = f.relative_to(root).as_posix()
+        assert rel_native in note or rel_posix in note, (
+            f"{rel_posix} is over the cap on disk but is not in the record")
+        assert rel_native not in names and rel_posix not in names, (
+            f"{rel_posix} is named as skipped but IS in the archive")
 
 
 def test_export_cap_is_configurable_and_positive():
@@ -261,7 +293,7 @@ def test_a_bad_sha_is_refused_not_silently_handled(client):
     assert r.status_code == 400
 
 
-def test_each_mode_section_renders_its_own_evidence(client):
+def test_each_mode_section_renders_its_own_evidence(client, tmp_path, monkeypatch):
     """A case with several modes must be inspectable mode by mode.
 
     Before 2026-10-24 /packs/<sha> always rendered the first section in MODES
@@ -269,14 +301,44 @@ def test_each_mode_section_renders_its_own_evidence(client):
     of detonation evidence. Every section must render its own artifacts, and
     the page must offer a switcher.
     """
-    if not NEWEST:
-        pytest.skip("no real pack on disk")
-    sha = NEWEST["sha"]
-    modes = NEWEST["modes"]
-    if len(modes) < 2:
-        pytest.skip("need a multi-mode case")
+    from winre.ui import app as ui_app
+    target = MULTI
+    if target is None:
+        # Synthetic multi-mode fallback for clean checkouts without logs/
+        import json as _json
+        sha = "8" * 64
+        for m in ("static", "agentic", "dbg", "dynamic"):
+            root = tmp_path / sha / m
+            for st in ("intake", "quick", "deep", "dynamic", "yara", "report"):
+                (root / st).mkdir(parents=True, exist_ok=True)
+            (root / "META.json").write_text(_json.dumps({
+                "sha256": sha, "mode": m, "pack_mode": m, "status": "completed",
+            }), encoding="utf-8")
+            (root / "quick" / "quick.json").write_text(_json.dumps({
+                "evidence": {"capa": {"ok": True, "capabilities": []}},
+                "verdict": "suspicious",
+            }), encoding="utf-8")
+            (root / "deep" / "deep.json").write_text(_json.dumps({
+                "agent": {"source": "llm_judge", "verdict": {"verdict": "suspicious"}},
+            }), encoding="utf-8")
+        (tmp_path / sha / "dbg" / "findings.json").write_text(_json.dumps({
+            "findings": {"debug_observation": {"window_completed": True}},
+        }), encoding="utf-8")
+        (tmp_path / sha / "dynamic" / "dynamic" / "META.json").write_text(
+            _json.dumps({"ok": True, "frida_events": 1}), encoding="utf-8")
+        (tmp_path / sha / "dynamic" / "dynamic" / "procmon_summary.json").write_text(
+            _json.dumps({"total": 1}), encoding="utf-8")
+        (tmp_path / sha / "dynamic" / "dynamic" / "frida_summary.json").write_text(
+            _json.dumps({"calls": 1}), encoding="utf-8")
+        monkeypatch.setattr(ui_app, "LOGS_DIR", tmp_path)
+        c = ui_app.create_app().test_client()
+        modes = ["agentic", "dbg", "dynamic", "static"]
+    else:
+        c = client
+        sha = target["sha"]
+        modes = target["modes"]
 
-    body = client.get(f"/packs/{sha}").get_data(as_text=True)
+    body = c.get(f"/packs/{sha}").get_data(as_text=True)
     assert "sections:" in body, "a multi-mode case must offer a section switcher"
     for mode in modes:
         assert f"mode={mode}" in body or mode == _newest_mode_or_none(sha, body), mode
@@ -290,7 +352,7 @@ def test_each_mode_section_renders_its_own_evidence(client):
     for mode in modes:
         if mode not in probes:
             continue
-        page = client.get(f"/packs/{sha}?mode={mode}").get_data(as_text=True)
+        page = c.get(f"/packs/{sha}?mode={mode}").get_data(as_text=True)
         for probe in probes[mode]:
             assert probe in page, f"section {mode} does not show {probe!r}"
 

@@ -141,7 +141,8 @@ def test_the_launcher_takes_an_arch_and_every_call_site_passes_one():
         assert "arch" in sig.parameters, fn.__name__
         assert sig.parameters["arch"].default == mgr.DEFAULT_ARCH, fn.__name__
     src = pathlib.Path(inspect.getsourcefile(mgr)).read_text(encoding="utf-8")
-    assert src.count("_launch_on_vm(cfg, arch)") == 1
+    vm_calls = src.count("_launch_on_vm(") - 1  # minus def _launch_on_vm(...)
+    assert vm_calls >= 1 and src.count("_launch_on_vm(cfg, arch)") == vm_calls
     assert src.count("_launch_local(arch)") == 1
 
 

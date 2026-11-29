@@ -655,26 +655,54 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                  "quick/quick.json#$.evidence.pe.signed",
                  "quick/quick.json#$.evidence.pe")
     pe = ev.get("pe") or {}
-    if pe:
+    if pe and (pe.get("ok") is False or pe.get("error")):
+        set_evidence("quick/quick.json#$.evidence.pe.error",
+                     "quick/quick.json#$.evidence.pe")
+        A(f"- PE parse failed/unavailable: {str(pe.get('error') or 'unavailable')[:180]}")
+    elif pe:
         A(f"- Machine: `{pe.get('machine')}` entrypoint `0x{pe.get('entrypoint', 0):x}` "
           f"timestamp {pe.get('compile_ts')}")
         A(f"- Signed: **{pe.get('signed')}**")
         section_rows = (pe.get("sections") or [])[:10]
-        section_refs = [
-            f"quick/quick.json#$.evidence.pe.sections[{index}].{field}"
-            for index, _section in enumerate(section_rows)
-            for field in ("name", "entropy")
-        ]
-        set_evidence(*section_refs)
-        A("- Sections: " + ", ".join(
-            f"`{section.get('name')}` (entropy {section.get('entropy')})"
-            for section in section_rows))
-        imp_count = sum(len(e.get("functions") or []) for e in pe.get("imports") or [])
+        if section_rows:
+            section_refs = [
+                f"quick/quick.json#$.evidence.pe.sections[{index}].{field}"
+                for index, _section in enumerate(section_rows)
+                for field in ("name", "entropy")
+            ]
+            set_evidence(*section_refs)
+            A("- Sections: " + ", ".join(
+                f"`{section.get('name')}` (entropy {section.get('entropy')})"
+                for section in section_rows))
+        else:
+            set_evidence("quick/quick.json#$.evidence.pe.sections")
+            A("- Sections: none")
+        pe_imports = pe.get("imports") or []
+        imp_count = sum(len(e.get("functions") or []) for e in pe_imports)
         set_evidence("quick/quick.json#$.evidence.pe.imports")
-        A(f"- Imports: {len(pe.get('imports') or [])} DLLs, {imp_count} functions")
+        if active_refs:
+            A(f"- Imports: {len(pe_imports)} DLLs, {imp_count} functions")
+        else:
+            dll_refs = [f"quick/quick.json#$.evidence.pe.imports[{idx}].dll"
+                        for idx in range(min(len(pe_imports), 30))]
+            set_evidence(*dll_refs,
+                         "quick/quick.json#$.evidence.pe_import_signals.import_count")
+            if active_refs:
+                scanned = (ev.get("pe_import_signals") or {}).get("import_count")
+                scanned_note = (f"; {scanned} imports scanned"
+                                if scanned is not None else "")
+                A(f"- Imports: {len(pe_imports)} DLLs (detailed import table "
+                  f"exceeds review excerpt limit{scanned_note})")
     gh = ev.get("ghidra") or {}
-    if gh:
-        set_evidence("quick/quick.json#$.evidence.ghidra",
+    if gh and gh.get("error") and gh.get("func_rows") is None:
+        set_evidence("quick/quick.json#$.evidence.ghidra.error",
+                     "quick/quick.json#$.evidence.ghidra",
+                     "quick/quick.json#$.tool_failures",
+                     *(history_refs_by_tool.get("ghidra_query") or []))
+        A(f"- Ghidra: failed/unavailable ({str(gh.get('error'))[:160]})")
+    elif gh:
+        set_evidence("quick/quick.json#$.evidence.ghidra.func_rows",
+                     "quick/quick.json#$.evidence.ghidra",
                      *(history_refs_by_tool.get("ghidra_query") or []))
         A(f"- Ghidra: {gh.get('func_rows', 0)} functions")
     else:
@@ -682,7 +710,8 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
         A("- Ghidra: no result recorded by the quick stage.")
     ida = ev.get("ida") or {}
     if ida.get("func_count") is not None:
-        set_evidence("quick/quick.json#$.evidence.ida",
+        set_evidence("quick/quick.json#$.evidence.ida.func_count",
+                     "quick/quick.json#$.evidence.ida",
                      *(history_refs_by_tool.get("ida_query") or []))
         A(f"- IDA: {ida.get('func_count')} functions (.i64 created at quick stage)")
     sink_scan = ev.get("sink_sites") or {}
@@ -752,11 +781,12 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
     A("")
     floss = ev.get("floss") or {}
     A("### floss (deobfuscated strings)")
-    set_evidence("quick/quick.json#$.evidence.floss.decoded_strings",
-                 *(history_refs_by_tool.get("floss") or []))
     ds = floss.get("decoded_strings") or []
     if ds:
-        for s in ds[:15]:
+        for idx, s in enumerate(ds[:15]):
+            set_evidence(f"quick/quick.json#$.evidence.floss.decoded_strings[{idx}]",
+                         "quick/quick.json#$.evidence.floss.decoded_strings",
+                         *(history_refs_by_tool.get("floss") or []))
             A(f"- `{s[:120]}`")
     elif floss.get("error") or floss.get("ok") is False:
         # A failed floss run is not a zero result: rendering the crash as
@@ -769,36 +799,56 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                      *(history_refs_by_tool.get("floss") or []))
         A(f"- floss failed on this sample - nothing was decoded "
           f"({str(floss.get('error'))[:160]})")
-    else:
+    elif floss:
+        set_evidence("quick/quick.json#$.evidence.floss.total_decoded",
+                     "quick/quick.json#$.evidence.floss.decoded_strings",
+                     "quick/quick.json#$.evidence.floss",
+                     *(history_refs_by_tool.get("floss") or []))
         A(f"- none decoded ({floss.get('total_decoded', 0)} total)")
     A("")
     mal = ev.get("malcat") or {}
     A("### Malcat")
     # The malcat blob is ~5.8 KB - one claim short of the review limit.
-    # Cite its parts instead of the whole object.
-    set_evidence("quick/quick.json#$.evidence.malcat.file",
-                 "quick/quick.json#$.evidence.malcat.anomalies",
-                 "quick/quick.json#$.evidence.malcat.yara_hits",
-                 "quick/quick.json#$.evidence.malcat.strings")
+    # Cite its parts (and leaf scalars) instead of only the whole object.
     if mal.get("error") or mal.get("skipped"):
+        set_evidence("quick/quick.json#$.evidence.malcat.error",
+                     "quick/quick.json#$.evidence.malcat.skipped")
         A(f"- skipped/error: {mal.get('error') or mal.get('skipped')}")
-    else:
+    elif mal:
         f = mal.get("file") or {}
-        A(f"- file: {f.get('file_name')} | type {f.get('type')} | "
-          f"entropy {f.get('entropy')}")
+        if f:
+            set_evidence("quick/quick.json#$.evidence.malcat.file",
+                         "quick/quick.json#$.evidence.malcat.file.file_name",
+                         "quick/quick.json#$.evidence.malcat.file.type",
+                         "quick/quick.json#$.evidence.malcat.file.entropy")
+            A(f"- file: {f.get('file_name')} | type {f.get('type')} | "
+              f"entropy {f.get('entropy')}")
         an = (mal.get("anomalies") or {})
         an_list = an if isinstance(an, list) else (an.get("anomalies") or an.get("rows") or [])
         if an_list:
-            for a_ in an_list[:10]:
+            for idx, a_ in enumerate(an_list[:10]):
+                set_evidence(f"quick/quick.json#$.evidence.malcat.anomalies[{idx}]",
+                             f"quick/quick.json#$.evidence.malcat.anomalies.anomalies[{idx}]",
+                             f"quick/quick.json#$.evidence.malcat.anomalies.rows[{idx}]",
+                             "quick/quick.json#$.evidence.malcat.anomalies")
                 A(f"- anomaly: `{json.dumps(a_, default=str)[:160]}`")
         yh = mal.get("yara_hits") or {}
         yh_list = yh if isinstance(yh, list) else (yh.get("rows") or yh.get("hits") or [])
         if yh_list:
-            for y in yh_list[:10]:
+            for idx, y in enumerate(yh_list[:10]):
+                set_evidence(f"quick/quick.json#$.evidence.malcat.yara_hits[{idx}]",
+                             f"quick/quick.json#$.evidence.malcat.yara_hits.rows[{idx}]",
+                             f"quick/quick.json#$.evidence.malcat.yara_hits.hits[{idx}]",
+                             "quick/quick.json#$.evidence.malcat.yara_hits")
                 A(f"- yara: `{json.dumps(y, default=str)[:160]}`")
         st = mal.get("strings") or {}
         st_rows = st.get("rows") if isinstance(st, dict) else st
         if st_rows:
+            st_refs = [f"quick/quick.json#$.evidence.malcat.strings[{idx}]"
+                       for idx in range(min(len(st_rows), 10))]
+            st_refs += [f"quick/quick.json#$.evidence.malcat.strings.rows[{idx}]"
+                        for idx in range(min(len(st_rows), 10))]
+            set_evidence(*st_refs, "quick/quick.json#$.evidence.malcat.strings")
             A(f"- strings (top): " + ", ".join(
                 f"`{str(s)[:60]}`" for s in st_rows[:10]))
     A("")
@@ -834,22 +884,34 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
     A("")
     imp_sig = ev.get("pe_import_signals") or {}
     A("### PE import signals")
-    set_evidence("quick/quick.json#$.evidence.pe_import_signals",
-                 "deep/deep.json#$.agent.history[*].result")
     if imp_sig.get("signals"):
-        for s in imp_sig["signals"][:12]:
+        for idx, s in enumerate(imp_sig["signals"][:12]):
+            set_evidence(f"quick/quick.json#$.evidence.pe_import_signals.signals[{idx}]",
+                         "quick/quick.json#$.evidence.pe_import_signals")
             A(f"- {s.get('label')} ({s.get('api_match')}) [{', '.join(s.get('attack') or [])}]")
     else:
+        set_evidence("quick/quick.json#$.evidence.pe_import_signals.import_count",
+                     "quick/quick.json#$.evidence.pe_import_signals",
+                     "deep/deep.json#$.agent.history[*].result")
         A(f"- none ({imp_sig.get('import_count', 0)} imports scanned)")
     A("")
     pif = ev.get("pe_import_signals")  # placehlder alignment
     A("### Ghidra/IDA SQL highlights")
-    set_evidence("quick/quick.json#$.evidence.ghidra",
-                 "quick/quick.json#$.evidence.ida",
-                 "deep/deep.json#$.agent.history[*].result")
-    A(f"- Ghidra funcs: {gh.get('func_rows', 0)}; imports surfaced: "
-      f"{len(gh.get('imports') or [])}")
+    if gh and gh.get("error") and gh.get("func_rows") is None:
+        set_evidence("quick/quick.json#$.evidence.ghidra.error",
+                     "quick/quick.json#$.evidence.ghidra",
+                     "quick/quick.json#$.tool_failures")
+        A(f"- Ghidra: failed/unavailable ({str(gh.get('error'))[:160]})")
+    else:
+        set_evidence("quick/quick.json#$.evidence.ghidra.func_rows",
+                     "quick/quick.json#$.evidence.ghidra.imports",
+                     "quick/quick.json#$.evidence.ghidra",
+                     "deep/deep.json#$.agent.history[*].result")
+        A(f"- Ghidra funcs: {gh.get('func_rows', 0)}; imports surfaced: "
+          f"{len(gh.get('imports') or [])}")
     if ida.get("func_count") is not None:
+        set_evidence("quick/quick.json#$.evidence.ida.func_count",
+                     "quick/quick.json#$.evidence.ida")
         A(f"- IDA funcs: {ida.get('func_count')}")
     A("")
 
@@ -897,8 +959,17 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                      "quick/quick.json#$.evidence.pe.imports",
                      "quick/quick.json#$.evidence.threat_intel",
                      "quick/quick.json#$.evidence.yarascan",
+                     "quick/quick.json#$.evidence.yarascan.high_signal",
+                     "quick/quick.json#$.evidence.yarascan.hits",
                      "quick/quick.json#$.evidence.vt",
                      "deep/deep.json#$.agent.unpack_prepass",
+                     "deep/deep.json#$.agent.unpack_prepass.ok",
+                     "deep/deep.json#$.agent.unpack_prepass.oep",
+                     "deep/deep.json#$.agent.unpack_prepass.method",
+                     "deep/deep.json#$.agent.unpack_prepass.dump_path",
+                     "deep/deep.json#$.agent.unpack_prepass.dump_kind",
+                     "deep/deep.json#$.agent.unpack_prepass.dump_source",
+                     "deep/deep.json#$.agent.unpack_prepass.error",
                      "deep/deep.json#$.agent.packed_signal",
                      "deep/deep.json#$.agent.verdict.verdict_floored",
                      "deep/deep.json#$.agent.verdict.floor_source",
@@ -964,27 +1035,68 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
 
     A("## 6. Behavior-context notes (kill-switch / CLI / artifacts)")
     A("")
+
+    def _string_leaf_refs(values: list[str], *, limit: int = 12) -> list[str]:
+        """Resolve exact leaf string locators matching the printed candidates."""
+        needles = [str(v).strip().casefold() for v in values if str(v).strip()]
+        if not needles:
+            return []
+        refs: list[str] = []
+        quick_ev = quick.get("evidence") or {}
+        for tool_key, list_key in (("strings", "strings"),
+                                   ("strings_tool", "strings"),
+                                   ("floss", "decoded_strings")):
+            pool = (quick_ev.get(tool_key) or {}).get(list_key)
+            if not isinstance(pool, list):
+                continue
+            for idx, entry in enumerate(pool):
+                low = str(entry).casefold()
+                if any(n in low for n in needles):
+                    refs.append(f"quick/quick.json#$.evidence.{tool_key}.{list_key}[{idx}]")
+                    if len(refs) >= limit:
+                        return refs
+        for tool_name in ("strings_tool", "floss", "ioc_extract"):
+            for h_ref in history_refs_by_tool.get(tool_name) or []:
+                refs.append(h_ref)
+                if len(refs) >= limit:
+                    return refs
+        return refs
+
     _behavior_refs = ["quick/quick.json#$.evidence.floss",
                       "quick/quick.json#$.evidence.strings",
                       "quick/quick.json#$.evidence.capa.capabilities"]
     if agent.get("history"):
         _behavior_refs.append("deep/deep.json#$.agent.history[*].result")
-    set_evidence(*_behavior_refs)
     _bc = _behavior_context(ev)
     ks = _bc.get("kill_switch") or []
     if ks:
-        A("- **Static anti-VM/anti-sandbox capability candidates:** "
-          + "; ".join(f"`{k}`" for k in ks[:6])
-          + " — these matches indicate static capability, not proof of runtime checks.")
+        ks_capa_ev = ev.get("capa") or {}
+        ks_capa_refs = history_refs_by_tool.get("capa") or []
+        ks_src = (ks_capa_refs[-1] if ks_capa_refs
+                  else "quick/quick.json#$.evidence.capa")
+        ks_refs = [
+            f"{ks_src}.capabilities[{idx}].name"
+            for idx, cap in enumerate(ks_capa_ev.get("capabilities") or [])
+            if isinstance(cap, dict)
+            and ("anti-vm" in str(cap.get("name") or "").lower()
+                 or "anti-sandbox" in str(cap.get("name") or "").lower())
+        ][:10]
+        set_evidence(*ks_refs, *_behavior_refs)
+        if active_refs:
+            A("- **Static anti-VM/anti-sandbox capability candidates:** "
+              + "; ".join(f"`{k}`" for k in ks[:6])
+              + " — these matches indicate static capability, not proof of runtime checks.")
     domains = _bc.get("domains") or []
     if domains:
-        # The domains are in the IOC extractor's result; the string excerpts
-        # do not necessarily contain the domain that is quoted.
-        set_evidence(*(history_refs_by_tool.get("ioc_extract") or []),
-                     "quick/quick.json#$.evidence.strings")
-        A("- **Domains present in static strings:** "
-          + ", ".join(f"`{domain}`" for domain in domains[:6])
-          + " — this does not establish a runtime connection or C2.")
+        domain_leafs = _string_leaf_refs(domains[:6])
+        set_evidence(*domain_leafs,
+                     *(history_refs_by_tool.get("ioc_extract") or []),
+                     "quick/quick.json#$.evidence.strings",
+                     "quick/quick.json#$.evidence.floss.decoded_strings")
+        if active_refs:
+            A("- **Domains present in static strings:** "
+              + ", ".join(f"`{domain}`" for domain in domains[:6])
+              + " — this does not establish a runtime connection or C2.")
     cli = _bc.get("cli") or []
     if cli:
         # Attribute the import only when import evidence shows it AND the
@@ -997,18 +1109,19 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
         # honest wording instead.
         _import_refs = ("quick/quick.json#$.evidence.pe.imports",
                         "quick/quick.json#$.evidence.pe_import_signals")
-        set_evidence(*_import_refs, *_behavior_refs)
+        _cli_leafs = _string_leaf_refs(cli[:8])
+        set_evidence(*_import_refs, *_cli_leafs, *_behavior_refs)
         _visible_import_refs = [ref for ref in _import_refs
                                 if ref in active_refs]
         _imports_blob = json.dumps(
             [(ev.get("pe") or {}).get("imports"),
              ev.get("pe_import_signals")], default=str).lower()
-        if "getcommandline" in _imports_blob and _visible_import_refs:
+        if active_refs and "getcommandline" in _imports_blob and _visible_import_refs:
             A(f"- **CLI behavior table:** "
               + "; ".join(f"`{c}`" for c in cli[:8])
               + " (switches from strings + GetCommandLine imports; verify "
               "per-branch in the debugger/dynamic phase).")
-        else:
+        elif active_refs:
             A(f"- **CLI-switch string candidates:** "
               + "; ".join(f"`{c}`" for c in cli[:8])
               + " (strings that look like command-line switches; this static "
@@ -1024,9 +1137,13 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
     ]
     present_artifacts = [(label, values) for label, values in artifact_items if values]
     if present_artifacts:
-        A("- **Static string-derived artifact candidates:** " + "; ".join(
-            f"{label}: " + ", ".join(f"`{value}`" for value in values[:5])
-            for label, values in present_artifacts))
+        art_values = [v for _, values in present_artifacts for v in values[:5]]
+        art_leafs = _string_leaf_refs(art_values)
+        set_evidence(*art_leafs, *_behavior_refs)
+        if active_refs:
+            A("- **Static string-derived artifact candidates:** " + "; ".join(
+                f"{label}: " + ", ".join(f"`{value}`" for value in values[:5])
+                for label, values in present_artifacts))
     A("")
 
     A("## 7. YARA")
@@ -1055,7 +1172,9 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
         unpack = dbg_findings.get("unpack") or {}
         if observation:
             set_evidence("findings.json#$.findings.debug_observation",
-                         "dynamic/debug_monitor/process_summary.json#$.summary")
+                         "deep/debug_monitor/META.json#$.status",
+                         "deep/debug_monitor/META.json#$.summary.target_observed",
+                         "deep/debug_monitor/process_summary.json#$.summary")
             A(f"- Bounded debugger window: completed={observation.get('window_completed')}; "
               f"observed={observation.get('observed_seconds')}s / "
               f"requested={observation.get('requested_seconds')}s; "
@@ -1094,6 +1213,8 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
             A("- No debugger observation record was produced for this run.")
         if unpack.get("ok"):
             set_evidence("findings.json#$.findings.unpack",
+                         "deep/deep.json#$.agent.unpack_prepass.oep",
+                         "deep/deep.json#$.agent.unpack_prepass.dump_path",
                          "dynamic/windbg_analysis.json#$.oep")
             A(f"- Unpack result: OEP `{unpack.get('oep')}`; "
               f"dump parses={unpack.get('parses')}; imports={unpack.get('imports')}.")
@@ -1101,11 +1222,16 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
             debugger_probe = unpack.get("debugger_probe") or {}
             observation_completed = observation.get("window_completed") is True
             unpack_refs = ["findings.json#$.findings.unpack",
+                           "deep/deep.json#$.agent.unpack_prepass.ok",
+                           "deep/deep.json#$.agent.unpack_prepass.error",
+                           "deep/deep.json#$.agent.debug_run.status",
+                           "deep/deep.json#$.agent.dbg_ensure",
                            "dynamic/windbg_analysis.json#$.oep"]
             if observation:
                 unpack_refs += [
                     "findings.json#$.findings.debug_observation.window_completed",
                     "findings.json#$.findings.debug_observation.completion_reason",
+                    "deep/debug_monitor/META.json#$.status",
                 ]
             set_evidence(*unpack_refs)
             if observation_completed:
@@ -1131,8 +1257,15 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                   "was produced." + tail)
             else:
                 A("- Unpack result: no unpacked OEP dump was recovered." + tail)
-        for limitation in (finding_record.get("limitations") or [])[:5]:
-            set_evidence("findings.json#$.limitations",
+        for lim_idx, limitation in enumerate((finding_record.get("limitations") or [])[:5]):
+            set_evidence(f"findings.json#$.limitations[{lim_idx}]",
+                         "findings.json#$.limitations",
+                         "deep/deep.json#$.agent.dbg_ensure",
+                         "deep/deep.json#$.agent.debug_run.status",
+                         "deep/deep.json#$.agent.debug_run.limitations",
+                         "deep/deep.json#$.agent.unpack_prepass.error",
+                         "deep/debug_monitor/META.json#$.status",
+                         "deep/debug_monitor/META.json#$.summary.target_observed",
                          *_coverage_refs(gaps_only=True))
             A(f"- Limitation: {limitation}")
         A("")
@@ -1224,18 +1357,25 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                 A("  - declared basis: " + ", ".join(f"`{b}`" for b in basis[:10]))
             fd = dvi.get("findings") or {}
             if fd.get("drops"):
-                set_evidence("findings.json#$.findings.drops",
+                drop_refs = ["findings.json#$.findings.drops"]
+                drop_refs.extend(f"findings.json#$.findings.drops[{i}]"
+                                 for i in range(min(len(fd["drops"]), 6)))
+                set_evidence(*drop_refs,
                              "dynamic/frida_summary.json#$.file_effects")
                 A(f"  - **payload drops ({len(fd['drops'])}):**")
-                for d in fd["drops"][:6]:
-                    set_evidence("findings.json#$.findings.drops",
+                for drop_idx, d in enumerate(fd["drops"][:6]):
+                    set_evidence(f"findings.json#$.findings.drops[{drop_idx}]",
+                                 "findings.json#$.findings.drops",
                                  "dynamic/frida_summary.json#$.file_effects",
                                  *raw_frida_refs(event_refs=d.get("event_refs")))
                     flag = (" *(persistence location)*"
                             if d.get("persistence_location") else "")
                     A(f"    - `{d['path']}`{flag}")
             if fd.get("created_files"):
-                set_evidence("findings.json#$.findings.created_files",
+                created_refs = [f"findings.json#$.findings.created_files[{i}]"
+                                for i in range(min(len(fd["created_files"]), 10))]
+                set_evidence(*created_refs,
+                             "findings.json#$.findings.created_files",
                              "dynamic/frida_summary.json#$.file_effects",
                              *[ref for item in fd["created_files"]
                                if isinstance(item, dict)
@@ -1311,7 +1451,14 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                   f"{len(fc.get('apis_fired') or [])} APIs observed; "
                   f"status={fc.get('status')}")
             if net.get("pcap_deep_dive"):
+                ni_doc = _load(pack_root / "dynamic" / "network_intel.json") or {}
+                ni_caps = ni_doc.get("captures") or []
+                cap_refs = []
+                for ci in range(min(len(ni_caps), 4)):
+                    for fld in ("name", "dns_queries", "http_requests", "tls_sni", "stats"):
+                        cap_refs.append(f"dynamic/network_intel.json#$.captures[{ci}].{fld}")
                 set_evidence("findings.json#$.findings.network.pcap_deep_dive",
+                             *cap_refs,
                              "dynamic/network_intel.json#$.captures[*]")
                 A(f"  - pcap deep-dive: {net['pcap_deep_dive']}")
             for inj in (fd.get("injection") or []):
@@ -1348,22 +1495,36 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                   f"{mem.get('bytes', 0) / 1e6:.0f} MB")
             lim = dvi.get("limitations") or []
             if lim:
-                set_evidence("findings.json#$.limitations",
-                             *_coverage_refs(gaps_only=True))
+                lim_cov_refs = [
+                    r for name, row in coverage.items()
+                    if isinstance(row, dict) and row.get("requested") and row.get("status") != "complete"
+                    for r in (
+                        f"artifact-manifest.json#$.coverage.{name}.requested",
+                        f"artifact-manifest.json#$.coverage.{name}.status",
+                        f"artifact-manifest.json#$.coverage.{name}.reason",
+                    )
+                ]
+                set_evidence("findings.json#$.limitations", *lim_cov_refs)
                 A("  - **limitations:**")
-                for l in lim[:5]:
+                for l_idx, l in enumerate(lim[:5]):
                     if l.startswith("No confirmed drops, C2 candidates, or injection chains"):
                         set_evidence(
+                            f"findings.json#$.limitations[{l_idx}]",
                             "findings.json#$.limitations",
                             "findings.json#$.findings.drops",
                             "findings.json#$.findings.network.c2",
                             "findings.json#$.findings.injection",
                             "findings.json#$.findings.window",
-                            "findings.json#$.findings.frida_coverage",
-                            *_coverage_refs(gaps_only=True))
+                            "findings.json#$.findings.frida_coverage.status",
+                            "dynamic/META.json#$.window",
+                            "dynamic/frida_summary.json#$.hook_coverage.status",
+                            *lim_cov_refs)
                     else:
-                        set_evidence("findings.json#$.limitations",
-                                     *_coverage_refs(gaps_only=True))
+                        set_evidence(f"findings.json#$.limitations[{l_idx}]",
+                                     "findings.json#$.limitations",
+                                     "dynamic/META.json#$.window",
+                                     "dynamic/frida_summary.json#$.hook_coverage.status",
+                                     *lim_cov_refs)
                     A(f"    - {l}")
         ed = _load(pack_root / "dynamic" / "emu_diff.json") or {}
         if ed.get("ok"):
@@ -1475,8 +1636,9 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
         for limitation_index, limitation in enumerate((corr.get("limitations") or [])[:5]):
             limitation_refs = [
                 f"findings.json#$.correlation.limitations[{limitation_index}]",
-                "findings.json#$.correlation.coverage",
             ]
+            if corr.get("coverage") is not None:
+                limitation_refs.append("findings.json#$.correlation.coverage")
             lower_limitation = str(limitation).casefold()
             if "frida" in lower_limitation or "instrumentation" in lower_limitation:
                 limitation_refs.extend([
