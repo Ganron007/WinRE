@@ -195,7 +195,7 @@ def _split_output(text: str, commands: tuple[str, ...] = COMMANDS,
     return out
 
 
-_NTDLL_COMMANDS = ("!chkimg -d ntdll", "lmvm ntdll")
+_NTDLL_COMMANDS = ("!chkimg -d -v ntdll", "lmvm ntdll")
 
 
 def _parse_chkimg_ntdll(chk_out: str, lmvm_out: str) -> dict:
@@ -304,8 +304,8 @@ def ntdll_integrity_off_vm(dyn_dir: Path, dump: str | None = None,
         })
     cmds = _split_output(r["stdout"], commands=_NTDLL_COMMANDS,
                          marker_prefix="WINRE_NTDLL")
-    parsed = _parse_chkimg_ntdll(cmds.get("!chkimg -d ntdll", ""),
-                                 cmds.get("lmvm ntdll", ""))
+    parsed = _parse_chkimg_ntdll(cmds.get(_NTDLL_COMMANDS[0], ""),
+                                 cmds.get(_NTDLL_COMMANDS[1], ""))
     parsed["dump"] = target.name
     parsed["cdb"] = str(exe)
     parsed["ntdll_in_lm"] = ntdll_in_lm

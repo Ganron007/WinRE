@@ -95,6 +95,8 @@ def test_remote_dynamic_forwards_sanitized_dll_entry_arg(tmp_path, monkeypatch):
 def test_verify_flarevm_runs_sandbox_realism_telemetry():
     ps1 = (REPO / "install" / "verify-flarevm.ps1").read_text(encoding="utf-8")
     assert "winre.sandbox_realism check" in ps1
+    assert "realism_score" in ps1
+    assert "passes" in ps1 and "total" in ps1
 
 
 # ---------------------------------------------------------------------------
@@ -277,8 +279,11 @@ def test_sigma_filters_background_hosts_and_emits_behavior(tmp_path):
         }],
     })
     pack.write("dynamic", "procmon_summary.json", {
-        "process_creates": [{"command_line": "cmd.exe /c whoami"}],
-        "dropped_files": [{"path": r"C:\Users\Public\dropper.bin"}],
+        "process_creates": [
+            ["Procmon64.exe", 2],
+            ["cmd.exe /c whoami", 1],
+        ],
+        "dropped_files_appdata": [r"C:\Users\Public\dropper.bin"],
     })
 
     rep = yara_gen.generate_rules(pack.root, pack.stages["yara"])
@@ -288,7 +293,9 @@ def test_sigma_filters_background_hosts_and_emits_behavior(tmp_path):
     assert "in-addr.arpa" not in yml
     assert "selection_proc:" in yml
     assert "cmd.exe /c whoami" in yml
+    assert "Procmon64.exe" not in yml
     assert "selection_file:" in yml
+    assert r"dropper.bin" in yml
     assert rep["sigma_status"] == "populated"
 
 

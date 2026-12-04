@@ -315,17 +315,28 @@ def _sigma_body(rule_id: str, dynamic: dict | None) -> str:
 
     procmon = (dynamic or {}).get("procmon_summary") or {}
     frida = (dynamic or {}).get("frida_summary") or {}
+    _tool_noise = ("procmon", "frida-helper", "fakenet", "pe-sieve",
+                   "hollows_hunter", "procdump", "conhost.exe")
     process_cmds: list[str] = []
-    for item in (procmon.get("process_creates") or procmon.get("processes") or []):
+    proc_source = (procmon.get("sample_process_creates")
+                   or procmon.get("process_creates")
+                   or procmon.get("processes") or [])
+    for item in proc_source:
         if isinstance(item, dict):
             cmd = str(item.get("command_line") or item.get("cmdline")
-                      or item.get("detail") or item.get("path") or "").strip()
+                      or item.get("detail") or item.get("process_name")
+                      or item.get("path") or "").strip()
+        elif isinstance(item, (list, tuple)) and item:
+            cmd = str(item[0]).strip()
         else:
             cmd = str(item).strip()
-        if cmd and cmd not in process_cmds:
+        low_cmd = cmd.lower()
+        if (cmd and cmd not in process_cmds
+                and not any(tok in low_cmd for tok in _tool_noise)):
             process_cmds.append(cmd)
     file_targets: list[str] = []
-    for src_list in (procmon.get("dropped_files") or (),
+    for src_list in (procmon.get("dropped_files_appdata") or (),
+                     procmon.get("dropped_files") or (),
                      frida.get("decoded_paths") or ()):
         for item in src_list:
             val = (item.get("path") if isinstance(item, dict) else item) or ""

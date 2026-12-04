@@ -778,14 +778,23 @@ else { Warn "clock state file missing (re-run install/setup-flarevm.ps1)" }
 
 Write-Host ""
 Write-Host "--- sandbox realism (diagnostic telemetry) ---"
-$srOut = & $py -m winre.sandbox_realism check 2>&1 | Out-String
+$srOut = ""
+Push-Location "C:\WinRE"
+try {
+    $srOut = & $py -m winre.sandbox_realism check 2>$null | Out-String
+} finally {
+    Pop-Location
+}
 try { $srJson = $srOut | ConvertFrom-Json } catch { $srJson = $null }
 if ($srJson) {
-    $srWarn = if ($srJson.PSObject.Properties["flagged_count"]) { [int]$srJson.flagged_count } elseif ($srJson.flagged) { @($srJson.flagged).Count } else { 0 }
+    $srTotal = if ($srJson.PSObject.Properties["total"]) { [int]$srJson.total } else { 0 }
+    $srPasses = if ($srJson.PSObject.Properties["passes"]) { [int]$srJson.passes } else { 0 }
+    $srScore = if ($srJson.PSObject.Properties["realism_score"]) { [string]$srJson.realism_score } else { "$srPasses/$srTotal" }
+    $srWarn = [Math]::Max(0, $srTotal - $srPasses)
     if ($srWarn -gt 0) {
-        Warn ("sandbox realism telemetry: {0} indicator(s) visible; apply on demand via python -m winre.sandbox_realism apply" -f $srWarn)
+        Warn ("sandbox realism telemetry: {0} ({1} check(s) flagged); apply registry items via python -m winre.sandbox_realism apply" -f $srScore, $srWarn)
     } else {
-        Ok "sandbox realism telemetry: clean (0 indicators flagged)"
+        Ok ("sandbox realism telemetry: {0} clean" -f $srScore)
     }
 } else {
     Warn "sandbox realism check returned unparseable output"

@@ -203,8 +203,8 @@
     {% if dy.post_mortem %}
     <div class="page-section-title">Post-mortem harvest</div>
     <p style="font-size:var(--tx-sm); margin:2px 0">
-      <span class="badge {{ 'up' if dy.post_mortem.readable else 'warn' }}">
-        ntdll {{ 'readable' if dy.post_mortem.readable else 'not readable' }}</span>
+      <span class="badge {{ 'down' if dy.post_mortem.tampered else ('up' if dy.post_mortem.status == 'intact' or (dy.post_mortem.readable and dy.post_mortem.status is none) else 'warn') }}">
+        {% if dy.post_mortem.tampered %}ntdll tampered{% elif dy.post_mortem.status %}ntdll {{ dy.post_mortem.status }}{% else %}ntdll {{ 'readable' if dy.post_mortem.readable else 'not readable' }}{% endif %}</span>
       <span class="muted" style="margin-left:6px; font-size:var(--tx-xs)">
         memory dumps <b>{{ dy.post_mortem.dumps or 0 }}</b> ·
         processes snapshotted <b>{{ dy.post_mortem.processes or 0 }}</b></span>
