@@ -381,6 +381,10 @@ def _pack_views(root: Path, files: dict) -> dict:
     wb = get("dynamic", "windbg_analysis.json") or {}
     pmx = get("dynamic", "post_mortem.json") or {}
     ed = get("dynamic", "emu_diff.json") or {}
+    pa = get("dynamic", "post_analysis.json") or {}
+    off_ntd = (get("dynamic", "ntdll_integrity.json")
+               or (pa.get("ntdll_integrity") if isinstance(pa, dict) else None)
+               or {})
     wb_view = None
     if isinstance(wb, dict) and wb:
         cmds = wb.get("commands") or {}
@@ -396,16 +400,20 @@ def _pack_views(root: Path, files: dict) -> dict:
             "analyze": (cmds.get("!analyze -v") or "").strip()[:2000],
         }
     pm_view = None
-    if isinstance(pmx, dict) and pmx:
-        ntd = pmx.get("ntdll_integrity") or {}
-        har = pmx.get("memory_harvest") or {}
-        snap = pmx.get("process_snapshot") or {}
+    if (isinstance(pmx, dict) and pmx) or (isinstance(off_ntd, dict) and off_ntd):
+        pmx_d = pmx if isinstance(pmx, dict) else {}
+        ntd = pmx_d.get("ntdll_integrity") or {}
+        har = pmx_d.get("memory_harvest") or {}
+        snap = pmx_d.get("process_snapshot") or {}
+        off_d = off_ntd if isinstance(off_ntd, dict) else {}
         pm_view = {
-            "checked": ntd.get("checked"),
-            "readable": ntd.get("readable"),
+            "checked": off_d.get("checked") if off_d else ntd.get("checked"),
+            "readable": off_d.get("readable") if off_d else ntd.get("readable"),
+            "status": off_d.get("status") or ntd.get("status"),
+            "tampered": off_d.get("tampered") if off_d else None,
             "dumps": har.get("count"),
             "processes": snap.get("process_count"),
-            "note": pmx.get("note") or har.get("note") or snap.get("note"),
+            "note": off_d.get("note") or pmx_d.get("note") or har.get("note") or snap.get("note"),
         }
     ed_view = None
     if isinstance(ed, dict) and ed:
@@ -771,7 +779,12 @@ def _run_pipeline_in_thread(sample_path: str, max_seconds: int,
                             agentic_dbg: bool = False,
                             mode: str = "agentic",
                             adaptive: bool = False,
-                            idle_stop_seconds: int = 10) -> None:
+                            idle_stop_seconds: int = 10,
+                            stop_on: str = "network,file",
+                            stop_on_settle: int = 20,
+                            dll_entry: str | None = None,
+                            require_external_capture: bool = False,
+                            publish: bool = False) -> None:
     """Run the remote pipeline in a background thread; store the result."""
     import contextlib
     import datetime
@@ -804,7 +817,11 @@ def _run_pipeline_in_thread(sample_path: str, max_seconds: int,
                 dry_llm=dry_llm, enable_agentic_dbg=agentic_dbg,
                 mode=mode,
                 adaptive=adaptive,
-                idle_stop_seconds=idle_stop_seconds)
+                idle_stop_seconds=idle_stop_seconds,
+                stop_on=stop_on,
+                stop_on_settle=stop_on_settle,
+                dll_entry=dll_entry,
+                require_external_capture=require_external_capture)
             if res.get("aborted"):
                 # The driver refused BEFORE any stage ran (snapshot gate /
                 # execution budget). The board must say so: it used to set
@@ -817,9 +834,22 @@ def _run_pipeline_in_thread(sample_path: str, max_seconds: int,
                     "aborted": True,
                     "audit": res["results"].get("audit")}
             else:
+                published_dest = None
+                if publish and res.get("sha"):
+                    try:
+                        from winre.evidence import EvidencePack
+                        from winre.reporting import publish_case
+                        pub_mode = res.get("pack_mode") or run_mode
+                        pub = publish_case(
+                            EvidencePack(LOGS_DIR, res["sha"], mode=pub_mode).root,
+                            mode=pub_mode)
+                        published_dest = str(pub.get("dest") or "")
+                    except Exception as pub_err:
+                        print(f"[winre-ui] publish failed: {pub_err}", flush=True)
                 last_payload = {"ok": True, "sha": res["sha"],
                                 "mode": run_mode, "started": started,
-                                "audit": res["results"].get("audit")}
+                                "audit": res["results"].get("audit"),
+                                **({"published": published_dest} if published_dest else {})}
             with _run_lock:
                 _run_state["sha"] = res["sha"]
                 _run_state["last"] = last_payload
@@ -961,6 +991,16 @@ def create_app() -> "Flask":
             mode = request.form.get("mode", "agentic")
             if mode not in MODES:
                 mode = "agentic"
+            stop_on = (request.form.get("stop_on", "network,file") or "").strip()
+            try:
+                stop_on_settle = max(0, min(120, int(
+                    request.form.get("stop_on_settle", 20))))
+            except ValueError:
+                stop_on_settle = 20
+            dll_entry = (request.form.get("dll_entry") or "").strip() or None
+            require_external_capture = bool(
+                dynamic and request.form.get("require_external_capture") == "on")
+            publish = request.form.get("publish") == "on"
             # The live board tracks the PACK section, not the engine mode:
             # dbg/dynamic runs write under dbg//dynamic/ and the board used
             # to read the agentic/ section (2026-11-07 review F2). Resolve
@@ -1002,10 +1042,16 @@ def create_app() -> "Flask":
                 _run_state["log"] = []
                 _run_state["last"] = None
                 _run_state["mode"] = pack_mode
-                _run_pipeline_in_thread(sample, max_seconds, pesieve, dry_llm,
-                                        dynamic, agentic_dbg, mode,
-                                        adaptive=adaptive,
-                                        idle_stop_seconds=idle_stop_seconds)
+                _run_pipeline_in_thread(
+                    sample, max_seconds, pesieve, dry_llm,
+                    dynamic, agentic_dbg, mode,
+                    adaptive=adaptive,
+                    idle_stop_seconds=idle_stop_seconds,
+                    stop_on=stop_on,
+                    stop_on_settle=stop_on_settle,
+                    dll_entry=dll_entry,
+                    require_external_capture=require_external_capture,
+                    publish=publish)
                 thread_started = True
                 # form POST: redirect back so the browser lands on the live
                 # progress board instead of a raw JSON body
@@ -1050,6 +1096,12 @@ def create_app() -> "Flask":
         f = intake.get("file") or ""
         name = f.replace("\\", "/").rstrip("/").split("/")[-1]
         return name or None
+
+    def _stage_remote_sample(pack_root: Path) -> str | None:
+        """Verified remote staging path for a pack, if recorded."""
+        st = _read_json(pack_root / "intake" / "REMOTE-STAGING.json") or {}
+        rp = st.get("remote_path")
+        return str(rp).strip() if isinstance(rp, str) and rp.strip() else None
 
     @app.route("/api/hitl/snapshot", methods=["POST"])
     def hitl_snapshot():
@@ -1127,27 +1179,59 @@ def create_app() -> "Flask":
                         "error": f"no intake in section {mode or 'legacy'} — "
                                  "run the pipeline for this mode first"}
             pack = EvidencePack(LOGS_DIR, sha, mode=mode).ensure()
-            root = pack.root
+            remote_sample = _stage_remote_sample(sect)
+            pack_meta = _read_json(sect / "META.json") or {}
+            run_id = (body.get("run_id") or pack_meta.get("run_id") or None)
             if not name:
                 return {"ok": False, "error": "intake sample unknown"}
             try:
                 if stage == "quick":
-                    out = _rd.remote_quick(name, pack, cfg)
+                    out = _rd.remote_quick(name, pack, cfg,
+                                           remote_sample=remote_sample)
                     return {"ok": True, "result": out}
                 if stage == "dynamic":
                     out = _rd.remote_dynamic(
                         name, sha, pack, cfg,
                         int(body.get("max_seconds", 150)),
-                        bool(body.get("pesieve", False)))
+                        bool(body.get("pesieve", False)),
+                        adaptive=bool(body.get("adaptive", False)),
+                        idle_stop_seconds=int(body.get("idle_stop_seconds", 0)),
+                        stop_on=str(body.get("stop_on", "network,file")),
+                        stop_on_settle=int(body.get("stop_on_settle", 20)),
+                        remote_sample=remote_sample,
+                        run_id=run_id,
+                        require_external_capture=bool(
+                            body.get("require_external_capture", False)),
+                        dll_entry=(body.get("dll_entry") or None))
+                    if (not body.get("skip_rebuild")
+                            and (pack.stages["quick"] / "quick.json").is_file()
+                            and (pack.stages["deep"] / "deep.json").is_file()):
+                        from winre.pipeline import rebuild_report
+                        rebuild_report(pack, sha)
                     return {"ok": True, "result": out}
                 if stage == "deep":
-                    out = _rd.remote_deep(name, pack, cfg,
-                                          bool(body.get("dry_llm", False)),
-                                          sha=sha, mode=mode)
+                    engine_mode = ("agentic" if mode in ("dbg", "dynamic")
+                                   else mode)
+                    out = _rd.remote_deep(
+                        name, pack, cfg,
+                        bool(body.get("dry_llm", False)),
+                        sha=sha,
+                        dynamic=(mode == "dbg"),
+                        mode=engine_mode,
+                        remote_sample=remote_sample,
+                        run_id=run_id or "")
                     return {"ok": True, "result": out}
                 if stage == "yara":
                     from winre import yara_gen
+                    from winre.evidence import stage_result
                     rep = yara_gen.generate_rules(pack.root, pack.stages["yara"])
+                    pack.write("yara", "META.json", stage_result(
+                        "yara", True, summary=f"rule={rep.get('rule_id')}",
+                        rule_id=rep.get("rule_id"),
+                        fallback=bool(rep.get("empty_rule")),
+                        evidence_items=len(rep.get("evidence_used") or []),
+                        sigma_status=rep.get("sigma_status"),
+                        sigma_selection_count=rep.get("sigma_selection_count")))
                     return {"ok": True, "result": rep}
                 if stage == "report":
                     # Full re-derivation, not _report alone: a bare _report
@@ -1159,7 +1243,8 @@ def create_app() -> "Flask":
                     return {"ok": True, "result": out}
                 if stage == "audit":
                     from winre import audit as audit_mod
-                    res = audit_mod.audit(pack.root)
+                    res = audit_mod.audit(
+                        pack.root, require_dynamic=(mode == "dynamic"))
                     (pack.root / "audit.json").write_text(
                         json.dumps(res, indent=2) + "\n", encoding="utf-8")
                     return {"ok": True, "result": res}

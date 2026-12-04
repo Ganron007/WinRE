@@ -147,25 +147,34 @@ def build_case(pack_root: Path, sha: str, mode: str | None = None,
     try:
         pack_meta = json.loads((pack_root / "META.json").read_text("utf-8-sig"))
         audit = json.loads((pack_root / "audit.json").read_text("utf-8-sig"))
-        dynamic_stage = json.loads((pack_root / "dynamic" / "STAGE.json")
-                                   .read_text("utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return {"ok": False,
-                "error": "case export requires finalized pack META, audit and dynamic stage"}
-    if not all(isinstance(x, dict) for x in (pack_meta, audit, dynamic_stage)):
+                "error": "case export requires finalized pack META and audit"}
+    if not isinstance(pack_meta, dict) or not isinstance(audit, dict):
         return {"ok": False, "error": "case export metadata has an invalid shape"}
+    resolved_mode = (
+        mode if mode in ("static", "agentic", "dbg", "dynamic") else (
+            pack_root.name if pack_root.name in ("static", "agentic", "dbg", "dynamic")
+            else pack_meta.get("pack_mode", pack_meta.get("mode"))))
+    dynamic_stage: dict | None = None
+    dyn_stage_path = pack_root / "dynamic" / "STAGE.json"
+    if dyn_stage_path.is_file():
+        try:
+            dynamic_stage = json.loads(dyn_stage_path.read_text("utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            dynamic_stage = None
     run_id = pack_meta.get("run_id")
+    dyn_required = resolved_mode == "dynamic"
     if (not run_id or pack_meta.get("sha256") != sha
             or pack_meta.get("status") != "completed"
             or pack_meta.get("pack_mode", pack_meta.get("mode")) != pack_root.name
             or audit.get("run_id") != run_id or audit.get("aborted")
-            or dynamic_stage.get("run_id") != run_id
-            or dynamic_stage.get("ok") is not True):
+            or (dyn_required and (not isinstance(dynamic_stage, dict)
+                                  or dynamic_stage.get("run_id") != run_id
+                                  or dynamic_stage.get("ok") is not True))):
         return {"ok": False,
-                "error": "case export refused: latest run identity/audit/dynamic stage is incomplete"}
-    mode = mode if mode in ("static", "agentic", "dbg", "dynamic") else (
-        pack_root.name if pack_root.name in ("static", "agentic", "dbg", "dynamic")
-        else None)
+                "error": "case export refused: latest run identity/audit/stage is incomplete"}
+    mode = resolved_mode if resolved_mode in ("static", "agentic", "dbg", "dynamic") else None
     dyn = pack_root / "dynamic"
     dyn_files = sorted(f for f in (dyn.rglob("*") if dyn.is_dir() else [])
                        if f.is_file())
@@ -173,8 +182,11 @@ def build_case(pack_root: Path, sha: str, mode: str | None = None,
     deep_files = sorted(f for f in (deep_dir.rglob("*")
                                     if deep_dir.is_dir() else [])
                         if f.is_file())
-    if not dyn_files and not deep_files:
-        return {"ok": False, "error": "no dynamic artifacts or unpack dumps to pack"}
+    has_static_context = any(
+        ((pack_root / stage / name) if stage else (pack_root / name)).is_file()
+        for stage, name in _STATIC_CONTEXT_FILES if name is not None)
+    if not dyn_files and not deep_files and not has_static_context:
+        return {"ok": False, "error": "no artifacts or static context to pack"}
 
     sevenzip = find_7z()
     suffix = ".7z" if sevenzip else ".zip"

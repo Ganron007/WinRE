@@ -307,6 +307,90 @@ def record_run(registry_path: Path, sha: str, *, mode: str, run_id: str,
     return {"ok": True, "run": item}
 
 
+def default_registry_path(logs_dir: Path | None = None) -> Path:
+    """Resolve the operator corpus-registry path without polluting repo state in tests."""
+    env = os.environ.get("WINRE_CORPUS_REGISTRY", "").strip()
+    if env:
+        return Path(env)
+    repo_logs = (Path(__file__).resolve().parents[1] / "logs").resolve()
+    if logs_dir is not None:
+        try:
+            if Path(logs_dir).resolve() != repo_logs:
+                return Path(logs_dir) / "corpus-registry.json"
+        except OSError:
+            pass
+    return Path(__file__).resolve().parents[1] / "internal" / "corpus-registry.json"
+
+
+def _default_code_revision() -> str:
+    env = os.environ.get("WINRE_CODE_REVISION", "").strip()
+    if env:
+        return env[:32]
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True, text=True, timeout=5)
+        rev = (r.stdout or "").strip()
+        if r.returncode == 0 and rev:
+            return rev
+    except Exception:
+        pass
+    return "winre-local"
+
+
+def record_pipeline_run(
+    sample: Path | str | None,
+    *,
+    sha: str,
+    mode: str,
+    run_id: str,
+    outcome: str,
+    logs_dir: Path | None = None,
+    registry_path: Path | None = None,
+    config: dict[str, Any] | None = None,
+    repeat_reason: str | None = None,
+    code_revision: str | None = None,
+    source_label: str = "pipeline",
+) -> dict[str, Any]:
+    """Ensure sample is inventoried and record a pipeline run into the corpus registry."""
+    sha = sha.lower()
+    rp = registry_path or default_registry_path(logs_dir)
+    mode_map = {"dbg": "agentic-dbg"}
+    reg_mode = mode_map.get(mode, mode)
+    if reg_mode not in {"static", "agentic", "agentic-dbg", "dynamic"}:
+        reg_mode = "agentic"
+    registry = _read_json(rp)
+    record = registry["samples"].get(sha)
+    if record is None:
+        p = Path(sample) if sample else None
+        if p and p.is_file():
+            _merge_file(registry, p, source_label=source_label,
+                        relative_path=p.name, source_path=str(p))
+        else:
+            registry["samples"][sha] = _new_record(
+                sha, 0, {"format": "unknown", "architecture": "unknown",
+                         "role": "unknown", "automatic_execution": False},
+                _now())
+        _write_json(rp, registry)
+        record = registry["samples"][sha]
+
+    prior = [r for r in record.get("run_history", []) if r.get("mode") == reg_mode]
+    eff_reason = (repeat_reason or os.environ.get("WINRE_REPEAT_REASON")
+                  or ("automated_pipeline_rerun" if prior else None))
+    cfg_digest = hashlib.sha256(
+        json.dumps(config or {"mode": reg_mode}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+    res = record_run(
+        rp, sha, mode=reg_mode, run_id=run_id,
+        code_revision=(code_revision or _default_code_revision()),
+        config_digest=cfg_digest, outcome=outcome,
+        repeat_reason=eff_reason)
+    res["registry"] = str(rp)
+    return res
+
+
 def attest_history(registry_path: Path, sha: str, *, status: str, operator: str,
                    basis: str, evidence_ref: str | None = None) -> dict[str, Any]:
     sha = sha.lower()

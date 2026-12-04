@@ -147,6 +147,15 @@ def windbg_dump(dyn_dir: Path) -> dict:
         return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
 
 
+def ntdll_integrity_check(dyn_dir: Path) -> dict:
+    """Run passive off-box ntdll verification against pulled memory dumps."""
+    try:
+        from winre.windbg_post import ntdll_integrity_off_vm
+        return ntdll_integrity_off_vm(dyn_dir)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
 def run(dyn_dir: Path) -> dict:
     """Every host-side analysis step, best-effort and individually reported.
 
@@ -164,6 +173,10 @@ def run(dyn_dir: Path) -> dict:
             out["steps"][name] = fn(dyn_dir)
         except Exception as e:                      # pragma: no cover
             out["steps"][name] = {"error": str(e)[:200]}
+    try:
+        out["ntdll_integrity"] = ntdll_integrity_check(dyn_dir)
+    except Exception as e:                          # pragma: no cover
+        out["ntdll_integrity"] = {"error": str(e)[:200]}
     try:
         (dyn_dir / "post_analysis.json").write_text(
             json.dumps(out, indent=2, default=str) + "\n", encoding="utf-8")

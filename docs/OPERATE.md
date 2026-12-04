@@ -238,17 +238,20 @@ python -m winre.sandbox_realism apply    # seeds USBSTOR device history (registr
 
 Manual items the probe flags: display 1920x1080 (not headless), warm
 snapshot (booted days ago), non-VMware-looking BIOS/MAC, VMware-tools
-sanitization. Sample filenames: keep original human-ish names — never a
-bare hash (intake records the policy note).
+sanitization. `install/verify-flarevm.ps1` runs `python -m winre.sandbox_realism check`
+automatically as diagnostic telemetry. Sample filenames: keep original
+human-ish names — never a bare hash (intake records the policy note).
 
 ## Case pack (DFIR-Nexus ingest)
 
-After a dynamic run — or a deep unpack (the pack accepts deep-only sections
-too) — the section pack gets a 7z with dynamic logs, static context, the
-PE-valid unpack dump (`deep/x64dbg/`), `case_manifest.json` (file→sha256) +
-`case_timeline.json` (incident-style ordered events). DFIR-Nexus consumes
-this for host+memory+behavior correlation; full-image memory analysis is
-DFIR-Nexus-owned.
+After any finalized run (`static`, `agentic`, `dbg` with `deep/x64dbg` dumps,
+or `dynamic`) completes cleanly, the mode-section pack exports
+`case-<sha16>-<mode>.7z` (or `.zip` fallback) with dynamic logs (when present),
+static context, any PE-valid unpack dump (`deep/x64dbg/`), `case_manifest.json`
+(file→sha256) + `case_timeline.json` (incident-style ordered events). DFIR-Nexus
+consumes this for host+memory+behavior correlation; full-image memory analysis
+is DFIR-Nexus-owned. (`dynamic` exports still require a completed
+`dynamic/STAGE.json` bound to `run_id`.)
 
 ```powershell
 python -m winre.casepack "<sha256>" [--mode static|agentic|dbg|dynamic]

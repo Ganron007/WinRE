@@ -177,9 +177,17 @@ def audit(evidence: Path, *, stages: tuple[str, ...] = ("intake", "quick",
             except json.JSONDecodeError:
                 pass
 
+    comp_conflicts = (composition.get("conflicts") or []
+                      if isinstance(composition, dict) else [])
     dynamic_conflict = False
     if dynamic.get("ran") and static_verdict == "malicious" \
             and dynamic_verdict == "benign":
+        dynamic_conflict = True
+    if any(isinstance(c, dict)
+           and c.get("kind") in ("downgrade", "curated_yara_floor")
+           and ("dynamic" in str(c.get("to") or "")
+                or "dynamic" in str(c.get("from") or ""))
+           for c in comp_conflicts):
         dynamic_conflict = True
 
     # snapshot-gate honesty: when the gate is in enforce mode, a dynamic
@@ -823,6 +831,7 @@ def audit(evidence: Path, *, stages: tuple[str, ...] = ("intake", "quick",
         "report_claim_review": report_review,
         "unmet_expectations": unmet,
         "dynamic_conflict": dynamic_conflict,
+        "composition_conflicts": comp_conflicts,
         "dynamic_blocked": dynamic_blocked,
         "static_yara_wins": static_yara_wins,
         "static_verdict": static_verdict,

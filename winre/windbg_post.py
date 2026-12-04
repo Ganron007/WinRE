@@ -124,27 +124,13 @@ def local_cdb() -> "Path | None":
     return None
 
 
-def _run_cdb(exe: Path, target: Path, timeout: int) -> dict:
-    """Run the command set against a dump with the LOCAL debugger.
-
-    `-z <dump>` opens a dump passively; `-c "<cmds>"` runs the set and quits.
-    `-G` skips the final breakpoint, `-n` suppresses the extension-gallery
-    banner and NatVis chatter that would otherwise dominate the transcript.
-    Each command is separated by `;` so one process answers all of them - a
-    60-300 MB dump takes tens of seconds to open, so paying that once matters.
-
-    The dump path is made ABSOLUTE before it is passed: cdb resolves a relative
-    path against its own working directory, not ours, and fails with
-    "Win32 error 0n3" on a perfectly good file.
-    """
+def _run_cdb_commands(exe: Path, target: Path, commands: tuple[str, ...],
+                      timeout: int, marker_prefix: str = "WINRE_CMD") -> dict:
+    """Run ``commands`` passively against a dump with local ``cdb.exe``."""
     import subprocess
-    # Each command is wrapped in an `.echo` marker. Splitting the transcript on
-    # the command text alone does NOT work: cdb does not echo commands in `-c`
-    # mode, so the blocks run together and every command after the first is
-    # mis-attributed - `lm` came back 2 chars and `highlights` empty.
     parts = []
-    for n, cmd in enumerate(COMMANDS):
-        parts.append(f".echo ===WINRE_CMD_{n}===")
+    for n, cmd in enumerate(commands):
+        parts.append(f".echo ==={marker_prefix}_{n}===")
         parts.append(cmd)
     parts.append("q")   # without it cdb waits interactively and then fails
     joined = "; ".join(parts)
@@ -167,10 +153,23 @@ def _run_cdb(exe: Path, target: Path, timeout: int) -> dict:
     return {"ok": True, "stdout": r.stdout or "", "stderr": r.stderr or ""}
 
 
-def _split_output(text: str) -> dict[str, str]:
+def _run_cdb(exe: Path, target: Path, timeout: int) -> dict:
+    """Run COMMANDS against a dump with the LOCAL debugger.
+
+    `-z <dump>` opens a dump passively; `-c "<cmds>"` runs the set and quits.
+    `-G` skips the final breakpoint, `-n` suppresses extension banners.
+    The dump path is made ABSOLUTE because cdb resolves relative paths
+    against its own working directory.
+    """
+    return _run_cdb_commands(exe, target, COMMANDS, timeout,
+                             marker_prefix="WINRE_CMD")
+
+
+def _split_output(text: str, commands: tuple[str, ...] = COMMANDS,
+                  marker_prefix: str = "WINRE_CMD") -> dict[str, str]:
     """Split one cdb transcript back into per-command blocks.
 
-    `_run_cdb` wraps every command in an `.echo ===WINRE_CMD_n===` marker, and
+    `_run_cdb` wraps every command in an `.echo ===<prefix>_n===` marker, and
     those markers are the only reliable delimiter: cdb does not echo commands
     in `-c` mode, so splitting on the command text merges the blocks and
     The LAST occurrence of each marker is the real one. The first occurrence
@@ -180,8 +179,8 @@ def _split_output(text: str) -> dict[str, str]:
     """
     out: dict[str, str] = {}
     marks: list[tuple[int, int]] = []
-    for n, _cmd in enumerate(COMMANDS):
-        i = text.rfind(f"===WINRE_CMD_{n}===")
+    for n, _cmd in enumerate(commands):
+        i = text.rfind(f"==={marker_prefix}_{n}===")
         if i >= 0:
             marks.append((i, n))
     marks.sort()
@@ -190,10 +189,127 @@ def _split_output(text: str) -> dict[str, str]:
         body = text[pos:end]
         # drop the marker line itself
         body = body.split("\n", 1)[1] if "\n" in body else ""
-        out[COMMANDS[n]] = body.strip("\r\n")[:MAX_CMD_CHARS]
-    for cmd in COMMANDS:
+        out[commands[n]] = body.strip("\r\n")[:MAX_CMD_CHARS]
+    for cmd in commands:
         out.setdefault(cmd, "")
     return out
+
+
+_NTDLL_COMMANDS = ("!chkimg -d ntdll", "lmvm ntdll")
+
+
+def _parse_chkimg_ntdll(chk_out: str, lmvm_out: str) -> dict:
+    """Classify passive `!chkimg -d ntdll` + `lmvm ntdll` output honestly."""
+    mod_info: dict = {}
+    for key, pat in (
+            ("start", r"start\s+([0-9a-fA-F`]+)"),
+            ("end", r"end\s+([0-9a-fA-F`]+)"),
+            ("image_size", r"ImageSize:\s*([0-9a-fA-F]+)"),
+            ("timestamp", r"Timestamp:\s*([^\r\n]+)"),
+            ("checksum", r"CheckSum:\s*([0-9a-fA-F]+)")):
+        m = re.search(pat, lmvm_out or "")
+        if m:
+            mod_info[key] = m.group(1).strip()
+
+    low = (chk_out or "").lower()
+    if any(tok in low for tok in (
+            "unable to verify", "can't validate", "cannot find",
+            "couldn't resolve", "no export", "not loaded", "cannot read",
+            "symbols for", "could not find image")):
+        return {
+            "ok": False, "status": "symbols_unavailable",
+            "checked": True, "readable": True, "tampered": None,
+            "module": mod_info or None,
+            "note": ("off-box cdb opened the dump, but clean ntdll image/symbol "
+                     "reference for !chkimg was unavailable offline"),
+            "raw_excerpt": (chk_out or "")[:600],
+        }
+    m_err = re.search(r"(\d+)\s+errors?\b", chk_out or "", flags=re.IGNORECASE)
+    if m_err:
+        cnt = int(m_err.group(1))
+        if cnt == 0:
+            return {
+                "ok": True, "status": "intact", "checked": True,
+                "readable": True, "tampered": False, "mismatch_count": 0,
+                "module": mod_info or None,
+                "note": "off-box cdb !chkimg verified ntdll against clean image (0 errors)",
+            }
+        return {
+            "ok": True, "status": "tampered", "checked": True,
+            "readable": True, "tampered": True, "mismatch_count": cnt,
+            "module": mod_info or None,
+            "note": (f"off-box cdb !chkimg detected {cnt} ntdll byte/image "
+                     f"mismatch(es) in dump (userland unhooking/tampering)"),
+            "raw_excerpt": (chk_out or "")[:600],
+        }
+    return {
+        "ok": False, "status": "symbols_unavailable",
+        "checked": True, "readable": True, "tampered": None,
+        "module": mod_info or None,
+        "note": ("off-box cdb opened the dump, but !chkimg did not emit a "
+                 "conclusive error count"),
+        "raw_excerpt": (chk_out or "")[:600],
+    }
+
+
+def ntdll_integrity_off_vm(dyn_dir: Path, dump: str | None = None,
+                           timeout: int = 120) -> dict:
+    """Passive off-VM ntdll integrity verification against a pulled dump."""
+    dyn_dir = Path(dyn_dir)
+    out_path = dyn_dir / "ntdll_integrity.json"
+
+    def _save(payload: dict) -> dict:
+        try:
+            out_path.write_text(
+                json.dumps(payload, indent=2, default=str) + "\n",
+                encoding="utf-8")
+        except OSError:
+            pass
+        return payload
+
+    target = find_dump(dyn_dir, dump)
+    if not target:
+        return _save({
+            "ok": False, "status": "no_dump", "checked": False,
+            "readable": False, "tampered": None,
+            "note": "no dump captured under dynamic/memory for off-box ntdll verification",
+        })
+
+    ntdll_in_lm = None
+    try:
+        wb = json.loads((dyn_dir / "windbg_analysis.json").read_text(encoding="utf-8"))
+        lm_txt = ((wb.get("commands") or {}).get("lm") or "")
+        if lm_txt:
+            ntdll_in_lm = "ntdll" in lm_txt.lower()
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    exe = local_cdb()
+    if exe is None:
+        return _save({
+            "ok": False, "status": "cdb_unavailable", "checked": False,
+            "readable": False, "tampered": None, "dump": target.name,
+            "ntdll_in_lm": ntdll_in_lm,
+            "note": "cdb.exe not found on analysis host for off-box ntdll verification",
+        })
+
+    r = _run_cdb_commands(exe, target, _NTDLL_COMMANDS, timeout,
+                          marker_prefix="WINRE_NTDLL")
+    if not r.get("ok"):
+        return _save({
+            "ok": False, "status": "cdb_error", "checked": False,
+            "readable": False, "tampered": None, "dump": target.name,
+            "error": r.get("error"),
+            "note": f"off-box cdb ntdll check failed: {r.get('error')}",
+        })
+    cmds = _split_output(r["stdout"], commands=_NTDLL_COMMANDS,
+                         marker_prefix="WINRE_NTDLL")
+    parsed = _parse_chkimg_ntdll(cmds.get("!chkimg -d ntdll", ""),
+                                 cmds.get("lmvm ntdll", ""))
+    parsed["dump"] = target.name
+    parsed["cdb"] = str(exe)
+    parsed["ntdll_in_lm"] = ntdll_in_lm
+    return _save(parsed)
 
 
 def _analyze_with_local_cdb(target: Path, timeout: int) -> dict:

@@ -161,11 +161,13 @@ def _is_crt_or_noise_string(s: str) -> bool:
 
 
 def _is_background_host(s: str) -> bool:
-    low = s.strip().lower()
-    return (
-        low.endswith((".in-addr.arpa", ".ip6.arpa", ".local"))
-        or low.endswith((".lencr.org", ".windowsupdate.com", ".digicert.com"))
-    )
+    low = s.strip().lower().rstrip(".")
+    dotted = "." + low if not low.startswith(".") else low
+    return dotted.endswith((
+        ".in-addr.arpa", ".ip6.arpa", ".local",
+        ".lencr.org", ".windowsupdate.com", ".digicert.com",
+        ".windows.com", ".msftconnecttest.com", ".msftncsi.com",
+    ))
 
 
 def _resolve_pack_sha(evidence: Path) -> str:
@@ -299,16 +301,44 @@ def _yara_body(rule_id: str, strings: list[str], imports: list[str]) -> str:
 
 
 def _sigma_body(rule_id: str, dynamic: dict | None) -> str:
-    """Build a Sigma rule from dynamic network/process evidence."""
+    """Build Sigma rule(s) from filtered dynamic network and process/behavior evidence."""
     net = (dynamic or {}).get("network_intel") or {}
-    domains = set()
+    domains: set[str] = set()
     for cap in (net.get("captures") or []):
         for d in (cap.get("dns_queries") or []):
-            if _is_url_or_host(d):
+            if _is_url_or_host(d) and not _is_background_host(d):
                 domains.add(d)
-    dns_sel = " | ".join(sorted(domains)[:10]) if domains else "null"
-    return f"""title: {rule_id} behavior
-id: {hashlib.sha256(rule_id.encode()).hexdigest()[:16]}
+        for h in (cap.get("http_requests") or []):
+            host = str(h).split("\t")[0].strip()
+            if _is_url_or_host(host) and not _is_background_host(host):
+                domains.add(host)
+
+    procmon = (dynamic or {}).get("procmon_summary") or {}
+    frida = (dynamic or {}).get("frida_summary") or {}
+    process_cmds: list[str] = []
+    for item in (procmon.get("process_creates") or procmon.get("processes") or []):
+        if isinstance(item, dict):
+            cmd = str(item.get("command_line") or item.get("cmdline")
+                      or item.get("detail") or item.get("path") or "").strip()
+        else:
+            cmd = str(item).strip()
+        if cmd and cmd not in process_cmds:
+            process_cmds.append(cmd)
+    file_targets: list[str] = []
+    for src_list in (procmon.get("dropped_files") or (),
+                     frida.get("decoded_paths") or ()):
+        for item in src_list:
+            val = (item.get("path") if isinstance(item, dict) else item) or ""
+            val = str(val).strip()
+            if val and val not in file_targets:
+                file_targets.append(val)
+
+    rid_hex = hashlib.sha256(rule_id.encode()).hexdigest()[:16]
+    docs: list[str] = []
+    if domains or (not process_cmds and not file_targets):
+        dns_sel = " | ".join(sorted(domains)[:10]) if domains else "null"
+        docs.append(f"""title: {rule_id} behavior
+id: {rid_hex}
 status: experimental
 description: Generated deterministically by WinRE from dynamic evidence
 author: WinRE pipeline
@@ -319,8 +349,39 @@ detection:
   selection:
     query:
       - "{dns_sel}"
-  condition: selection
-"""
+  condition: selection""")
+
+    if process_cmds or file_targets:
+        beh_lines = [
+            f"title: {rule_id} process and file behavior",
+            f"id: {hashlib.sha256((rule_id + ':proc').encode()).hexdigest()[:16]}",
+            "status: experimental",
+            "description: Generated deterministically by WinRE from Procmon/Frida dynamic evidence",
+            "author: WinRE pipeline",
+            "logsource:",
+            "  category: process_creation" if process_cmds else "  category: file_event",
+            "  product: windows",
+            "detection:",
+        ]
+        conds: list[str] = []
+        if process_cmds:
+            beh_lines.append("  selection_proc:")
+            beh_lines.append("    CommandLine|contains:")
+            for c in process_cmds[:10]:
+                safe_c = c.replace("\\", "\\\\").replace('"', '\\"')
+                beh_lines.append(f'      - "{safe_c}"')
+            conds.append("selection_proc")
+        if file_targets:
+            beh_lines.append("  selection_file:")
+            beh_lines.append("    TargetFilename|contains:")
+            for f in file_targets[:10]:
+                safe_f = f.replace("\\", "\\\\").replace('"', '\\"')
+                beh_lines.append(f'      - "{safe_f}"')
+            conds.append("selection_file")
+        beh_lines.append(f"  condition: {' or '.join(conds)}")
+        docs.append("\n".join(beh_lines))
+
+    return "\n---\n".join(docs) + "\n"
 
 
 def generate_rules(evidence: Path, out_dir: Path) -> dict:
@@ -354,6 +415,12 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
             dynamic["frida_summary"] = json.loads(fj.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             pass
+    pj = evidence / "dynamic" / "procmon_summary.json"
+    if pj.is_file():
+        try:
+            dynamic["procmon_summary"] = json.loads(pj.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
 
     strings = _strings_from_evidence(quick or {}, dynamic or None, deep=deep)
     imports = _imports_from_evidence(quick or {})
@@ -365,7 +432,10 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
     yara_body = _yara_body(rule_id, strings, imports)
     yara_path.write_text(yara_body, encoding="utf-8")
     sigma_path = out_dir / f"{rule_id}.yml"
-    sigma_path.write_text(_sigma_body(rule_id, dynamic), encoding="utf-8")
+    sigma_body = _sigma_body(rule_id, dynamic)
+    sigma_path.write_text(sigma_body, encoding="utf-8")
+    sigma_empty = ('- "null"' in sigma_body) and ("selection_proc:" not in sigma_body) and ("selection_file:" not in sigma_body)
+    sigma_selections = sigma_body.count("\n  selection")
 
     # honesty: a rule with no evidence can never match - say so loudly
     empty_rule = "condition: false" in yara_body
@@ -385,6 +455,8 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
             "network_used": sorted({s for s in strings if _is_url_or_host(s)}),
         },
         "empty_rule": empty_rule,
+        "sigma_status": "empty" if sigma_empty else "populated",
+        "sigma_selection_count": sigma_selections,
         "curation": curation,
         "honesty": "rules are deterministic; no LLM-authored content",
     }

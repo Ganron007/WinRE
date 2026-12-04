@@ -235,10 +235,28 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
     ed = _read(dyn_dir / "emu_diff.json") or {}
     pm = _read(dyn_dir / "post_mortem.json") or {}
     ntdll = pm.get("ntdll_integrity") or {}
+    pa = _read(dyn_dir / "post_analysis.json") or {}
+    off_ntdll = (_read(dyn_dir / "ntdll_integrity.json")
+                 or (pa.get("ntdll_integrity") if isinstance(pa, dict) else None)
+                 or {})
     windbg = _read(dyn_dir / "windbg_analysis.json") or {}
     if windbg:
         used.append("windbg_analysis.json")
-    if ntdll.get("status") == "deferred_to_control_plane":
+    if isinstance(off_ntdll, dict) and off_ntdll:
+        used.append("ntdll_integrity.json"
+                    if (dyn_dir / "ntdll_integrity.json").is_file()
+                    else "post_analysis.json")
+        findings["ntdll_integrity"] = off_ntdll
+        st = off_ntdll.get("status")
+        if st == "tampered":
+            limitations.append(
+                off_ntdll.get("note")
+                or "off-box dump comparison detected tampered ntdll image bytes")
+        elif st != "intact" and ntdll.get("status") == "deferred_to_control_plane":
+            limitations.append(
+                off_ntdll.get("note")
+                or "off-box ntdll integrity check did not complete")
+    elif ntdll.get("status") == "deferred_to_control_plane":
         limitations.append(
             "loaded ntdll integrity comparison was deferred because the VM is "
             "not a trusted analysis host; no off-box comparison is available yet")

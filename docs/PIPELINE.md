@@ -7,9 +7,11 @@ WinRE uses deterministic tools to produce evidence. The agentic engine can
 interpret that evidence through an OpenAI-compatible LLM. It does not ask the
 LLM to execute samples or replace deterministic collection.
 
-## Current validation boundary — 2026-11-29
+## Current validation boundary — 2026-12-04
 
-Current `master` passes the full local contract suite (**919 passed, 2 skipped**), and the reference FlareVM (`GOLD-2026-11-30`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) is deployed at `191/191` byte-for-byte parity; the single warning in `verify-flarevm.ps1` is the expected on-demand x64dbg MCP listener.
+Current `master` passes the full local contract suite (**926 passed, 2 skipped**), including the `P1`–`P6` full-stack wiring and parity fixes (Malcat nested `file.sha256` census + `xor_string_search`/`threat_intel` quick parity, `--dll-entry` CLI/UI/driver forwarding, `sandbox_realism` check telemetry in `verify-flarevm.ps1`, passive off-box `ntdll_integrity_off_vm` dump inspection, Web UI manual-stage/`/run` CLI parity, `corpus_registry` auto-recording, cross-mode `casepack` exports, filtered/behavioral Sigma generation, and `composite.conflicts` audit mirroring).
+
+The reference FlareVM (`GOLD-2026-11-30`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) was captured cleanly prior to `P1`–`P6`; re-sync via `ops/sync_to_flare.ps1 -Prune` brings the guest inline whenever the VM is online.
 
 All four standalone modes (`static`, `agentic`, `agentic --agentic-dbg`, and `agentic --dynamic`) were verified live through the WinRE Web UI (`:5001`) against `GOLD-2026-11-10` prior to `W12`–`W16` and capturing `GOLD-2026-11-30` (including FakeNet SSH-drop recovery and `100%` supported claim-review passes on `static` `73/73`, `agentic` `60/60`, `dbg` `57/57`, and `dynamic` `85/85`).
 

@@ -39,7 +39,7 @@ from pathlib import Path
 from .envfile import load_dotenv  # noqa: F401  (ensures .env is loaded)
 from .evidence import (EvidencePack, stage_result, verdict_fields
                        as _verdict_fields, write_execution_plan,
-                       archive_stage_for_fresh_run)
+                       archive_stage_for_fresh_run, malcat_has_evidence)
 from . import run_nonce
 from .run_nonce import new_run_id
 from .mcp.x64dbg_client import X64DbgClient
@@ -508,7 +508,8 @@ try:
     st = run(tools / "flare_static_tools.py", "all", str(sample), timeout=2700)
     if isinstance(st, dict):
         for k in ("capa", "floss", "diec", "yarascan", "strings",
-                  "pe_import_signals", "api_hash_resolver", "threat_intel"):
+                  "pe_import_signals", "api_hash_resolver", "threat_intel",
+                  "xor_string_search"):
             v = st.get(k)
             if isinstance(v, dict):
                 out[k] = v
@@ -674,9 +675,9 @@ def remote_quick(sample_name: str, pack: EvidencePack, cfg: dict, *,
              "reason_code": "completed" if (evidence.get("ida") or {}).get("func_count") is not None
                            else "optional_cross_check_unavailable"},
             {"tool": "malcat", "required": False,
-             "status": "completed" if (evidence.get("malcat") or {}).get("sha256")
+             "status": "completed" if malcat_has_evidence(evidence.get("malcat"))
                       else "unavailable",
-             "reason_code": "completed" if (evidence.get("malcat") or {}).get("sha256")
+             "reason_code": "completed" if malcat_has_evidence(evidence.get("malcat"))
                            else "commercial_tool_unavailable"},
         ],
         "required_failures": tool_failures,
@@ -717,7 +718,7 @@ def remote_quick(sample_name: str, pack: EvidencePack, cfg: dict, *,
         "quick", ok,
         error=None if ok else "quick helper failed or required Ghidra census missing",
         summary=f"ghidra={evidence.get('ghidra',{}).get('func_rows')} "
-                f"malcat={'yes' if evidence.get('malcat',{}).get('sha256') else 'skip'} "
+                f"malcat={'yes' if malcat_has_evidence(evidence.get('malcat')) else 'skip'} "
                 f"ida={evidence.get('ida',{}).get('func_count')}",
         verdict=verdict, tool_failures=tool_failures,
         tool_warnings=warnings, capability_census=quick_census,
@@ -975,7 +976,8 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
                    clock: dict | None = None,
                    remote_sample: str | None = None,
                    run_id: str | None = None,
-                   require_external_capture: bool = False) -> dict:
+                   require_external_capture: bool = False,
+                   dll_entry: str | None = None) -> dict:
     """SSH: run orchestrator --mode local on the VM via helper, scp pack back."""
     t0 = time.time()
     started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1143,6 +1145,11 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
             "run_id": run_id,
         }
 
+    _dll_entry_arg = ""
+    if dll_entry:
+        _clean_entry = re.sub(r"[^A-Za-z0-9_@.#?$+-]", "", str(dll_entry).strip())
+        if _clean_entry:
+            _dll_entry_arg = f" '--dll-entry={_clean_entry}'"
     _capture_env = (f"$env:WINRE_NETWORK_MODE='{capture_mode}'; "
                     if capture_session else "")
     _script = (_capture_env + f"$env:WINRE_SNAPSHOT_GATE='{_sg.mode()}'; "
@@ -1156,7 +1163,8 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
                f'{"" if not stop_on else " --stop-on=" + str(stop_on)}'
                f'{"" if not stop_on else " --stop-on-settle=" + str(int(stop_on_settle))}'
                f' --section={pack.mode or "agentic"}'
-               f' --run-id={run_id}')
+               f' --run-id={run_id}'
+               + _dll_entry_arg)
     try:
         r = ssh_ps(cfg, _script, timeout=int(max_seconds) + 700)
     except Exception as e:
@@ -2028,7 +2036,8 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
                         idle_stop_seconds: int = 0,
                         stop_on: str = "network,file",
                         stop_on_settle: int = 20,
-                        run_id: str | None = None) -> dict:
+                        run_id: str | None = None,
+                        dll_entry: str | None = None) -> dict:
     """Control-plane pipeline driver: SSH/HTTP to the VM + local LLM + local audit.
 
     DEFAULT = static-only (quick + deep + yara + report + audit). Dynamic is
@@ -2200,7 +2209,8 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
                                             clock=clock,
                                             remote_sample=remote_sample,
                                             run_id=run_id,
-                                            require_external_capture=require_external_capture)
+                                            require_external_capture=require_external_capture,
+                                            dll_entry=dll_entry)
 
     # yara (local, from evidence)
     try:
@@ -2315,13 +2325,37 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
     # Build the DFIR export after all reports, audit and pack metadata are
     # complete and pinned to this run.
     results["case_pack"] = None
-    if results.get("dynamic", {}).get("ok"):
+    if not results.get("dynamic") or results["dynamic"].get("ok"):
         try:
             from .casepack import build_case
             results["case_pack"] = build_case(pack.root, sha, pack_mode)
         except Exception as e:
             results["case_pack"] = {"ok": False,
                                     "error": f"case pack: {str(e)[:200]}"}
+
+    results["corpus_registry"] = None
+    try:
+        from . import corpus_registry
+        results["corpus_registry"] = corpus_registry.record_pipeline_run(
+            sample,
+            sha=sha,
+            mode=pack_mode,
+            run_id=run_id,
+            outcome=("completed" if audit_res.get("all_green") else "failed"),
+            logs_dir=pack.logs_dir,
+            config={
+                "driver": "remote",
+                "mode": pack_mode,
+                "dry_llm": dry_llm,
+                "max_seconds": max_seconds,
+                "enable_dynamic": enable_dynamic,
+                "enable_agentic_dbg": enable_agentic_dbg,
+                "dll_entry": dll_entry,
+            },
+        )
+    except Exception as e:
+        results["corpus_registry"] = {"ok": False,
+                                      "error": f"corpus registry: {str(e)[:200]}"}
 
     # ---- final tool sweep: nothing keeps running after the pipeline ----
     results["cleanup"] = _final_sweep(cfg, dynamic=enable_dynamic,
@@ -2425,6 +2459,8 @@ def main() -> int:
     ap.add_argument("--require-external-capture", action="store_true",
                     help="require the REMnux passive sensor before detonation; "
                          "used by the integrated RevAI path")
+    ap.add_argument("--dll-entry", default=None,
+                    help="DLL export name or ordinal to invoke via rundll32 during --dynamic (ignored for EXE)")
     ap.add_argument("--publish", action="store_true",
                     help="publish sanitized case to docs/case-studies/<mode>/<sha>/")
     args = ap.parse_args()
@@ -2446,7 +2482,8 @@ def main() -> int:
                                stop_on=getattr(args, "stop_on", "network,file"),
                                stop_on_settle=getattr(args, "stop_on_settle", 20),
                               run_id=args.run_id,
-                              require_external_capture=args.require_external_capture)
+                              require_external_capture=args.require_external_capture,
+                              dll_entry=getattr(args, "dll_entry", None))
     if res.get("aborted"):
         # fail fast BEFORE anything executed (execution plan over budget)
         return 2

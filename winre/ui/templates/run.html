@@ -172,6 +172,32 @@
             <input name="idle_stop_seconds" type="number" value="0" min="0" max="120"
                    style="width:52px; padding:1px 4px; font-size:var(--tx-xs)">
             <span class="muted" style="font-size:var(--tx-xs)">s without new events (0 = off, the CLI default — a sleeping sample looks idle; seconds above = cap; effective window recorded in META)</span></label>
+          <div id="dynAdv" style="margin:6px 0 0 26px; font-size:var(--tx-xs)" hidden>
+            <div class="row" style="gap:10px; align-items:end">
+              <div>
+                <label style="font-size:var(--tx-xs)">Behaviour gate (<code>--stop-on</code>)</label>
+                <input name="stop_on" value="network,file" placeholder="network,file or api:Export"
+                       style="font-size:var(--tx-xs); padding:3px 6px">
+              </div>
+              <div style="max-width:130px">
+                <label style="font-size:var(--tx-xs)">Gate settle (s)</label>
+                <input name="stop_on_settle" type="number" value="20" min="0" max="120"
+                       style="font-size:var(--tx-xs); padding:3px 6px">
+              </div>
+              <div>
+                <label style="font-size:var(--tx-xs)">DLL entrypoint (<code>--dll-entry</code>)</label>
+                <input name="dll_entry" placeholder="DllRegisterServer or #1 (DLL only)"
+                       style="font-size:var(--tx-xs); padding:3px 6px">
+              </div>
+            </div>
+            <label class="check" style="margin-top:6px">
+              <input type="checkbox" name="require_external_capture" id="reqExtChk">
+              require external passive capture sensor (REMnux; RevAI integration)
+            </label>
+          </div>
+          <label class="check" style="margin-top:6px"><input type="checkbox" name="publish" id="pubChk">
+            Publish sanitized case study (<code>docs/case-studies/&lt;mode&gt;/&lt;sha&gt;/</code>) on completion
+          </label>
         </div>
 
         <p style="font-size:var(--tx-sm); margin:8px 0 0">
@@ -208,8 +234,10 @@
     const warn = document.getElementById('dynWarn');
     const pes = document.getElementById('pesLbl');
     const adapt = document.getElementById('adaptLbl');
+    const dynAdv = document.getElementById('dynAdv');
     const pesChk = document.getElementById('pesChk');
     const adaptChk = document.getElementById('adaptChk');
+    const reqExtChk = document.getElementById('reqExtChk');
     const dbg = document.getElementById('dbgChk');
     const dry = document.getElementById('dryChk');
     const llmOffNote = document.getElementById('llmOffNote');
@@ -236,8 +264,10 @@
       warn.hidden = true;
       pes.hidden = true;
       adapt.hidden = true;
+      if (dynAdv) dynAdv.hidden = true;
       if (pesChk) pesChk.checked = false;
       if (adaptChk) adaptChk.checked = false;
+      if (reqExtChk) reqExtChk.checked = false;
     }
     function refreshMode() {
       // 4-mode UX parity with resolve_pack_mode():
@@ -261,6 +291,7 @@
           warn.hidden = false;
           pes.hidden = false;
           adapt.hidden = false;
+          if (dynAdv) dynAdv.hidden = false;
         }
         if (dry.checked) { txt = 'deterministic'; cls = 'flat'; }
         else if (dbg.checked) { txt = 'langgraph+dbg'; cls = 'warn'; }

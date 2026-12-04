@@ -35,7 +35,8 @@ from pathlib import Path
 
 from .evidence import (EvidencePack, stage_result, utcnow, verdict_fields,
                        write_execution_plan, resolve_pack_mode,
-                       archive_stage_for_fresh_run)
+                       archive_stage_for_fresh_run, malcat_has_evidence,
+                       QUICK_STATIC_TOOLS)
 from . import audit as audit_mod
 from . import yara_gen
 from .findings import build as _build_findings   # analysis plane (DESIGN.md 2)
@@ -240,9 +241,7 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
             _st = json.loads(_sp_out.stdout)
         except json.JSONDecodeError:
             _st = {}
-        for _k in ("capa", "floss", "diec", "yarascan", "strings",
-                   "pe_import_signals", "api_hash_resolver",
-                   "xor_string_search"):
+        for _k in QUICK_STATIC_TOOLS:
             _v = _st.get(_k)
             if isinstance(_v, dict):
                 evidence[_k] = _v
@@ -253,6 +252,8 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
         evidence["static_tools_error"] = str(e)[:120]
 
     verdict = "malicious" if evidence.get("malcat", {}).get("yara_hits") else "unknown"
+    _mc = evidence.get("malcat") or {}
+    _mc_ok = malcat_has_evidence(_mc)
     capability_census = {
         "schema": "winre-quick-capability-census/v1",
         "required": ["ghidra"],
@@ -266,9 +267,10 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
              "reason_code": "completed" if evidence.get("ida", {}).get("func_count") is not None
                            else "optional_cross_check_unavailable"},
             {"tool": "malcat", "required": False,
-             "status": "completed" if evidence.get("malcat", {}).get("sha256")
-                      else str(evidence.get("malcat", {}).get("status") or "unavailable"),
-             "reason_code": evidence.get("malcat", {}).get("reason_code")},
+             "status": "completed" if _mc_ok
+                      else str(_mc.get("status") or "unavailable"),
+             "reason_code": "completed" if _mc_ok
+                           else (_mc.get("reason_code") or "unavailable")},
         ],
         "required_failures": failures,
         "optional_warnings": warnings,
@@ -277,7 +279,7 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
         "evidence": evidence, "tool_failures": failures,
         "capability_census": capability_census, "verdict": verdict,
     })
-    malcat_state = "ok" if evidence.get("malcat", {}).get("sha256") else "skip"
+    malcat_state = "ok" if _mc_ok else "skip"
     quick_ok = not failures
     pack.write("quick", "META.json", stage_result(
         "quick", ok=quick_ok, error=";".join(failures) or None,
@@ -709,7 +711,8 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
                   # referenced by the dynamic call below but never declared:
                   # the dynamic path raised NameError on both of these
                   stop_on_settle: int = 20,
-                  run_id: str | None = None) -> dict:
+                  run_id: str | None = None,
+                  dll_entry: str | None = None) -> dict:
     """Run the WinRE pipeline.
 
     DEFAULT = STATIC-ONLY (mirrors RevEng/RevAI): intake → quick → deep → yara
@@ -960,13 +963,34 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
     # Export only after reports, audit and pack metadata are final and pinned
     # to this run. The archive manifest then hashes the actual delivered view.
     results["case_pack"] = None
-    if dynamic and dynamic.get("ok"):
+    if not dynamic or dynamic.get("ok"):
         try:
             from .casepack import build_case
             results["case_pack"] = build_case(pack.root, sha, pack_mode)
         except Exception as e:
             results["case_pack"] = {"ok": False,
                                     "error": f"case pack: {str(e)[:200]}"}
+
+    results["corpus_registry"] = None
+    try:
+        from . import corpus_registry
+        results["corpus_registry"] = corpus_registry.record_pipeline_run(
+            sample,
+            sha=sha,
+            mode=pack_mode,
+            run_id=run_id,
+            outcome=("completed" if audit_res.get("all_green") else "failed"),
+            logs_dir=pack.logs_dir,
+            config={
+                "driver": "local",
+                "mode": pack_mode,
+                "dry_llm": dry_llm,
+                "max_seconds": max_seconds,
+            },
+        )
+    except Exception as e:
+        results["corpus_registry"] = {"ok": False,
+                                      "error": f"corpus registry: {str(e)[:200]}"}
 
     # summary line: verdict from the deep/rules engine (quick's verdict is a
     # placeholder on remote runs). "no verdict" is spelled out instead of
@@ -1040,6 +1064,8 @@ def main() -> int:
     ap.add_argument("--require-external-capture", action="store_true",
                     help="require the REMnux passive sensor before remote detonation; "
                          "used by integrated RevAI runs")
+    ap.add_argument("--dll-entry", default=None,
+                    help="DLL export name or ordinal to invoke via rundll32 during --dynamic (ignored for EXE)")
     ap.add_argument("--publish", action="store_true",
                     help="publish sanitized case to docs/case-studies/<mode>/<sha>/")
     args = ap.parse_args()
@@ -1072,7 +1098,8 @@ def main() -> int:
             stop_on=args.stop_on,
             stop_on_settle=args.stop_on_settle,
             run_id=args.run_id,
-            require_external_capture=args.require_external_capture)
+            require_external_capture=args.require_external_capture,
+            dll_entry=args.dll_entry)
         if res.get("aborted"):
             return 2   # fail fast before anything executed
         if args.publish:
@@ -1092,7 +1119,8 @@ def main() -> int:
                        idle_stop_seconds=args.idle_stop_seconds,
                        stop_on=args.stop_on,
                        stop_on_settle=args.stop_on_settle,
-                       run_id=args.run_id)
+                       run_id=args.run_id,
+                       dll_entry=args.dll_entry)
     if res.get("aborted"):
         return 2   # fail fast before anything executed
     if args.publish:

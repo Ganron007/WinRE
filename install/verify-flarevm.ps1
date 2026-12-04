@@ -777,6 +777,21 @@ if (Test-Path "C:\WinRE\vm_clock.json") { Ok "clock state file C:\WinRE\vm_clock
 else { Warn "clock state file missing (re-run install/setup-flarevm.ps1)" }
 
 Write-Host ""
+Write-Host "--- sandbox realism (diagnostic telemetry) ---"
+$srOut = & $py -m winre.sandbox_realism check 2>&1 | Out-String
+try { $srJson = $srOut | ConvertFrom-Json } catch { $srJson = $null }
+if ($srJson) {
+    $srWarn = if ($srJson.PSObject.Properties["flagged_count"]) { [int]$srJson.flagged_count } elseif ($srJson.flagged) { @($srJson.flagged).Count } else { 0 }
+    if ($srWarn -gt 0) {
+        Warn ("sandbox realism telemetry: {0} indicator(s) visible; apply on demand via python -m winre.sandbox_realism apply" -f $srWarn)
+    } else {
+        Ok "sandbox realism telemetry: clean (0 indicators flagged)"
+    }
+} else {
+    Warn "sandbox realism check returned unparseable output"
+}
+
+Write-Host ""
 Write-Host "--- cleanup (verification-owned temporary state only) ---"
 $script:NewSqlProcesses = @(
     Get-Process ghidrasql, idasql -ErrorAction SilentlyContinue |

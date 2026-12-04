@@ -192,6 +192,34 @@ def verdict_fields(verdict) -> tuple[dict | None, str | None, bool]:
     return None, None, True
 
 
+QUICK_STATIC_TOOLS: tuple[str, ...] = (
+    "capa",
+    "floss",
+    "diec",
+    "yarascan",
+    "strings",
+    "pe_import_signals",
+    "api_hash_resolver",
+    "threat_intel",
+    "xor_string_search",
+)
+
+
+def malcat_has_evidence(mc) -> bool:
+    """Return True when a Malcat result dict carries analyzed file evidence.
+
+    Live Malcat MCP (:9009) nests ``sha256`` under ``mc["file"]["sha256"]``,
+    while older/synthetic fixtures put ``sha256`` at top level. Checking both
+    prevents healthy Malcat runs from being misclassified as unavailable.
+    """
+    if not isinstance(mc, dict) or mc.get("error") or mc.get("skipped"):
+        return False
+    if mc.get("sha256"):
+        return True
+    file_info = mc.get("file")
+    return isinstance(file_info, dict) and bool(file_info.get("sha256"))
+
+
 MODES = EvidencePack.MODES
 
 
