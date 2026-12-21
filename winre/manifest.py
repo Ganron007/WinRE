@@ -110,6 +110,9 @@ _PATH_MAP: dict[str, tuple[str, str, str]] = {
 _DIR_MAP: dict[str, tuple[str, str, str]] = {
     "debug_monitor/": ("debug_monitor", IN_GUEST, "raw_observation"),
     "memory/pe_sieve/": ("pe_sieve", IN_GUEST, "raw_observation"),
+    "memory/pe_sieve_report.json": ("pe_sieve", IN_GUEST, "raw_observation"),
+    "memory/pe_sieve.stdout.txt": ("pe_sieve", IN_GUEST, "collector_log"),
+    "memory/pe_sieve.stderr.txt": ("pe_sieve", IN_GUEST, "collector_log"),
     "memory/hollows_hunter/": ("hollows_hunter", IN_GUEST, "raw_observation"),
     "memory/":       ("memory", IN_GUEST, "raw_observation"),
     "network_raw/":  ("network", IN_GUEST, "raw_observation"),

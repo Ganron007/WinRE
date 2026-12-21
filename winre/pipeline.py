@@ -1015,10 +1015,23 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
             "results": results}
 
 
+def _winre_version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:
+        try:
+            from winre import __version__
+            return __version__
+        except ImportError:
+            return "1.0.0"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="WinRE RE pipeline. DEFAULT=static-only (RevEng/RevAI-"
                     "mirror). Dynamic detonation is opt-in & segregated.")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_winre_version()}")
     ap.add_argument("sample", type=Path, help="path to sample PE")
     # RevAI handoff item 9: the 2026-09-11 measurement showed a 45s window
 # gives 497 Frida events and no DGA, while 150s gives 694,692 events and
@@ -1045,7 +1058,7 @@ def main() -> int:
                     help="seconds to keep tracing after the gate fires")
     ap.add_argument("--idle-stop-seconds", type=int, default=0,
                     help="OFF by default: a sleeping sample looks idle, so "
-                         "this truncates the window before it wakes up"),
+                         "this truncates the window before it wakes up")
     ap.add_argument("--dry-llm", action="store_true",
                     help="never call the LLM (deterministic fallback only)")
     ap.add_argument("--agentic-dbg", action="store_true",

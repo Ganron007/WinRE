@@ -656,11 +656,12 @@ def remote_quick(sample_name: str, pack: EvidencePack, cfg: dict, *,
     tool_failures = ([] if gh_ok else [
         f"ghidra:{((gh or {}).get('error') or 'function census missing')[:100]}"
     ])
-    warnings = [f"{name}:{(evidence.get(name) or {}).get('error') or
-                            (evidence.get(name) or {}).get('skipped')}"
-                for name in ("ida", "malcat")
-                if isinstance(evidence.get(name), dict)
-                and ((evidence[name].get("error") or evidence[name].get("skipped")))]
+    warnings = [
+        f"{name}:{(evidence.get(name) or {}).get('error') or (evidence.get(name) or {}).get('skipped')}"
+        for name in ("ida", "malcat")
+        if isinstance(evidence.get(name), dict)
+        and (evidence[name].get("error") or evidence[name].get("skipped"))
+    ]
     ok = bool(parsed and gh_ok)
     quick_census = {
         "schema": "winre-quick-capability-census/v1",
@@ -2422,9 +2423,22 @@ def _final_sweep(cfg: dict, *, dynamic: bool, debug: bool) -> dict:
     return out
 
 
+def _winre_version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:
+        try:
+            from winre import __version__
+            return __version__
+        except ImportError:
+            return "1.0.0"
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="WinRE control-plane driver")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_winre_version()}")
     ap.add_argument("sample", type=Path)
 # RevAI handoff item 9: 45s missed the DGA that 150s caught, so the
 # cap is 150s and the window ends early via the behaviour gate.

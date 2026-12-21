@@ -130,6 +130,8 @@ def _pe_bitness_vm(cfg: dict, path: str) -> int | None:
     Reads only the first 512 bytes: a 5 MB sample must not be slurped into
     memory over SSH just to learn its bitness.
     """
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("WINRE_ALLOW_LIVE_SSH_TESTS", "").strip() != "1":
+        return None
     p = path.replace("'", "''")
     ps = (
         f"$f=[IO.File]::Open('{p}','Open','Read','ReadWrite');"

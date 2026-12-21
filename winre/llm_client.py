@@ -14,7 +14,7 @@ Reads configuration from the environment, which is loaded from <repo>/.env
 Role separation (RevAI handoff 2026-09-27, item 7) — OPTIONAL pins, each
 defaulting to WINRE_LLM_MODEL:
 
-    WINRE_LLM_PLANNER_MODEL   the 35-tool ReAct loop (tool selection: the
+    WINRE_LLM_PLANNER_MODEL   the 36-tool ReAct loop (tool selection: the
                               token-heavy, call-heavy role)
     WINRE_LLM_VERDICT_MODEL   the final judge (verdict JSON + finalize pass)
 

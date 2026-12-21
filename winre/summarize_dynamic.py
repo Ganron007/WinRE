@@ -199,16 +199,28 @@ def summarize_frida(trace: Path) -> dict:
     for record in pending.values():
         _aggregate_file_event(record, file_effects)
 
-    # Successful effects have priority in the bounded event view. Aggregates
-    # include all calls, including those beyond both event-list limits.
+    # Successful effects have priority in the bounded event view. Within
+    # remaining slots, prioritize sample-PID attributed writes ahead of noise.
     selected = successful_file_events[:200]
     selected_refs = {e.get("event_ref") for e in selected}
     if len(selected) < 200:
         remaining = [e for e in file_events
                      if e.get("event_ref") not in selected_refs]
-        selected.extend(remaining[:200-len(selected)])
+        remaining.sort(key=lambda e: (
+            0 if (e.get("write_intent") or e.get("writes")) else 1,
+            0 if e.get("pid") else 1,
+        ))
+        selected.extend(remaining[:200 - len(selected)])
 
     max_unmatched = len(pending)
+    unique_paths = sorted(set(paths))
+    total_paths = len(unique_paths)
+    total_file_events = sum(int(v.get("event_count", 0))
+                            for v in file_effects.values())
+    dropped_events_count = max(0, total_file_events - len(selected))
+    paths_truncated = total_paths > 80
+    file_events_truncated = total_file_events > len(selected)
+    endpoints_truncated = endpoint_count > len(endpoints)
     return {
         "status": "ok",
         "calls": calls,
@@ -216,18 +228,20 @@ def summarize_frida(trace: Path) -> dict:
         "unmatched_calls": max_unmatched,
         "malformed_lines": malformed_lines,
         "top_apis": apis.most_common(25),
-        "decoded_paths": sorted(set(paths))[:80],
+        "decoded_paths": unique_paths[:80],
         "sockaddrs": sorted(set(sockaddrs))[:40],
         "network_endpoints": endpoints,
         "network_endpoint_count": endpoint_count,
-        "network_endpoints_truncated": endpoint_count > len(endpoints),
-        "decoded_paths_total": len(set(paths)),
-        "decoded_paths_truncated": len(set(paths)) > 80,
+        "network_endpoints_truncated": endpoints_truncated,
+        "decoded_paths_total": total_paths,
+        "decoded_paths_truncated": paths_truncated,
+        "total_paths": total_paths,
+        "total_file_events": total_file_events,
+        "dropped_events_count": dropped_events_count,
+        "truncated": bool(paths_truncated or file_events_truncated or endpoints_truncated),
         "file_events": selected,
-        "file_events_total": sum(int(v.get("event_count", 0))
-                                  for v in file_effects.values()),
-        "file_events_truncated": sum(int(v.get("event_count", 0))
-                                      for v in file_effects.values()) > len(selected),
+        "file_events_total": total_file_events,
+        "file_events_truncated": file_events_truncated,
         "file_effects": file_effects,
         "file_effects_truncated": False,
         "hook_coverage": _hook_coverage(

@@ -1698,8 +1698,21 @@ def create_app() -> "Flask":
     return app
 
 
+def _winre_version() -> str:
+    try:
+        from .. import __version__
+        return __version__
+    except ImportError:
+        try:
+            from winre import __version__
+            return __version__
+        except ImportError:
+            return "1.0.0"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="WinRE UI console (control plane)")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_winre_version()}")
     ap.add_argument("--port", type=int, default=5001)
     ap.add_argument("--host", default="127.0.0.1")
     args = ap.parse_args()

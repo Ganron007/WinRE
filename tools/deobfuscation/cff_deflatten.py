@@ -122,8 +122,19 @@ def main():
     if args.min_case_targets is not None:
         MIN_CASE_TARGETS = args.min_case_targets
 
+    import os
+    from pathlib import Path
     import pyghidra
-    pyghidra.start()
+    _jh = os.environ.get("JAVA_HOME")
+    if _jh and ((Path(_jh) / "bin" / "server" / "jvm.dll").is_file()
+                or (Path(_jh) / "lib" / "server" / "libjvm.so").is_file()):
+        from pyghidra.launcher import HeadlessPyGhidraLauncher
+        _launcher = HeadlessPyGhidraLauncher(
+            install_dir=os.environ.get("GHIDRA_INSTALL_DIR") or None)
+        _launcher.java_home = Path(_jh)
+        _launcher.start()
+    else:
+        pyghidra.start()
 
     with pyghidra.open_program(args.input, analyze=True) as flat_api:
         program = flat_api.getCurrentProgram()

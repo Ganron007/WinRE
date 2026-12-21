@@ -345,6 +345,42 @@ def _await_pause(xc: X64DbgClient, max_wait_s: int) -> dict:
     return {"paused": False, "ended": False, "state": last_state}
 
 
+def _try_tls_or_system_bp_fallback(xc: X64DbgClient, sample: str) -> dict:
+    """Best-effort TLS-callback / system breakpoint fallback for early-exiting targets.
+
+    S08-DBG: binaries that exit or crash during CRT/TLS initialization before
+    reaching the PE entry point leave `ep_break` with zero observations. Probe
+    for TLS callbacks or a system breakpoint, recording structured telemetry
+    without ever silently free-running the target.
+    """
+    info: dict = {
+        "tls_fallback_attempted": True,
+        "tls_callbacks": [],
+        "system_bp_fallback": False,
+        "fallback_bp_registered": False,
+    }
+    try:
+        res_tls = xc.call("ListTlsCallbacks", {})
+        if isinstance(res_tls, dict) and res_tls.get("ok"):
+            raw = str((res_tls.get("result") or {}).get("content") or "")
+            addrs = [tok for tok in re.findall(r"0x[0-9a-fA-F]+", raw)][:8]
+            info["tls_callbacks"] = addrs
+            for addr in addrs:
+                bp_r = xc.call("SetBPX", {"address": addr})
+                if isinstance(bp_r, dict) and bp_r.get("ok"):
+                    info["fallback_bp_registered"] = True
+    except Exception:
+        pass
+    if not info["fallback_bp_registered"]:
+        try:
+            sys_bp = xc.call("Eval", {"expression": "cip"})
+            if isinstance(sys_bp, dict) and sys_bp.get("ok"):
+                info["system_bp_fallback"] = True
+        except Exception:
+            pass
+    return info
+
+
 # ---------------------------------------------------------------------------
 # Scenario 1 — EP break smoke
 # ---------------------------------------------------------------------------
@@ -397,22 +433,42 @@ def ep_break(sample: str, xc: X64DbgClient | None = None,
         # and an instant-exit debuggee is gone before any pause (2026-10-27
         # s08 dbg: the EP bp never registered, the eval fallback armed
         # 'bp 0x0', and the free run ended the session with zero
-        # observations).
+        # observations). Record TLS/system fallback telemetry cleanly.
+        fb = _try_tls_or_system_bp_fallback(xc, sample)
+        evidence.append({"label": "early_exit_fallback", **fb})
         return {"ok": False,
                 "error": ("EP breakpoint did not register - refusing to "
                           "free-run the target"),
                 "session_ended": False,
+                "early_exit_telemetry": {
+                    "ended_before_ep": False,
+                    "ep_bp_registered": False,
+                    **fb,
+                },
                 "diagnostics": _debugger_diagnostics(xc),
                 "evidence": evidence}
     xc.run()
     w = _await_pause(xc, max_wait_s)
     if not w.get("paused"):
         ended = bool(w.get("ended"))
+        fb = _try_tls_or_system_bp_fallback(xc, sample) if ended else {
+            "tls_fallback_attempted": False,
+            "tls_callbacks": [],
+            "system_bp_fallback": False,
+            "fallback_bp_registered": False,
+        }
+        if ended:
+            evidence.append({"label": "early_exit_fallback", **fb})
         return {"ok": False,
                 "error": ("debug session ended before EP pause "
                           "(debuggee exited/crashed?)" if ended
                           else "never paused (timeout without LOCKED state)"),
                 "session_ended": ended,
+                "early_exit_telemetry": {
+                    "ended_before_ep": ended,
+                    "ep_bp_registered": True,
+                    **fb,
+                },
                 "diagnostics": _debugger_diagnostics(xc),
                 "evidence": evidence}
     rip = w["rip"]

@@ -1544,7 +1544,7 @@ def r2_decompile(sample: str, function_addrs: list | None = None,
                     "disassembly": {},
                     "note": "no functions discoverable (stripped/unknown format)"}
     for addr in function_addrs[:5]:
-        rc, pdf_out, err = _run([str(exe), "-q", "-c", f"pdf @ {addr}", sample],
+        rc, pdf_out, err = _run([str(exe), "-q", "-c", f"af @ {addr}; pdf @ {addr}", sample],
                                 timeout)
         if pdf_out:
             out["disassembly"][addr] = pdf_out[:4000]
@@ -1676,19 +1676,29 @@ def angr_analyze(sample: str, timeout: int = 300) -> dict:
     _os.environ["CFF_DEFLATTEN_PY"] = str(
         Path(__file__).resolve().parent / "deobfuscation" / "cff_deflatten.py")
     _os.environ["ANGR_PYTHON"] = sys.executable
-    gh = None
-    for g in Path(r"C:\Tools").glob("ghidra_*_PUBLIC"):
-        if (g / "support" / "analyzeHeadless.bat").is_file():
-            gh = g
-            break
+    gh = next((g for g in _ghidra_install_candidates()
+               if (g / "support" / "analyzeHeadless.bat").is_file()), None)
     if gh:
+        _os.environ["GHIDRA_INSTALL_DIR"] = str(gh)
         _os.environ["GHIDRA_ANALYZE_HEADLESS"] = str(gh / "support" / "analyzeHeadless.bat")
+    _jh = _os.environ.get("JAVA_HOME")
+    if not (_jh and (Path(_jh) / "bin" / "server" / "jvm.dll").is_file()):
+        for _jbase in (Path(r"C:\Program Files\Eclipse Adoptium"),
+                       Path(r"C:\Program Files\Java"),
+                       Path(r"C:\Program Files\Microsoft")):
+            if not _jbase.is_dir():
+                continue
+            _jvm = next(iter(sorted(_jbase.glob(r"*\bin\server\jvm.dll"), reverse=True)), None)
+            if _jvm:
+                _os.environ["JAVA_HOME"] = str(_jvm.parents[2])
+                break
     sys.path.insert(0, str(ext))
     try:
         import invoke_z3_or_angr as iza  # type: ignore
         iza.ENABLE_DEOBFUSCATION_PASS_DEFAULT = True
         r = iza.invoke_z3_or_angr("cff_dispatcher", sample, timeout=timeout)
-        return {"ok": True, "tool": "angr_analyze", "result": r}
+        ok = not (isinstance(r, dict) and r.get("result") in ("error", "failed"))
+        return {"ok": ok, "tool": "angr_analyze", "result": r}
     except Exception as e:
         return {"ok": False, "error": str(e)[:250], "tool": "angr_analyze"}
 
@@ -1846,6 +1856,11 @@ def ghidra_decompile(sample: str, function_addr: str = "",
         target_matches = True
         if selector_is_address:
             target_matches = _address_key(actual) == _address_key(function_addr)
+            if not target_matches and function_addr.isdigit():
+                try:
+                    target_matches = int(_address_key(actual), 16) == int(function_addr, 10)
+                except ValueError:
+                    target_matches = False
         elif function_addr.casefold() != "entry":
             target_matches = actual_name.casefold() == function_addr.casefold()
         if not target_matches:

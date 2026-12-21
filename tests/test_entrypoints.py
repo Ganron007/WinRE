@@ -51,7 +51,10 @@ def _entry_points() -> list[str]:
             continue
         if "__main__" not in src:
             continue
-        if not _re.search(r"def (?:main|_main|_cli|cli_main)\s*\(", src):
+        has_fn = bool(_re.search(r"def (?:main|_main|_cli|cli_main)\s*\(", src))
+        has_inline_ap = "ArgumentParser(" in src
+        has_inline_help = ("--help" in src and "usage:" in src.lower())
+        if not (has_fn or has_inline_ap or has_inline_help):
             continue
         rel = p.relative_to(REPO).as_posix()[:-3].replace("/", ".")
         if rel.endswith(".__init__"):

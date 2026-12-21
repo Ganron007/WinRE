@@ -513,7 +513,15 @@ def preflight(kind: str, *, sha: str = "", cfg: dict | None = None,
 
 if __name__ == "__main__":
     import argparse
+    try:
+        from . import __version__ as _VER
+    except ImportError:
+        try:
+            from winre import __version__ as _VER
+        except ImportError:
+            _VER = "1.0.0"
     ap = argparse.ArgumentParser(description="WinRE snapshot gate")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_VER}")
     ap.add_argument("cmd", choices=["status", "attest", "marker-create", "plan"])
     ap.add_argument("--action", default="restored",
                     choices=["restored", "verified_clean"])

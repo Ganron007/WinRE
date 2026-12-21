@@ -7,9 +7,9 @@ WinRE uses deterministic tools to produce evidence. The agentic engine can
 interpret that evidence through an OpenAI-compatible LLM. It does not ask the
 LLM to execute samples or replace deterministic collection.
 
-## Current validation boundary — 2026-12-04
+## Current validation boundary — 2026-12-22
 
-Current `master` passes the full local contract suite (**926 passed, 2 skipped**), including the `P1`–`P6` full-stack wiring and parity fixes (Malcat nested `file.sha256` census + `xor_string_search`/`threat_intel` quick parity, `--dll-entry` CLI/UI/driver forwarding, `sandbox_realism` check telemetry in `verify-flarevm.ps1`, passive off-box `ntdll_integrity_off_vm` dump inspection, Web UI manual-stage/`/run` CLI parity, `corpus_registry` auto-recording, cross-mode `casepack` exports, filtered/behavioral Sigma generation, and `composite.conflicts` audit mirroring).
+WinRE `v1.0.0` passes the full local contract suite (**942+ passed, 2 skipped**, zero SSH hangs), including `RE-5` (`max_steps=28`), `S08-DBG` fallback telemetry, `E7` explicit truncation metadata, `ghidra_decompile` decimal-to-hex normalization, `r2_decompile` `af @ {addr}; pdf @ {addr}`, `angr_analyze`/`cff_deflatten` `GHIDRA_INSTALL_DIR` + `JAVA_HOME` handling, `manifest.py` `memory/pe_sieve_report.json` attribution, and the `P1`–`P6` full-stack wiring and parity fixes. All four standalone modes (`static` `77/77`, `agentic` `78/78`, `dbg` `85/85`, `dynamic` `110/110`) reached `truly_green=True` live on `GOLD-2026-11-30` against `ba3d4650fb4a…`.
 
 The reference FlareVM (`GOLD-2026-11-30`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) was captured cleanly prior to `P1`–`P6`; re-sync via `ops/sync_to_flare.ps1 -Prune` brings the guest inline whenever the VM is online.
 

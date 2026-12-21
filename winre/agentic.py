@@ -1384,7 +1384,7 @@ def _llm_roles() -> dict:
 
 
 def run_langgraph_deep_dive(sample_name: str, sha: str, *,
-                            max_steps: int = 14,
+                            max_steps: int = 28,
                             log_dir: Path | None = None,
                             dry: bool = False,
                             dynamic: bool = False,

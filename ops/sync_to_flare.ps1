@@ -79,7 +79,7 @@ if (Test-Path $Staging) { Remove-Item -LiteralPath $Staging -Recurse -Force -Err
 # Excluded for the reason above: an untracked host fixture was reinstalled on
 # the VM by every sync - a fake session file (sha256 = 64 a's) reappeared three
 # times while being "deleted" from the VM, because scp copies and never prunes.
-$Excludes = @(".git",".codex","__pycache__","logs","cache","local-runs","dist",".env","internal",".pytest_cache",".mypy_cache","sessions",".ruff_cache")
+$Excludes = @(".git",".github",".codex","__pycache__","logs","cache","local-runs","dist",".env","internal",".pytest_cache",".mypy_cache","sessions",".ruff_cache")
 
 Step "staging repo -> $Staging"
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null

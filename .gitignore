@@ -66,6 +66,11 @@ Desktop.ini
 *.swp
 *~
 
+# Test temp directories and manifests (local-only, never commit)
+.pytest-runtime-temp/
+.pytest-*-2026*/
+.codex-winre-manifest-*.txt
+
 # runtime-generated remote helper
 winre/_remote_quick_helper.py
 winre/_remote_dynamic_helper.py

@@ -526,11 +526,19 @@ def run_static_deep_dive(sample_name: str, sha: str, *,
             size = row.get("size", 0)
         else:
             name, addr, size = None, None, 0
-        if addr:
-            _run("ghidra_decompile", function_addr=str(addr))
+        if addr is not None and str(addr).strip():
+            addr_s = str(addr).strip()
+            # ghidrasql returns decimal integer addresses; convert to hex so
+            # Ghidra/radare2 callers always receive an unambiguous selector.
+            if addr_s.isdigit():
+                addr_s = hex(int(addr_s))
+            _run("ghidra_decompile", function_addr=addr_s)
         try:
-            if name and addr:
-                top_fn = {"name": str(name), "address": str(addr),
+            if name and addr is not None and str(addr).strip():
+                top_addr = str(addr).strip()
+                if top_addr.isdigit():
+                    top_addr = hex(int(top_addr))
+                top_fn = {"name": str(name), "address": top_addr,
                           "size": int(size or 0)}
         except Exception:
             top_fn = {}

@@ -324,7 +324,7 @@ def _yara_lock(sha: str) -> dict:
 
 def _write_schema(dyn_dir: Path) -> None:
     (dyn_dir / "SCHEMA.md").write_text(
-        "# Dynamic evidence schema (V6.2.3)\n\n"
+        f"# Dynamic evidence schema ({SCHEMA_VERSION.upper()})\n\n"
         "- `META.json` — run status, platform (windows|linux), timings, yara_lock\n"
         "- Windows: `frida_trace.json`, `procmon.csv`, FakeNet `network_raw/`\n"
         "- Linux ELF: `strace.log`, `strace_summary.json`, tcpdump `network_raw/`\n"
@@ -1565,10 +1565,23 @@ def run_dynamic(
     return meta
 
 
+def _winre_version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:
+        try:
+            from winre import __version__
+            return __version__
+        except ImportError:
+            return "1.0.0"
+
+
 def main() -> int:
     import hashlib
 
     ap = argparse.ArgumentParser(description="V6.2 Flare dynamic detonation (Remnux orchestrator)")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_winre_version()}")
     ap.add_argument("sample_or_sha",
                     help="64-hex sha256 (session lookup) OR a path to the sample")
     ap.add_argument("--sample", default=None,

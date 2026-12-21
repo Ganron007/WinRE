@@ -33,6 +33,12 @@ public class DecompileFunc extends GhidraScript {
                     .getAddress(Long.parseLong(hex, 16));
             f = currentProgram.getFunctionManager().getFunctionAt(a);
             if (f == null) { f = currentProgram.getFunctionManager().getFunctionContaining(a); }
+            if (f == null && want.matches("[0-9]+")) {
+                Address adec = currentProgram.getAddressFactory().getDefaultAddressSpace()
+                        .getAddress(Long.parseLong(want, 10));
+                f = currentProgram.getFunctionManager().getFunctionAt(adec);
+                if (f == null) { f = currentProgram.getFunctionManager().getFunctionContaining(adec); }
+            }
         } else {
             FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
             while (it.hasNext()) {

@@ -86,22 +86,25 @@ def test_unknown_architecture_falls_back_to_64_not_a_crash(tmp_path):
     (b"MZ" + struct.pack("<I", 0x7FFFFFFF) + b"\x00" * 8, "e_lfanew 2GB"),
     (b"", "empty file"),
 ])
-def test_hostile_headers_never_raise(tmp_path, body, label):
+def test_hostile_headers_never_raise(tmp_path, monkeypatch, body, label):
+    monkeypatch.setattr(mgr, "_pe_bitness_vm", lambda cfg, path: None)
     mgr._arch_cache.clear()
     p = tmp_path / "trunc.bin"
     p.write_bytes(body)
     assert mgr.pe_bitness(str(p)) is None, label
 
 
-def test_missing_path_and_junk_input_never_raise(tmp_path):
+def test_missing_path_and_junk_input_never_raise(tmp_path, monkeypatch):
+    monkeypatch.setattr(mgr, "_pe_bitness_vm", lambda cfg, path: None)
     mgr._arch_cache.clear()
     for bad in (str(tmp_path / "nope.exe"), str(tmp_path), None, "", 12345):
         assert mgr.pe_bitness(bad) is None
         assert mgr.xdbg_arch(bad) == mgr.DEFAULT_ARCH
 
 
-def test_bitness_is_cached_per_path(tmp_path):
+def test_bitness_is_cached_per_path(tmp_path, monkeypatch):
     """A run asks once per sample; a cache miss costs an SSH round trip."""
+    monkeypatch.setattr(mgr, "_pe_bitness_vm", lambda cfg, path: None)
     mgr._arch_cache.clear()
     p = _mkpe(tmp_path, "pe32.exe", I386)
     assert mgr.pe_bitness(p) == 32
