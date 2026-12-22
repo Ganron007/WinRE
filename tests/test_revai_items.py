@@ -18,7 +18,8 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _src(rel: str) -> str:
-    return (REPO / rel).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    return read_module_source(REPO / rel)
 
 
 def _load_frida():
@@ -239,17 +240,13 @@ def test_the_window_cap_is_no_longer_the_45s_that_missed_the_dga():
 def test_idle_stop_is_off_by_default_because_sleeping_samples_look_idle():
     """The gate exists BECAUSE idle-stop truncates a sleeping sample.
 
-    If idle-stop silently comes back as the default mechanism the gate never
-    gets a chance to fire, and the window ends before the sample wakes up.
+    In v2.0.0, legacy --adaptive and --idle-stop-seconds CLI flags are removed
+    altogether and the VM job defaults IdleStopSeconds to 0.
     """
-    for rel in ("winre/pipeline.py", "winre/remote_driver.py",
-                "winre/orchestrator.py"):
-        import re
-        got = re.findall(r'--idle-stop-seconds"[^)]*default=(\d+)', _src(rel))
-        assert got, f"{rel}: no --idle-stop-seconds default"
-        assert int(got[0]) == 0, (
-            f"{rel}: idle-stop default is {got[0]}s - it must be 0 (off); the "
-            "behaviour gate is the default mechanism")
+    for rel in ("winre/pipeline.py", "winre/orch/runners.py"):
+        src = _src(rel)
+        assert "--idle-stop-seconds" not in src, f"{rel}: retired flag still present"
+        assert "--adaptive" not in src, f"{rel}: retired flag still present"
     ps = _src("winre/flare_dynamic_job.ps1")
     assert "[int]$IdleStopSeconds = 0" in ps, (
         "the VM job must default idle-stop to 0 as well")

@@ -9,7 +9,7 @@ LLM to execute samples or replace deterministic collection.
 
 ## Current validation boundary — 2026-12-22
 
-WinRE `v1.1.0` passes the full local contract suite (**951 passed, 9 skipped**, zero SSH hangs, `83.69s` fixture gate), including `stage_core.py` shared stage sequencing (`DUAL-ORCH`), `read_verdict_contract()` (`VERDICT-FIELDS`), `winre-revai-leads/v1` export (`RE-4`) persisted both inside `findings.json["correlation"]` and standalone `correlation.json`, `--version` across all 9 CLIs, hermetic `tests/fixtures/sample_pack/` (`Q4`), `ops/bench_pipeline.py` (`Q7`), `casepack.py` list-trace support, `signature_match` temp-JSON transport, and `x64dbg_manager.py` `4,096`-byte PE header bitness detection. All four standalone modes (`static` `90` claims, `agentic` `92` claims, `dbg` `97` claims via `x32dbg.exe` OEP `0x40ba7a`, `dynamic` `117` claims with passive `.43` capture + `pe-sieve`) reached `truly_green=True` live on `GOLD-2026-11-30` against `s03.exe` (`8263fcdd1fd7…`).
+WinRE `v2.0.0` decomposes the 6 former monoliths into cohesive submodules (`winre/{transport,tools_agent,report,debug,finding_parts,orch}/`) behind slim script-safe facades, retires legacy v1.x shims (`dynamic_META.json`, `--adaptive`, `--idle-stop-seconds`, `--mode ssh`, `REVENG_LOGS_DIR`/`REVENG_SESSIONS_DIR`), and passes the full local contract suite (**1,009 passed, 9 skipped**, zero SSH hangs, `61.70s` fixture gate). All four standalone modes (`static` `64/64`, `agentic` `65/65`, `dbg` `71/71` via `x64dbg_unpack` OEP `0x401130`, `dynamic` `95/95` with `384` Frida events + `pe-sieve` + FakeNet PCAP + `37.1 MB` casepack) plus `DLL` (`64/64`) and Confuser `.NET` (`67/67`) were verified live on `GOLD-2026-11-30` against `2a02b50282ab…` (`virussign.com_01f676d3…`).
 
 The reference FlareVM (`GOLD-2026-11-30`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) was captured cleanly prior to `P1`–`P6`; re-sync via `ops/sync_to_flare.ps1 -Prune` brings the guest inline whenever the VM is online.
 
@@ -88,8 +88,8 @@ remote-driver runs also collect a run-scoped `tcpdump` pcap on the REMnux VMnet2
 interface, filtered to the Flare guest IP.
 The default detonation cap is 150 seconds. `--stop-on`
 controls the behavior gate and `--stop-on-settle` controls how long collection
-continues after it fires. `--adaptive` enables an idle-based stop; because a
-sleeping sample can appear idle, it is off by default. Requested and effective
+continues after it fires. The legacy idle-based stop (`--adaptive` / `--idle-stop-seconds`)
+was removed in `v2.0.0` because a sleeping sample can appear idle. Requested and effective
 windows and the stop reason are recorded in the run evidence.
 Once a behavior gate fires, the orchestration preserves the configured settle
 deadline even if the instrumented process exits or detaches. A detached Frida

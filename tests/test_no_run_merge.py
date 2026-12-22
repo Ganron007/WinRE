@@ -118,7 +118,8 @@ def test_the_remote_driver_archives_before_it_pulls():
     """The call must sit between the detonation and the pull - if it moves after
     the pull it archives the new run instead of the old one."""
     src = pathlib.Path(__file__).resolve().parents[1] / "winre" / "remote_driver.py"
-    text = src.read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    text = read_module_source(src)
     i = text.find("def remote_dynamic(")
     assert i != -1
     body = text[i:text.find("\ndef ", i + 10)]

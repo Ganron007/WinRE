@@ -101,7 +101,8 @@ def test_pipeline_and_ui_use_the_single_authority():
     """No entry point may hardcode a root decision."""
     p = Path(pipeline.__file__).read_text(encoding="utf-8")
     assert "resolve_pack_mode(" in p
-    ui = Path(remote_driver.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    ui = read_module_source(remote_driver.__file__)
     assert "resolve_pack_mode(" in ui
 
 

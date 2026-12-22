@@ -32,9 +32,8 @@ occurred.
 The run records the requested and effective collection window, stop reason,
 run ID, sample identity, and source coverage. The default maximum window is
 150 seconds. `--stop-on` defaults to `network,file`; `--stop-on-settle` keeps
-collection active after the gate fires. `--adaptive` enables the additional
-idle-based stop and should be used with care because delayed behavior can look
-idle.
+collection active after the gate fires. (Legacy `--adaptive` /
+`--idle-stop-seconds` were removed in `v2.0.0`.)
 
 Because FakeNet-NG or guest network churn can reset an active blocking SSH
 socket mid-detonation, `remote_driver.remote_dynamic` probes the remote run
@@ -60,9 +59,9 @@ python -m winre.orchestrator "C:\samples\sample.exe" `
 ```
 
 The standalone CLI accepts a SHA-256 with `--sample <path>` when the source
-file is not supplied positionally. Its default mode is `ssh` unless
-`WINRE_ORCHESTRATOR_MODE` overrides it. Other options include `--apis`,
-`--dll-entry`, `--adaptive`, `--idle-stop-seconds`, `--stop-on`,
+file is not supplied positionally. Its default mode is `local` (legacy
+`--mode ssh`, `--adaptive`, and `--idle-stop-seconds` were removed in `v2.0.0`).
+Other options include `--apis`, `--dll-entry`, `--stop-on`,
 `--stop-on-settle`, `--no-deploy`, `--force`, and `--run-id`. Check
 `python -m winre.orchestrator --help` for the exact interface at your pinned
 revision.

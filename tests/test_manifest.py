@@ -336,8 +336,8 @@ def test_write_manifest_never_raises(tmp_path, monkeypatch):
 def test_the_remote_driver_writes_the_manifest_after_the_pull():
     """It must sit after the pull (so it describes what arrived) and after the
     analysis steps (so the derived files are covered too)."""
-    src = (pathlib.Path(__file__).resolve().parents[1] / "winre"
-           / "remote_driver.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(pathlib.Path(__file__).resolve().parents[1] / "winre" / "remote_driver.py")
     i = src.find("def remote_dynamic(")
     body = src[i:src.find("\ndef ", i + 10)]
     pull = body.find("scp_from(cfg")
@@ -348,7 +348,7 @@ def test_the_remote_driver_writes_the_manifest_after_the_pull():
 
 def test_the_findings_plane_reports_collection_gaps():
     """A missing capture must reach the limitations, not just the manifest."""
-    src = (pathlib.Path(__file__).resolve().parents[1] / "winre"
-           / "findings.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(pathlib.Path(__file__).resolve().parents[1] / "winre" / "findings.py")
     assert "incomplete_sources(" in src
     assert "incomplete evidence collection" in src

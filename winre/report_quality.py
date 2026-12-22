@@ -367,7 +367,9 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
     visible_claims: list[tuple[str, list[str]]] = []
     in_fence = False
     in_locator_index = False
-    for line in report_text.splitlines():
+    # Split on actual Markdown line breaks only — Python's str.splitlines()
+    # splits on ASCII control chars like \x1d (seen in Confuser PE section names).
+    for line in re.split(r"\r\n|\r|\n", report_text):
         stripped = line.strip()
         if stripped.startswith("```"):
             in_fence = not in_fence

@@ -27,7 +27,8 @@ def test_tool_registry_captures_the_ensure_info_on_success():
 
 
 def test_agent_result_carries_dbg_ensure():
-    src = pathlib.Path(inspect.getsourcefile(agentic)).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source('winre/agentic.py')
     # dbg_ensure must come from the preflight if there was one
     assert "dbg_ensure: dict | None = dbg_preflight or None" in src
     # every return that reports windbg_dump must report the debugger too
@@ -48,7 +49,8 @@ def test_agentic_dbg_starts_the_debugger_before_the_planner_runs():
     dbg_ensure null, ports 9094/9095 dead. The debugger cannot be left to the
     LLM's discretion in a mode whose entire purpose is to use it.
     """
-    src = pathlib.Path(inspect.getsourcefile(agentic)).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source('winre/agentic.py')
     i = src.find("def run_langgraph_deep_dive(")
     assert i != -1
     body = src[i:src.find("\ndef ", i + 10)] if "\ndef " in src[i + 10:] else src[i:]
@@ -68,7 +70,8 @@ def test_both_projections_carry_dbg_ensure():
     """pipeline.py and remote_driver.py build deep.json; a field present in
     only one of them vanishes for half the drivers."""
     for mod in (pipeline, remote_driver):
-        src = inspect.getsource(mod)
+        from tests._layout import read_module_source
+        src = read_module_source(inspect.getsourcefile(mod))
         assert '"dbg_ensure": agent_result.get("dbg_ensure")' in src, mod.__name__
 
 
@@ -76,7 +79,8 @@ def test_the_projection_chain_keeps_dbg_ensure():
     """deep.json is the analyst-facing artefact. Prove the key survives a
     projection from the agent result, rather than trusting three string greps."""
     for mod in (pipeline, remote_driver):
-        tree = ast.parse(pathlib.Path(inspect.getsourcefile(mod)).read_text("utf-8"))
+        from tests._layout import read_module_source
+        tree = ast.parse(read_module_source(inspect.getsourcefile(mod)))
         # find the dict literal whose "dbg_ensure" entry reads from agent_result
         hit = None
         for node in ast.walk(tree):

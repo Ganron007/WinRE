@@ -393,12 +393,28 @@ Common failures:
 ## Manual detonation (UI-free)
 
 ```powershell
-python -m winre.orchestrator "C:\samples\sample.exe" --mode ssh --max-seconds 150 --pesieve
+python -m winre.orchestrator "C:\samples\sample.exe" --mode local --max-seconds 150 --pesieve
 ```
 
 The pipeline-driven remote command is preferred because it records the
-requested capability, run ID, manifests, and final audit. The standalone SSH
+requested capability, run ID, manifests, and final audit. The standalone
 orchestrator is a lower-level collection path; it does not replace the full
 pipeline's run acceptance and reporting. Restore and attest the clean snapshot
 after every dynamic or debugger execution. WinRE never restores it
 automatically.
+
+## Migration Guide (v1.x -> v2.0.0)
+
+Breaking changes and module layout updates in WinRE `v2.0.0`:
+
+- **Mode-keyed evidence packs required:** Legacy flat-pack read fallback in `winre.evidence.pack_sections()` and `winre.ui.app._section_root()` is retired. Packs must live under `logs/<sha>/<agentic|static>/`.
+- **Archive layout cleanup:** `archive_root_provenance_for_new_run()` now preserves dynamic stage metadata under `previous_runs/<run>/dynamic/{META.json,META.job.json,STAGE.json}` instead of `dynamic_META.json` alias copies.
+- **Retired CLI flags & env aliases:** `--adaptive`, `--idle-stop-seconds`, `orchestrator --mode ssh`, `REVENG_LOGS_DIR` (use `WINRE_PIPELINE_LOGS`), and `REVENG_SESSIONS_DIR` (use `WINRE_SESSIONS_DIR`) are removed. `WINRE_GATEWAY_*` remains unsupported.
+- **Modular package layout (all 9 CLI entry points preserved):**
+  - `winre/remote_driver.py` -> facade over `winre/transport/{_shared,ssh,mcp_health,stages}.py`
+  - `winre/agentic.py` -> facade over `winre/tools_agent/{_shared,registry,heuristics,loop}.py`
+  - `winre/debug_loops.py` -> facade over `winre/debug/{_shared,session,dumps,unpack}.py`
+  - `winre/reporting.py` -> facade over `winre/report/{_shared,iocs,builder,publish}.py`
+  - `winre/findings.py` -> facade over `winre/finding_parts/{_shared,dynamic,static_dbg}.py`
+  - `winre/orchestrator.py` -> facade over `winre/orch/{_shared,helpers,runners}.py`
+- **Format support:** Offline routing covers PE, `.NET`, DLL (`--dll-entry`), PDF, ELF, and scripts. Windows 11 guest detonation remains explicitly unsupported (Windows 10 FlareVM only).

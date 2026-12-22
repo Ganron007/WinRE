@@ -98,7 +98,8 @@ def test_the_detonation_command_is_not_a_nested_inline_command():
     ssh_ps() (-EncodedCommand) exists for exactly this and the rest of the VM
     plumbing uses it."""
     from winre import remote_driver
-    src = Path(remote_driver.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(remote_driver.__file__)
     i = src.find("def remote_dynamic(")
     j = src.find("\ndef ", i + 10)
     body = src[i:j] if j != -1 else src[i:]

@@ -212,7 +212,8 @@ def test_a_clean_vm_records_nothing(tmp_path, ssh):
 # ------------------------------------------------- it is actually wired in
 
 def test_the_driver_consults_the_gate():
-    src = pathlib.Path("winre/remote_driver.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source("winre/remote_driver.py")
     assert "require_clean_vm(" in src
     assert "record_refusal(pack, blocker)" in src
     assert '"vm_gate": blocker' in src
@@ -227,7 +228,8 @@ def test_the_pipeline_consults_the_gate():
 def test_both_abort_with_the_fix_printed():
     """An abort that says only 'ABORT' costs an operator a round trip."""
     for rel in ("winre/remote_driver.py", "winre/pipeline.py"):
-        src = pathlib.Path(rel).read_text(encoding="utf-8")
+        from tests._layout import read_module_source
+        src = read_module_source(rel)
         assert "how_to_clear" in src, rel
 
 

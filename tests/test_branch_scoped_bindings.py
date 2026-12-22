@@ -39,7 +39,7 @@ from winre import debug_loops
 def test_imp_modes_tried_is_bound_at_function_level():
     """It must be initialised before the if/else that splits the two dump
     strategies, not inside one of them."""
-    tree = ast.parse(pathlib.Path(inspect.getsourcefile(debug_loops))
+    tree = ast.parse(pathlib.Path(inspect.getsourcefile(debug_loops.agentic_unpack))
                      .read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef) and n.name == "agentic_unpack")
@@ -90,7 +90,8 @@ def test_agentic_unpack_reports_the_escalation_not_a_crash():
 def _naive_findings(rel: str) -> int:
     """Count 'bound inside a branch and read later' with no domination
     reasoning at all - the version that must never become a gate."""
-    tree = ast.parse(pathlib.Path(rel).read_text(encoding="utf-8-sig"))
+    from tests._layout import read_module_source
+    tree = ast.parse(read_module_source(rel))
     nesting = (ast.If, ast.For, ast.While, ast.With, ast.Try)
     # a list, not an int: `global` inside the visitor would make the name a
     # global while the enclosing function reads it as a local (which is the

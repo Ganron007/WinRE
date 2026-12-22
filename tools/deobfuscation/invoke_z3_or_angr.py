@@ -254,15 +254,39 @@ def invoke_cff_deflatten(sample_path: str, *, timeout: int = DEFAULT_TIMEOUT_S) 
             [sys.executable, CFF_DEFLATTEN_PY, "--input", sample_path, "--json"],
             capture_output=True, text=True, timeout=timeout,
         )
-        if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
-            try:
-                j = json.loads(proc.stdout)
-                r.result = "recovered" if j.get("candidates") else "no_candidates"
+        if proc.returncode == 0:
+            raw_out = proc.stdout.strip()
+            j = None
+            if raw_out:
+                if raw_out.startswith("{"):
+                    try:
+                        j = json.loads(raw_out)
+                    except json.JSONDecodeError:
+                        j = None
+                if j is None:
+                    idx = raw_out.rfind("\n{")
+                    if idx >= 0:
+                        try:
+                            j = json.loads(raw_out[idx + 1:])
+                        except json.JSONDecodeError:
+                            j = None
+            if isinstance(j, dict):
+                cands = j.get("cff_candidates")
+                if cands is None:
+                    cands = j.get("candidates")
+                cands = cands if isinstance(cands, list) else []
+                r.result = "recovered" if cands else "no_candidates"
                 r.raw = j
-                r.evidence += f"cff_deflatten: {len(j.get('candidates', []))} CFF candidates found"
-            except json.JSONDecodeError:
+                r.evidence += f"cff_deflatten: {len(cands)} CFF candidates found"
+            elif "No blocks found." in (proc.stderr or ""):
+                r.result = "no_candidates"
+                r.evidence += "cff_deflatten: no basic blocks found"
+            else:
                 r.result = "error"
-                r.evidence += f"cff_deflatten output not JSON: {proc.stdout[:200]}"
+                r.evidence += (
+                    f"cff_deflatten output not JSON (exit 0): "
+                    f"{(proc.stderr or proc.stdout)[:200]}"
+                )
         else:
             r.result = "error"
             r.evidence += f"cff_deflatten failed (exit {proc.returncode}): {proc.stderr[:200] or proc.stdout[:200]}"

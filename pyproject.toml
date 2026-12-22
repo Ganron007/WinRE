@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "winre"
-version = "1.1.0"
+version = "2.0.0"
 description = "Windows-native dynamic and static malware analysis companion for CADRE-RevAI."
 requires-python = ">=3.10"
 

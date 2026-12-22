@@ -166,7 +166,8 @@ def test_debugger_exe_paths_are_declared_exactly_once():
         assert lit not in after, f"{lit} declared outside the table (after)"
 
     # debug_loops must never name a debugger BINARY, only its processes
-    dl = pathlib.Path("winre/debug_loops.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    dl = read_module_source("winre/debug_loops.py")
     assert r"release\x64" not in dl and r"release\x32" not in dl
 
 
@@ -197,8 +198,9 @@ def test_callers_thread_the_sample_through():
     sample, or the arch resolves to the 64-bit default."""
     import inspect
     from winre import agentic, orchestrator
-    assert "sample=self._dbg_sample()" in inspect.getsource(agentic)
-    assert "sample=str(sample)" in inspect.getsource(orchestrator)
+    from tests._layout import read_module_source
+    assert "sample=self._dbg_sample()" in read_module_source("winre/agentic.py")
+    assert "sample=str(sample)" in read_module_source("winre/orchestrator.py")
 
 
 def test_start_servers_can_preheat_the_right_flavour():

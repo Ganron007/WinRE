@@ -125,8 +125,8 @@ def test_the_exception_closure_trap_is_avoided():
     orchestrator._dump_schema_block hit exactly this: its comment promised the
     fallback "can never raise NameError", and it was the source of one.
     """
-    src = (REPO / "winre" / "orchestrator.py").read_text(
-        encoding="utf-8-sig")
+    from tests._layout import read_module_source
+    src = read_module_source(REPO / "winre" / "orchestrator.py")
     # the fallback must not interpolate the except-bound name at call time
     assert "dump_schema_error\": f\"{type(_schema_err" not in src, (
         "the dump-schema fallback closes over the exception variable, which "

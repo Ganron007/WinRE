@@ -98,24 +98,14 @@ class _Tee(io.TextIOBase):
 
 
 def _section_root(sha: str, mode: str | None) -> Path:
-    """Pack section root: logs/<sha>/<mode>/, falling back to the legacy
-    flat layout logs/<sha>/ for pre-sectioning packs. With no mode given,
-    auto-pick the section when the pack only has sectioned layouts."""
-    if mode in MODES and (LOGS_DIR / sha / mode).is_dir():
+    """Mode-keyed pack section root: logs/<sha>/<mode>/ (v2.0.0; flat fallback retired)."""
+    if mode in MODES:
         return LOGS_DIR / sha / mode
-    flat = LOGS_DIR / sha
-    if mode is None and flat.is_dir():
-        stages = ("intake", "quick", "deep", "dynamic", "yara", "report")
-        # "dynamic" is both a stage and a mode section, so the directory name
-        # alone cannot classify the layout. A legacy flat pack carries its own
-        # root META.json; a sectioned case does not.
-        legacy = ((flat / "META.json").is_file()
-                  and any((flat / s).is_dir() for s in stages))
-        if not legacy:
-            for sec in MODES:
-                if (flat / sec).is_dir():
-                    return flat / sec
-    return flat
+    base = LOGS_DIR / sha
+    for sec in MODES:
+        if (base / sec).is_dir():
+            return base / sec
+    raise FileNotFoundError(f"no mode-keyed section (agentic|static) under {base}")
 
 
 def _run_log_tail(n: int = 60) -> list[str]:

@@ -17,7 +17,8 @@ BOOT_TASK = '$bootTask = Get-ScheduledTask -TaskName "WinRE-MCP-Boot"'
 
 
 def _src(rel: str) -> str:
-    return (REPO / rel).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    return read_module_source(REPO / rel)
 
 
 # --- the gate must FAIL CLOSED on an unrecognised mode ----------------------

@@ -69,21 +69,19 @@ Caller-side prerequisites:
 - `orchestrator.py` present (copy from WinRE `winre/`, or `git clone` WinRE)
 - A session resolvable by `load_session(sha)`: either the sibling pipeline's
   session library on `sys.path`, or `SESSIONS_DIR/<sha>.json` (override via
-  `REVENG_SESSIONS_DIR`) containing `{"sample_path": "<local path>"}` — the
+  `WINRE_SESSIONS_DIR`) containing `{"sample_path": "<local path>"}` — the
   sample **must exist locally**; it is scp'd to Flare as `C:\samples\<sha>\sample.exe`
 - Env: `FLARE_HOST`, `FLARE_USER`, `FLARE_SSH_KEY`, `FLARE_SSH_PORT`
   (defaults suit the reference lab; override per deployment)
-- Output lands in `LOGS_DIR/<sha>/dynamic/` (override via `REVENG_LOGS_DIR`)
+- Output lands in `LOGS_DIR/<sha>/<mode>/dynamic/` (override via `WINRE_PIPELINE_LOGS`)
 
 ```bash
-# on the caller host
-export FLARE_HOST="<FLARE_HOST>" FLARE_USER="<FLARE_USER>"
-export FLARE_SSH_KEY="$KEY"
-export REVENG_LOGS_DIR=/opt/samples/logs
-export REVENG_SESSIONS_DIR=/opt/samples/sessions
-python3 -m winre.orchestrator "<sha256>" --mode ssh --max-seconds 150
-python3 -m winre.orchestrator "<sha256>" --mode ssh --max-seconds 150 --pesieve
-python3 -m winre.orchestrator "<sha256>" --mode ssh --dry-run   # plan only
+# on the Flare guest (recommended; legacy `orchestrator --mode ssh` was removed in v2.0.0)
+export WINRE_PIPELINE_LOGS=/opt/samples/logs
+export WINRE_SESSIONS_DIR=/opt/samples/sessions
+python3 -m winre.orchestrator "<sha256>" --mode local --max-seconds 150
+python3 -m winre.orchestrator "<sha256>" --mode local --max-seconds 150 --pesieve
+python3 -m winre.orchestrator "<sha256>" --mode local --dry-run   # plan only
 ```
 
 - Exit `0` = `ok:true` or `skipped:true`; exit `1` = failed (see `META.json:error`).

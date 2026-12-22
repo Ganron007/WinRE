@@ -28,7 +28,8 @@ def test_host_tool_probing_does_not_confuse_a_library_with_a_binary():
     executable on PATH. `shutil.which("yara")` reports "not installed" while
     yara-python is present and working - which is how the whole gap hid."""
     from winre import findings as F
-    src = pathlib.Path(F.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(F.__file__)
     assert "importlib.import_module(mod)" in src, (
         "the Python tools must be probed by import, not by PATH")
     assert 'for t in ("tshark", "yara", "floss", "strings")' not in src, (
@@ -41,7 +42,8 @@ def test_a_missing_tool_says_where_it_looked():
     "yara is not installed on the analysis host" sent a reviewer looking for a
     missing install on the VM, which already had it."""
     from winre import findings as F
-    src = pathlib.Path(F.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(F.__file__)
     assert "analysis host" in src
     assert "provision_host" in src, (
         "the gap must name the script that closes it")
@@ -101,7 +103,8 @@ def test_the_dump_triage_actually_detects(tmp_path):
 def test_the_triage_reports_a_timeout_as_a_timeout():
     """A silent cap would be the same dishonesty this module exists to avoid."""
     from winre import findings as F
-    src = pathlib.Path(F.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(F.__file__)
     assert "timed_out" in src
     assert "not 'no hits'" in src, (
         "a timeout must be reported as a timeout, not as an absence of hits")

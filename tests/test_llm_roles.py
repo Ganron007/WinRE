@@ -194,14 +194,16 @@ def test_pipeline_records_roles_in_deep_and_report():
     from pathlib import Path as _P
     for rel, needle in (("winre/pipeline.py", '"llm_roles"'),
                         ("winre/remote_driver.py", '"llm_roles"')):
-        src = (REPO / rel).read_text(encoding="utf-8")
+        from tests._layout import read_module_source
+        src = read_module_source(REPO / rel)
         assert needle in src, f"{rel} does not record llm_roles"
 
 
 def test_audit_and_report_expose_roles():
     audit = (REPO / "winre" / "audit.py").read_text(encoding="utf-8")
     assert '"llm_roles": deep_v.get("llm_roles")' in audit
-    rep = (REPO / "winre" / "reporting.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    rep = read_module_source(REPO / "winre" / "reporting.py")
     assert "llm roles:" in rep
 
 

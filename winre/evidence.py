@@ -203,10 +203,9 @@ class EvidencePack:
 
 
 def pack_sections(sha_dir: Path) -> list[dict]:
-    """Mode sections present under logs/<sha>/ (for UI rows).
+    """Mode sections present under logs/<sha>/ (v2.0.0: flat fallback retired).
 
-    Returns [{mode, root}] in MODES order, plus a legacy entry
-    ({mode: None}) when flat stages exist directly under the sha dir.
+    Returns [{mode, root}] in MODES order.
     """
     out: list[dict] = []
     if not sha_dir.is_dir():
@@ -214,13 +213,6 @@ def pack_sections(sha_dir: Path) -> list[dict]:
     for m in EvidencePack.MODES:
         if (sha_dir / m).is_dir():
             out.append({"mode": m, "root": sha_dir / m})
-    # A legacy flat pack has the stage dirs AND its own root META.json. The
-    # directory name alone is ambiguous: "dynamic" is both a stage and a mode
-    # section, so a sectioned case with a dynamic run looked like it also had
-    # a flat pack (bogus None section, 2026-10-24).
-    if ((sha_dir / "META.json").is_file()
-            and any((sha_dir / s).is_dir() for s in EvidencePack.STAGES)):
-        out.append({"mode": None, "root": sha_dir})
     return out
 
 
@@ -516,12 +508,12 @@ def archive_root_provenance_for_new_run(pack: "EvidencePack",
             if src.is_file():
                 shutil.copy2(src, dest / name)
                 copied += 1
-        for dname, alias in (("META.json", "dynamic_META.json"),
-                             ("META.job.json", "dynamic_META.job.json"),
-                             ("STAGE.json", "dynamic_STAGE.json")):
+        for dname in ("META.json", "META.job.json", "STAGE.json"):
             src = pack.stages["dynamic"] / dname
             if src.is_file():
-                shutil.copy2(src, dest / alias)
+                dst = dest / "dynamic" / dname
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
                 copied += 1
         rel_dest = f"previous_runs/{dest.name}"
         idx_path = pack.root / "previous_runs" / "runs_index.json"

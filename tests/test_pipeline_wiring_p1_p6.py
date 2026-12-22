@@ -46,7 +46,8 @@ def test_remote_and_local_quick_extract_exact_same_static_tools():
     }
     for tool_key in QUICK_STATIC_TOOLS:
         assert f'"{tool_key}"' in remote_driver.REMOTE_QUICK_HELPER, tool_key
-    rd_src = Path(remote_driver.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    rd_src = read_module_source(remote_driver.__file__)
     pl_src = Path(pipeline_mod.__file__).read_text(encoding="utf-8")
     assert "malcat_has_evidence(" in rd_src
     assert "malcat_has_evidence(" in pl_src

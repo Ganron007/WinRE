@@ -197,7 +197,8 @@ def test_the_summary_distinguishes_a_dead_stage():
     """STAGE.json must carry detonation_ran and the pack must say why it failed,
     checked structurally so the test does not break on quote style."""
     import ast
-    tree = ast.parse(pathlib.Path("winre/remote_driver.py").read_text("utf-8"))
+    from tests._layout import read_module_source
+    tree = ast.parse(read_module_source("winre/transport/stages.py"))
     kwargs = []
     for n in ast.walk(tree):
         if isinstance(n, ast.Call):
@@ -205,7 +206,8 @@ def test_the_summary_distinguishes_a_dead_stage():
                 if kw.arg in ("detonation_ran", "frida_events", "error"):
                     kwargs.append(kw.arg)
     assert "detonation_ran" in kwargs, "STAGE.json must record whether it ran"
-    src = pathlib.Path("winre/remote_driver.py").read_text("utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source("winre/remote_driver.py")
     assert "the detonation never started" in src
     # a dead stage must not silently inherit gate_pass from the gate block
     assert 'gate_pass = (gate_mode != "enforce")' in src

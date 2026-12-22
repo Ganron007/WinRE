@@ -303,9 +303,9 @@ Three WinRE outputs are part of the contract:
     the settle deadline, but Frida cannot provide events after detachment.
     `stop_reason` records the trigger that bounded collection; it does not
     establish that no other behavior occurred.
-  - `--idle-stop-seconds` (idle cutoff) is **off by default** and is *not* the
-    mechanism: a sleeping sample looks idle, so idle-stop truncates the window
-    right before it wakes up and beacons.
+  - Legacy idle cutoff (`--idle-stop-seconds` / `--adaptive`) was removed in
+    `v2.0.0`: a sleeping sample looks idle, so idle-stop truncated the window
+    right before it woke up and beacons.
 
   Cite `window` / `window_gate` when reporting dynamic evidence.
 - **Dump schema (`x64dbg_dump`), for static re-analysis of a dump:**

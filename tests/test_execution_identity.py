@@ -122,7 +122,7 @@ def test_archive_root_provenance_for_new_run_preserves_prior_metadata(tmp_path):
     assert arch_dir.is_dir()
     assert json.loads((arch_dir / "META.json").read_text())["run_id"] == RUN_ID
     assert json.loads((arch_dir / "audit.json").read_text())["run_id"] == RUN_ID
-    assert json.loads((arch_dir / "dynamic_META.json").read_text())["run_id"] == RUN_ID
+    assert json.loads((arch_dir / "dynamic" / "META.json").read_text())["run_id"] == RUN_ID
 
     idx = json.loads((pack.root / "previous_runs" / "runs_index.json").read_text())
     assert len(idx["runs"]) == 1

@@ -128,7 +128,8 @@ def test_the_ui_does_not_read_the_env_var_itself():
 def test_no_module_derives_the_root_independently():
     """A fourth derivation would start the whole problem again."""
     for rel in ("winre/pipeline.py", "winre/remote_driver.py", "winre/ui/app.py"):
-        src = (REPO / rel).read_text(encoding="utf-8")
+        from tests._layout import read_module_source
+        src = read_module_source(REPO / rel)
         for form in ('os.environ.get("WINRE_PIPELINE_LOGS"',
                      "os.environ.get('WINRE_PIPELINE_LOGS'"):
             assert form not in src, f"{rel}: reads the env var directly"

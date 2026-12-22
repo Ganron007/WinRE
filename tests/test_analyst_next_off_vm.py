@@ -55,7 +55,8 @@ def test_no_import_inside_the_orchestrator_post_pull_resolves_to_nothing():
     """Generalised: the VM-side post-pull must not contain an import of a name
     that does not exist. The `except Exception` around each call turned the
     original defect into a recorded error, so the check has to be explicit."""
-    src = pathlib.Path(orchestrator.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(orchestrator.__file__)
     i = src.find("def _post_pull_enrich(")
     assert i != -1
     body = src[i:src.find("\ndef ", i + 10)]
@@ -78,14 +79,16 @@ def test_the_orchestrator_does_not_import_it_on_the_vm_side():
     """A real import STATEMENT, not a mention in prose — the explanatory
     comment names the module deliberately, so the check must be precise or it
     cries wolf."""
-    src = pathlib.Path(orchestrator.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(orchestrator.__file__)
     stmts = [ln.strip() for ln in src.splitlines()
              if ln.strip().startswith("from winre.emit_analyst_next")]
     assert not stmts, f"still imported on the VM: {stmts}"
 
 
 def test_the_orchestrator_defers_it():
-    src = pathlib.Path(orchestrator.__file__).read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(orchestrator.__file__)
     assert '"analyst_next", "windbg_dump"' in src and \
         'notes["deferred_to_control_plane"] = deferred' in src, (
         "ANALYST-NEXT is neither run on the VM nor recorded as deferred, so "

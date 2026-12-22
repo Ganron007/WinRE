@@ -1092,11 +1092,6 @@ def main() -> int:
     ap.add_argument("--dynamic", action="store_true",
                     help="ENABLE the segregated dynamic phase (opt-in; "
                          "requires snapshot-restored VM; static_yara_wins)")
-    ap.add_argument("--adaptive", action="store_true",
-                    help="adaptive detonation window: --max-seconds is the CAP; "
-                         "stop the Frida trace early after "
-                         "--idle-stop-seconds without new events "
-                         "(effective window recorded in dynamic META)")
     ap.add_argument("--stop-on", default="network,file",
                     help="behaviour gate: end the window once the sample "
                          "does something notable and settles again "
@@ -1104,9 +1099,6 @@ def main() -> int:
                          "disables. RevAI handoff item 9.")
     ap.add_argument("--stop-on-settle", type=int, default=20,
                     help="seconds to keep tracing after the gate fires")
-    ap.add_argument("--idle-stop-seconds", type=int, default=0,
-                    help="OFF by default: a sleeping sample looks idle, so "
-                         "this truncates the window before it wakes up")
     ap.add_argument("--dry-llm", action="store_true",
                     help="never call the LLM (deterministic fallback only)")
     ap.add_argument("--agentic-dbg", action="store_true",
@@ -1154,8 +1146,8 @@ def main() -> int:
             enable_dynamic=enable_dynamic, dry_llm=args.dry_llm,
             enable_agentic_dbg=enable_agentic_dbg,
             mode=args.mode,
-            adaptive=args.adaptive,
-            idle_stop_seconds=args.idle_stop_seconds,
+            adaptive=False,
+            idle_stop_seconds=0,
             stop_on=args.stop_on,
             stop_on_settle=args.stop_on_settle,
             run_id=args.run_id,
@@ -1176,8 +1168,8 @@ def main() -> int:
                        enable_dynamic=enable_dynamic, dry_llm=args.dry_llm,
                        enable_agentic_dbg=enable_agentic_dbg,
                        mode=args.mode,
-                       adaptive=args.adaptive,
-                       idle_stop_seconds=args.idle_stop_seconds,
+                       adaptive=False,
+                       idle_stop_seconds=0,
                        stop_on=args.stop_on,
                        stop_on_settle=args.stop_on_settle,
                        run_id=args.run_id,

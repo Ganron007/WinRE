@@ -169,7 +169,8 @@ def test_no_product_code_can_revert_a_vm():
 def test_a_detonation_asks_for_a_manual_restore(monkeypatch):
     """After a detonation the run must say the VM is dirty, and say it in the
     pack - not just on a console nobody scrolls."""
-    src = (REPO / "winre" / "orchestrator.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    src = read_module_source(REPO / "winre" / "orchestrator.py")
     assert "restore_required" in src and "vm_dirty" in src, (
         "a detonation must record that the VM is dirty and needs a restore")
     assert "RESTORE REQUIRED" in src, "the operator must be told in plain words"
@@ -180,8 +181,8 @@ def test_a_detonation_asks_for_a_manual_restore(monkeypatch):
         "the post-detonation x64dbg pass must be recorded as skipped, not run")
     assert '_x64dbg_oep_dump(Path(sample), dyn_dir, meta)' not in det[-1] if len(det) > 1 else True
     # the notice must reach the pack too, not only the VM console
-    assert "restore_required" in (REPO / "winre" / "remote_driver.py").read_text(
-        encoding="utf-8"), (
+    from tests._layout import read_module_source
+    assert "restore_required" in read_module_source(REPO / "winre" / "remote_driver.py"), (
         "restore_required must ride in STAGE.json; a console line nobody "
         "scrolls is not a notification")
 
@@ -460,12 +461,14 @@ def test_freshness_never_compares_timestamps():
     src = inspect.getsource(remote_driver.remote_dynamic)
     assert 'meta.get("finished_at", "") >=' not in src
     assert "run_nonce.check(meta, run_id)" in src
-    orch = (REPO / "winre" / "orchestrator.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    orch = read_module_source(REPO / "winre" / "orchestrator.py")
     assert '"run_id"' in orch and "WINRE_RUN_ID" in orch
 
 
 def test_orchestrator_and_helper_pass_the_nonce():
-    orch = (REPO / "winre" / "orchestrator.py").read_text(encoding="utf-8")
+    from tests._layout import read_module_source
+    orch = read_module_source(REPO / "winre" / "orchestrator.py")
     assert "--run-id" in orch
     helper = REPO / "winre" / "_remote_dynamic_helper.py"
     if not helper.is_file():
@@ -534,6 +537,76 @@ def test_remote_helpers_carry_generated_headers_and_windbg_helper_is_deleted():
     assert remote_driver.REMOTE_QUICK_HELPER.startswith("# GENERATED FILE")
     assert remote_driver.REMOTE_DYNAMIC_HELPER.startswith("# GENERATED FILE")
     assert not (REPO / "winre" / "__remote_windbg_helper.py").exists()
+    # Helpers are deployed into <repo>/winre/, so parents[1] is <repo> (not parents[2]).
+    for name, src in (
+        ("_REMOTE_SQL_HELPER", agentic._REMOTE_SQL_HELPER),
+        ("_REMOTE_GHDEC_HELPER", agentic._REMOTE_GHDEC_HELPER),
+        ("REMOTE_QUICK_HELPER", remote_driver.REMOTE_QUICK_HELPER),
+        ("REMOTE_DYNAMIC_HELPER", remote_driver.REMOTE_DYNAMIC_HELPER),
+    ):
+        assert "parents[2]" not in src, f"{name} uses parents[2] instead of parents[1]"
+        assert "parents[1]" in src, f"{name} missing parents[1] repo root resolution"
+
+
+def test_invoke_cff_deflatten_parses_preamble_and_cff_candidates(monkeypatch, tmp_path):
+    """Regression: PyGhidra logs precede JSON and key is cff_candidates, not candidates."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    import types
+
+    mod_path = REPO / "tools" / "deobfuscation" / "invoke_z3_or_angr.py"
+    spec = importlib.util.spec_from_file_location("invoke_z3_or_angr_t", mod_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "invoke_z3_or_angr_t", mod)
+    spec.loader.exec_module(mod)
+
+    sample = tmp_path / "s.exe"
+    sample.write_bytes(b"MZ")
+    script = tmp_path / "cff_deflatten.py"
+    script.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "CFF_DEFLATTEN_PY", str(script))
+
+    payload = {"binary": str(sample), "total_blocks": 10, "cff_candidates": [{"function": "sub_1"}]}
+    stdout = "INFO  PyGhidra starting...\n" + json.dumps(payload, indent=2) + "\n"
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=stdout, stderr=""),
+    )
+    res = mod.invoke_cff_deflatten(str(sample), timeout=30)
+    assert res.result == "recovered"
+    assert "1 CFF candidates" in res.evidence
+
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout="", stderr="No blocks found.\n"),
+    )
+    res_empty = mod.invoke_cff_deflatten(str(sample), timeout=30)
+    assert res_empty.result == "no_candidates"
+
+
+def test_facade_scripts_run_without_pythonpath(tmp_path: Path):
+    """Regression: v2.0.0 facades must bootstrap repo root when run directly as scripts."""
+    import os
+    import subprocess
+    import sys
+    from winre import remote_driver
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    for name in ("orchestrator.py", "remote_driver.py"):
+        proc = subprocess.run(
+            [sys.executable, str(REPO / "winre" / name), "--version"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"{name}: {proc.stderr}"
+    assert "PYTHONPATH" in remote_driver.REMOTE_DYNAMIC_HELPER
+    assert "r.stderr" in remote_driver.REMOTE_DYNAMIC_HELPER
 
 
 def test_guest_python_honors_flare_python_env_and_cfg(monkeypatch):
