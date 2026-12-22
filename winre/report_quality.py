@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from collections import Counter
@@ -607,8 +608,10 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
             response_meta: dict = {}
             messages = [{"role": "user", "content": prompt}]
             request_timeout = llm_client.request_timeout()
+            review_max_tokens = llm_client.max_output_tokens(
+                os.environ.get("WINRE_LLM_MAX_OUTPUT_TOKENS") or 8192)
             request_payload = llm_client.chat_request_payload(
-                messages, model=reviewer_model, temperature=0.0, max_tokens=8192,
+                messages, model=reviewer_model, max_tokens=review_max_tokens,
                 tools=[_CLAIM_REVIEW_TOOL],
                 tool_choice={"type": "function", "function": {
                     "name": "submit_claim_reviews"}})
@@ -616,7 +619,7 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                 response_meta = llm_client.chat_result(
                     messages,
                     model=reviewer_model, timeout=request_timeout,
-                    temperature=0.0, max_tokens=8192,
+                    max_tokens=review_max_tokens,
                     tools=[_CLAIM_REVIEW_TOOL],
                     tool_choice={"type": "function", "function": {
                         "name": "submit_claim_reviews"}})
