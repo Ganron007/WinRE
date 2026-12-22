@@ -298,3 +298,26 @@ input:focus { outline: none; border-color: var(--accent-dim); }
 details { margin: var(--sp-2) 0; }
 summary { cursor: pointer; color: var(--accent); font-size: var(--tx-sm); font-weight: 550; }
 .muted { color: var(--tx-2); } .tx1 { color: var(--tx-1); }
+
+/* ── mobile / narrow viewport safety ────────────────────────────────── */
+.sha, .mono-wrap { overflow-wrap: anywhere; word-break: break-word; }
+@media (max-width: 720px) {
+  .topbar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 6px 10px;
+  }
+  .topbar-nav {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .topbar-nav a { padding: 5px 8px; white-space: nowrap; }
+  .topbar-right { gap: 6px; }
+  .topbar-right .cmdk, .topbar-right button { white-space: nowrap; }
+  html, body { max-width: 100vw; overflow-x: hidden; }
+  .landing-bg { padding-left: 12px; padding-right: 12px; }
+}

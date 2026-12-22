@@ -347,18 +347,10 @@ else {
 
 Write-Host ""
 Write-Host "=== NEXT STEPS (on the VM) ===" -ForegroundColor Cyan
-Write-Host "  1. Unzip C:\Tools-staged\ghidra_*.zip      -> C:\Tools\ghidra_<ver>"
-Write-Host "  2. Unzip C:\Tools-staged\x64dbg.zip        -> C:\Tools\x64dbg"
-Write-Host "  3. Unzip C:\Tools-staged\zig-*.zip         -> C:\Tools\zig (add to PATH)"
-Write-Host "  4. pe-sieve64.exe / hollows_hunter64.exe   -> chocolatey bin / C:\Tools\hollows_hunter"
-Write-Host "     (or let the FlareVM base installer place them)"
-Write-Host "  5. die_win32_portable_*.zip                -> unzip, copy diec.exe to C:\Tools\die\"
-Write-Host "  6. GoReSym.exe                             -> C:\Tools\goresym\goresym.exe"
-Write-Host "  7. scdbg.zip / yr-x86_64-*.zip             -> C:\Tools\scdbg\ / C:\Tools\yr\ (FlareVM base often ships these)"
-Write-Host "  8. capa-rules\ (cloned)                    -> C:\Tools\capa-rules"
-Write-Host "  9. x64dbg-mcp-server\ (cloned)             -> C:\WinRE\integrations\ (setup builds the plugin)"
-Write-Host " 10. Run: powershell -File C:\WinRE\install\setup-flarevm.ps1"
-Write-Host "     (unzips staged zig, builds the MCP plugin, verifies everything)"
+Write-Host "  1. Run: powershell -ExecutionPolicy Bypass -File C:\WinRE\install\setup-flarevm.ps1"
+Write-Host "     (auto-extracts/places staged archives from C:\Tools-staged\, builds the x64dbg MCP"
+Write-Host "      plugin, detects optional commercial tools, and runs verify-flarevm.ps1)"
+Write-Host "     Use -NonInteractive for unattended runs or -CheckMode for a dry run."
 Write-Host ""
 $failed = @()
 if ($dirStageFailed.Count -gt 0) { $failed += "staged dirs: $($dirStageFailed -join '+ ')" }

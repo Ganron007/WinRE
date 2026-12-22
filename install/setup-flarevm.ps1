@@ -23,11 +23,13 @@
 
     Usage (ON the FlareVM, after syncing the repo via ops\sync_to_flare.ps1):
       powershell -ExecutionPolicy Bypass -File C:\WinRE\install\setup-flarevm.ps1
-      powershell -ExecutionPolicy Bypass -File C:\WinRE\install\setup-flarevm.ps1 -CheckMode   # dry-run, changes nothing
+      powershell -ExecutionPolicy Bypass -File C:\WinRE\install\setup-flarevm.ps1 -CheckMode       # dry-run, changes nothing
+      powershell -ExecutionPolicy Bypass -File C:\WinRE\install\setup-flarevm.ps1 -NonInteractive  # skip prompts (unattended)
       # UAC is DISABLED by default (lab VM); pass -KeepUAC to leave it on. Reboot after the change.
 #>
 param(
     [switch]$CheckMode,
+    [switch]$NonInteractive,
     [switch]$KeepUAC,
     [switch]$DisableUAC,  # legacy no-op: UAC-off is now the default
     [string]$LegacyAnalysisGatewayAddress = "192.168.77.43",
@@ -67,6 +69,221 @@ if (-not (Test-Path "C:\WinRE\winre\pipeline.py")) {
     Fail "C:\WinRE repo incomplete (winre\pipeline.py missing)."
     Manual "From the control plane run: ops\sync_to_flare.ps1  - then re-run this script."
 } else { Ok "repo present (winre\pipeline.py)" }
+
+# --- 0b. upfront interactive tool inventory ---------------------------------
+Write-Host ""
+Write-Host "--- Tool Inventory (FlareVM base vs staged vs optional commercial) ---"
+function Inv-Row([string]$label, [string]$status) {
+    Write-Host ("  {0,-28} {1}" -f $label, $status)
+}
+$invFree = @(
+    @{ n = "Ghidra (primary free)"; p = @("C:\Tools\ghidra_*\ghidraRun.bat", "C:\ProgramData\chocolatey\lib\ghidra\tools\ghidra_*\ghidraRun.bat") },
+    @{ n = "x64dbg (free)";         p = @("C:\Tools\x64dbg\release\x64\x64dbg.exe") },
+    @{ n = "Detect It Easy (free)"; p = @("C:\Tools\die\diec.exe") },
+    @{ n = "yara-x (free)";         p = @("C:\Tools\yara-x\yr.exe", "C:\Tools\yr\yr.exe") },
+    @{ n = "GoReSym (free)";        p = @("C:\Tools\GoReSym\GoReSym.exe", "C:\Tools\goresym\goresym.exe") },
+    @{ n = "scdbg (free)";          p = @("C:\Tools\scdbg\scdbg.exe") },
+    @{ n = "radare2 (free)";        p = @("C:\Tools\radare2\radare2.exe") },
+    @{ n = "capa-rules (free)";     p = @("C:\Tools\capa-rules") },
+    @{ n = "pe-sieve (free)";       p = @("C:\ProgramData\chocolatey\bin\pe-sieve.exe", "C:\Tools\pe-sieve\pe-sieve.exe") },
+    @{ n = "hollows_hunter (free)"; p = @("C:\Tools\hollows_hunter\hollows_hunter.exe") },
+    @{ n = "zig (MCP build, free)"; p = @("C:\Tools\zig\zig.exe") },
+    @{ n = "ghidrasql (free)";      p = @("C:\Tools\ghidrasql\ghidrasql.exe") }
+)
+foreach ($it in $invFree) {
+    $found = $false
+    foreach ($pat in $it.p) { if (Get-Item -Path $pat -ErrorAction SilentlyContinue | Select-Object -First 1) { $found = $true; break } }
+    Inv-Row $it.n $(if ($found) { "PRESENT" } else { "MISSING (will extract if staged)" })
+}
+
+$script:CustomMalcatDir = $null
+$script:IdaPresentHint = $false
+$script:MalcatPresentHint = $false
+Write-Host ""
+Info "Optional commercial tools (Ghidra-primary works fully without them):"
+$invIdaCands = @()
+if ($env:WINRE_IDA_DIR) { $invIdaCands += $env:WINRE_IDA_DIR }
+$invIdaCands += @("C:\Program Files\IDA Professional 9.3", "C:\Program Files\IDA Professional 9.2",
+                  "C:\Program Files\IDA Free 9.3", "C:\Program Files\IDA Professional 8.3",
+                  "C:\Tools\IDA Pro 9.3", "C:\Tools\IDA Free 9.3")
+$invIda = $invIdaCands | Where-Object { Test-Path (Join-Path $_ "idat.exe") } | Select-Object -First 1
+if (-not $invIda -and -not $NonInteractive -and -not $CheckMode) {
+    $idaIn = Read-Host "  IDA Pro not detected. Enter custom IDA dir (WINRE_IDA_DIR) or press Enter to skip"
+    if ($idaIn -and (Test-Path (Join-Path $idaIn "idat.exe"))) {
+        $env:WINRE_IDA_DIR = $idaIn
+        $invIda = $idaIn
+    } elseif ($idaIn) {
+        Warn "idat.exe not found in '$idaIn' - skipping IDA/idasql wiring"
+    }
+}
+if ($invIda) {
+    $script:IdaPresentHint = $true
+    Inv-Row "IDA Pro (commercial)" "PRESENT ($invIda)"
+} else {
+    Inv-Row "IDA Pro (commercial)" "ABSENT (skipping idasql; Ghidra-primary)"
+}
+
+$invMalcatCands = @("C:\Tools\malcat\bin", "C:\Program Files\Malcat\bin", "C:\Users\$env:USERNAME\Downloads\malcat\bin")
+$invMalcat = $invMalcatCands | Where-Object { Test-Path (Join-Path $_ "malcat.mcp.py") } | Select-Object -First 1
+if (-not $invMalcat -and -not $NonInteractive -and -not $CheckMode) {
+    $mcIn = Read-Host "  Malcat not detected. Enter custom Malcat dir or press Enter to skip"
+    if ($mcIn) {
+        $mcProbe = if (Test-Path (Join-Path $mcIn "bin\malcat.mcp.py")) { Join-Path $mcIn "bin" } elseif (Test-Path (Join-Path $mcIn "malcat.mcp.py")) { $mcIn } else { $null }
+        if ($mcProbe) { $script:CustomMalcatDir = $mcProbe; $invMalcat = $mcProbe }
+        else { Warn "malcat.mcp.py not found under '$mcIn' - skipping Malcat MCP wiring" }
+    }
+}
+if ($invMalcat) {
+    $script:MalcatPresentHint = $true
+    Inv-Row "Malcat (commercial)" "PRESENT ($invMalcat)"
+} else {
+    Inv-Row "Malcat (commercial)" "ABSENT (skipping Malcat MCP wiring)"
+}
+
+# --- 0c. auto-extract/place staged free tools from C:\Tools-staged ----------
+$stageRoot = "C:\Tools-staged"
+if (Test-Path $stageRoot) {
+    Write-Host ""
+    Write-Host "--- Auto-extracting staged free tools ($stageRoot) ---"
+    function Expand-StagedZip([string]$zipPath, [string]$destDir, [string]$markerName = "") {
+        if (-not (Test-Path $zipPath)) { return }
+        if ($markerName -and (Get-ChildItem -Path $destDir -Recurse -Filter $markerName -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            Ok "already placed: $destDir ($markerName)"
+            return
+        }
+        Act "extract $(Split-Path $zipPath -Leaf) -> $destDir"
+        if ($CheckMode) { return }
+        $tmp = Join-Path $env:TEMP ("winre-stage-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        try {
+            Expand-Archive -Path $zipPath -DestinationPath $tmp -Force -ErrorAction Stop
+            New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+            if ($markerName) {
+                $hit = Get-ChildItem -Path $tmp -Recurse -Filter $markerName -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($hit) {
+                    $srcCopy = if ($hit.PSIsContainer) { $hit.FullName } else { $hit.DirectoryName }
+                    Copy-Item (Join-Path $srcCopy "*") $destDir -Recurse -Force
+                    return
+                }
+            }
+            $topDirs = @(Get-ChildItem -Path $tmp -Directory -ErrorAction SilentlyContinue)
+            $topFiles = @(Get-ChildItem -Path $tmp -File -ErrorAction SilentlyContinue)
+            if ($topDirs.Count -eq 1 -and $topFiles.Count -eq 0) {
+                Copy-Item (Join-Path $topDirs[0].FullName "*") $destDir -Recurse -Force
+            } else {
+                Copy-Item (Join-Path $tmp "*") $destDir -Recurse -Force
+            }
+        } catch {
+            Warn "failed extracting $(Split-Path $zipPath -Leaf): $($_.Exception.Message)"
+        } finally {
+            Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Ghidra
+    $hasGhidra = (Get-ChildItem "C:\Tools" -Directory -EA SilentlyContinue | Where-Object Name -match "^ghidra_\d" | Select-Object -First 1) -or
+                 (Test-Path "C:\ProgramData\chocolatey\lib\ghidra\tools")
+    $ghidraZip = Get-ChildItem $stageRoot -File -Filter "ghidra_*.zip" -EA SilentlyContinue | Select-Object -First 1
+    if (-not $hasGhidra -and $ghidraZip) {
+        $gVerName = ($ghidraZip.BaseName -replace '_PUBLIC.*$', '')
+        Expand-StagedZip $ghidraZip.FullName (Join-Path "C:\Tools" $gVerName) "ghidraRun.bat"
+    }
+    # x64dbg
+    $x64Zip = Get-ChildItem $stageRoot -File -Filter "x64dbg*.zip" -EA SilentlyContinue | Select-Object -First 1
+    if (-not (Test-Path "C:\Tools\x64dbg\release\x64\x64dbg.exe") -and $x64Zip) {
+        Expand-StagedZip $x64Zip.FullName "C:\Tools\x64dbg"
+    }
+    # zig
+    $zigZipTop = Get-ChildItem $stageRoot -File -Filter "zig*.zip" -EA SilentlyContinue | Select-Object -First 1
+    if (-not (Test-Path "C:\Tools\zig\zig.exe") -and $zigZipTop) {
+        Expand-StagedZip $zigZipTop.FullName "C:\Tools\zig" "zig.exe"
+    }
+    # pe-sieve
+    if (-not (Test-Path "C:\ProgramData\chocolatey\bin\pe-sieve.exe") -and -not (Test-Path "C:\Tools\pe-sieve\pe-sieve.exe")) {
+        $psExe = Get-ChildItem $stageRoot -File -Filter "pe-sieve*.exe" -EA SilentlyContinue | Select-Object -First 1
+        $psZip = Get-ChildItem $stageRoot -File -Filter "pe-sieve*.zip" -EA SilentlyContinue | Select-Object -First 1
+        if ($psExe) {
+            $psDest = if (Test-Path "C:\ProgramData\chocolatey\bin") { "C:\ProgramData\chocolatey\bin\pe-sieve.exe" } else { "C:\Tools\pe-sieve\pe-sieve.exe" }
+            Act "place $($psExe.Name) -> $psDest"
+            if (-not $CheckMode) {
+                New-Item -ItemType Directory -Force -Path (Split-Path $psDest) | Out-Null
+                Copy-Item $psExe.FullName $psDest -Force
+            }
+        } elseif ($psZip) {
+            Expand-StagedZip $psZip.FullName "C:\Tools\pe-sieve" "pe-sieve.exe"
+        }
+    }
+    # hollows_hunter
+    if (-not (Test-Path "C:\Tools\hollows_hunter\hollows_hunter.exe")) {
+        $hhExe = Get-ChildItem $stageRoot -File -Filter "hollows_hunter*.exe" -EA SilentlyContinue | Select-Object -First 1
+        $hhZip = Get-ChildItem $stageRoot -File -Filter "hollows_hunter*.zip" -EA SilentlyContinue | Select-Object -First 1
+        if ($hhExe) {
+            Act "place $($hhExe.Name) -> C:\Tools\hollows_hunter\hollows_hunter.exe"
+            if (-not $CheckMode) {
+                New-Item -ItemType Directory -Force -Path "C:\Tools\hollows_hunter" | Out-Null
+                Copy-Item $hhExe.FullName "C:\Tools\hollows_hunter\hollows_hunter.exe" -Force
+            }
+        } elseif ($hhZip) {
+            Expand-StagedZip $hhZip.FullName "C:\Tools\hollows_hunter" "hollows_hunter.exe"
+        }
+    }
+    # Detect It Easy
+    $dieZip = Get-ChildItem $stageRoot -File -Filter "die_win32_portable*.zip" -EA SilentlyContinue | Select-Object -First 1
+    if (-not (Test-Path "C:\Tools\die\diec.exe") -and $dieZip) {
+        Expand-StagedZip $dieZip.FullName "C:\Tools\die" "diec.exe"
+    }
+    # GoReSym
+    if (-not (Test-Path "C:\Tools\GoReSym\GoReSym.exe") -and -not (Test-Path "C:\Tools\goresym\goresym.exe")) {
+        $gsExe = Get-ChildItem $stageRoot -File -Filter "GoReSym*.exe" -EA SilentlyContinue | Select-Object -First 1
+        $gsZip = Get-ChildItem $stageRoot -File -Filter "GoReSym*.zip" -EA SilentlyContinue | Select-Object -First 1
+        if ($gsExe) {
+            Act "place $($gsExe.Name) -> C:\Tools\GoReSym\GoReSym.exe"
+            if (-not $CheckMode) {
+                New-Item -ItemType Directory -Force -Path "C:\Tools\GoReSym" | Out-Null
+                Copy-Item $gsExe.FullName "C:\Tools\GoReSym\GoReSym.exe" -Force
+            }
+        } elseif ($gsZip) {
+            Expand-StagedZip $gsZip.FullName "C:\Tools\GoReSym" "GoReSym.exe"
+        }
+    }
+    # scdbg
+    $scZip = Get-ChildItem $stageRoot -File -Filter "scdbg*.zip" -EA SilentlyContinue | Select-Object -First 1
+    if (-not (Test-Path "C:\Tools\scdbg\scdbg.exe") -and $scZip) {
+        Expand-StagedZip $scZip.FullName "C:\Tools\scdbg" "scdbg.exe"
+    }
+    # yara-x
+    $yrZip = Get-ChildItem $stageRoot -File -Filter "yr-*.zip" -EA SilentlyContinue | Select-Object -First 1
+    if (-not (Test-Path "C:\Tools\yara-x\yr.exe") -and -not (Test-Path "C:\Tools\yr\yr.exe") -and $yrZip) {
+        Expand-StagedZip $yrZip.FullName "C:\Tools\yara-x" "yr.exe"
+    }
+    # capa-rules dir
+    $stagedCapa = Join-Path $stageRoot "capa-rules"
+    if (-not (Test-Path "C:\Tools\capa-rules") -and (Test-Path $stagedCapa)) {
+        Act "place capa-rules -> C:\Tools\capa-rules"
+        if (-not $CheckMode) {
+            New-Item -ItemType Directory -Force -Path "C:\Tools\capa-rules" | Out-Null
+            Copy-Item (Join-Path $stagedCapa "*") "C:\Tools\capa-rules" -Recurse -Force
+        }
+    }
+    # x64dbg-mcp-server dir
+    $stagedMcp = Join-Path $stageRoot "x64dbg-mcp-server"
+    if (-not (Test-Path "C:\WinRE\integrations\x64dbg-mcp-server") -and (Test-Path $stagedMcp)) {
+        Act "place x64dbg-mcp-server -> C:\WinRE\integrations\x64dbg-mcp-server"
+        if (-not $CheckMode) {
+            New-Item -ItemType Directory -Force -Path "C:\WinRE\integrations\x64dbg-mcp-server" | Out-Null
+            Copy-Item (Join-Path $stagedMcp "*") "C:\WinRE\integrations\x64dbg-mcp-server" -Recurse -Force
+        }
+    }
+    # ghidrasql.exe (idasql.exe is placed ONLY when IDA Pro is installed)
+    $stagedGrsEarly = @("$stageRoot\sql\ghidrasql.exe", "$stageRoot\ghidrasql.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not (Test-Path "C:\Tools\ghidrasql\ghidrasql.exe") -and $stagedGrsEarly) {
+        Act "place ghidrasql.exe -> C:\Tools\ghidrasql\ghidrasql.exe"
+        if (-not $CheckMode) {
+            New-Item -ItemType Directory -Force -Path "C:\Tools\ghidrasql" | Out-Null
+            Copy-Item $stagedGrsEarly "C:\Tools\ghidrasql\ghidrasql.exe" -Force
+        }
+    }
+}
 
 # --- 1. layout ---------------------------------------------------------------
 Write-Host ""
@@ -322,8 +539,11 @@ if ($ghidra) {
     }
 } else { Manual "Install Ghidra 11/12.x to C:\Tools\ghidra_<version> (docs\PREREQUISITES.md)." }
 
-$malcatBin = @("C:\Tools\malcat\bin", "C:\Program Files\Malcat\bin",
-               "C:\Users\$env:USERNAME\Downloads\malcat\bin") |
+$malcatCands = @()
+if ($script:CustomMalcatDir) { $malcatCands += $script:CustomMalcatDir }
+$malcatCands += @("C:\Tools\malcat\bin", "C:\Program Files\Malcat\bin",
+                  "C:\Users\$env:USERNAME\Downloads\malcat\bin")
+$malcatBin = $malcatCands |
     Where-Object { Test-Path (Join-Path $_ "malcat.mcp.py") } | Select-Object -First 1
 if ($malcatBin) {
     Ok "Malcat -> $malcatBin"
@@ -909,7 +1129,24 @@ if ($CheckMode) {
     Write-Host "--- Final verification ---"
     & powershell -NoProfile -ExecutionPolicy Bypass -File "C:\WinRE\install\verify-flarevm.ps1"
     $script:ERR += $LASTEXITCODE
-    Write-Host "=== Setup complete: $script:ACT action(s) taken, $script:ERR FAIL(s) in verify ===" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "  SETUP COMPLETE — WinRE / FlareVM" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "  verify-flarevm.ps1: $script:ERR FAIL(s), $script:ACT action(s) taken"
+    Write-Host "  IDA/idasql wiring:  $(if ($script:IdaPresentHint) { 'enabled (IDA present)' } else { 'skipped (Ghidra-primary)' })"
+    Write-Host "  Malcat MCP wiring:  $(if ($script:MalcatPresentHint) { 'enabled (Malcat present)' } else { 'skipped (absent; WinDbg MCP still starts)' })"
+    Write-Host ""
+    Write-Host "  Operator checklist:"
+    Write-Host "    1. Confirm verify-flarevm.ps1 reports 0 FAIL above."
+    Write-Host "    2. [MANUAL OPERATOR STEP] Take/refresh the clean GOLD snapshot now."
+    Write-Host "       ALWAYS revert to the clean GOLD snapshot immediately after every"
+    Write-Host "       detonation/dynamic/debugger run (never leave a VM infected)."
+    Write-Host "    3. On the control plane, attest clean state:"
+    Write-Host "         python -m winre.snapshot_gate attest --action restored"
+    Write-Host "    4. Launch the standalone WinRE Web UI on the control plane:"
+    Write-Host "         powershell -ExecutionPolicy Bypass -File winre\ui\start_ui.ps1"
+    Write-Host ""
 }
 if ($script:RebootRequired) { Write-Output "SETUP_REBOOT_REQUIRED=1" }
 else { Write-Output "SETUP_REBOOT_REQUIRED=0" }

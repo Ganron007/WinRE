@@ -682,3 +682,11 @@ def test_reveng_dynamic_x64dbg_not_read_in_orchestrator():
     from winre import orchestrator
     src = inspect.getsource(orchestrator)
     assert "REVENG_DYNAMIC_X64DBG" not in src
+
+
+def test_sync_to_flare_excludes_env_backups():
+    """Security regression: ops/sync_to_flare.ps1 must never stage or ship .env.* backups."""
+    src = (REPO / "ops" / "sync_to_flare.ps1").read_text(encoding="utf-8")
+    assert '.env.*' in src
+    assert '.env.template' in src
+    assert src.count('$_.Name -like ".env.*" -and $_.Name -ne ".env.template"') >= 2

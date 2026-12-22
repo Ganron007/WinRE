@@ -88,6 +88,7 @@ New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 # must not be copied into the guest deployment.
 Get-ChildItem -LiteralPath $Repo -Force | Where-Object {
     $_.Name -notin $Excludes -and
+    -not ($_.Name -like ".env.*" -and $_.Name -ne ".env.template") -and
     $_.Name -notlike ".pytest-*" -and
     $_.Name -notlike ".codex-*"
 } | ForEach-Object {
@@ -127,6 +128,7 @@ $dotStaged = Get-ChildItem -LiteralPath $Staging -Force -File |
     Where-Object {
         $_.Name.StartsWith(".") -and
         $_.Name -ne ".env" -and
+        -not ($_.Name -like ".env.*" -and $_.Name -ne ".env.template") -and
         $_.Name -notlike ".codex-*"
     }
 if ($dotStaged) {

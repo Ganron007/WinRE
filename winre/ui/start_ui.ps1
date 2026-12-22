@@ -21,5 +21,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $Repo
-Write-Host "[winre-ui] starting on http://$HostAddr`:$Port  (ctrl+c to stop)" -ForegroundColor Cyan
-python winre/ui/app.py --port $Port --host $HostAddr
+$VenvPy = Join-Path $Repo ".venv\Scripts\python.exe"
+$PyExe = if (Test-Path $VenvPy) { $VenvPy } else { "python" }
+Write-Host "[winre-ui] starting on http://$HostAddr`:$Port using $PyExe  (ctrl+c to stop)" -ForegroundColor Cyan
+& $PyExe -m winre.ui.app --port $Port --host $HostAddr
