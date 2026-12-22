@@ -1,0 +1,13 @@
+{
+  "run_id": "fixture-run-v110",
+  "engine": "static_deterministic",
+  "source": "static_deterministic",
+  "verdict": "suspicious",
+  "agent": {
+    "source": "static_deterministic",
+    "verdict": {
+      "verdict": "suspicious"
+    }
+  },
+  "debug_run": {}
+}

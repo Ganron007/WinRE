@@ -213,3 +213,18 @@ def test_health_reports_which_flavour_is_serving():
     src = inspect.getsource(mgr.health)
     assert "_running_arch_vm(cfg)" in src
     assert "debugger" in src
+
+
+def test_pe_bitness_handles_e_lfanew_at_0x200(tmp_path):
+    """Regression (s03.exe): real PE32 binaries can place e_lfanew at 0x200 (512)."""
+    import inspect
+    b = bytearray(b"\x00" * 0x400)
+    b[0:2] = b"MZ"
+    struct.pack_into("<I", b, 0x3C, 0x200)
+    b[0x200:0x204] = b"PE\x00\x00"
+    struct.pack_into("<H", b, 0x204, I386)
+    p = tmp_path / "pe32_at_0x200.exe"
+    p.write_bytes(bytes(b))
+    assert mgr._pe_bitness_local(str(p)) == 32
+    src = inspect.getsource(mgr._pe_bitness_vm)
+    assert "4096" in src, "_pe_bitness_vm must read >= 4096 bytes so e_lfanew >= 0x200 resolves"

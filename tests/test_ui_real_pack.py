@@ -23,8 +23,23 @@ import pytest
 from winre import evidence
 from winre.ui.app import EXPORT_SIZE_CAP, LOGS_DIR, _section_root, create_app
 
+import os
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
-LOGS = REPO / "logs"
+FIXTURE_LOGS = REPO / "tests" / "fixtures" / "sample_pack"
+
+
+def _resolve_logs_root() -> pathlib.Path:
+    env_logs = os.environ.get("WINRE_PIPELINE_LOGS", "").strip()
+    if env_logs:
+        return pathlib.Path(env_logs)
+    real_logs = REPO / "logs"
+    if real_logs.is_dir() and any(real_logs.iterdir()):
+        return real_logs
+    return FIXTURE_LOGS
+
+
+LOGS = _resolve_logs_root()
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -79,9 +94,15 @@ def test_pack_discovery_skips_orphan_dynamic_tree(tmp_path):
 
 @pytest.fixture(scope="module")
 def client():
-    app = create_app()
-    app.config["TESTING"] = True
-    return app.test_client()
+    from winre.ui import app as ui_app
+    prev = ui_app.LOGS_DIR
+    ui_app.LOGS_DIR = LOGS
+    try:
+        app = create_app()
+        app.config["TESTING"] = True
+        yield app.test_client()
+    finally:
+        ui_app.LOGS_DIR = prev
 
 
 # ------------------------------------------------------- the read routes

@@ -1652,6 +1652,9 @@ def build(mode: str, pack_root: Path, *, sha: str = "",
         pack_root.mkdir(parents=True, exist_ok=True)
         (pack_root / "findings.json").write_text(
             json.dumps(out, indent=2, default=str) + "\n", encoding="utf-8")
+        if isinstance(out.get("correlation"), dict):
+            (pack_root / "correlation.json").write_text(
+                json.dumps(out["correlation"], indent=2, default=str) + "\n", encoding="utf-8")
     except Exception as e:
         out.setdefault("limitations", []).append(
             f"could not write findings.json: {e}")

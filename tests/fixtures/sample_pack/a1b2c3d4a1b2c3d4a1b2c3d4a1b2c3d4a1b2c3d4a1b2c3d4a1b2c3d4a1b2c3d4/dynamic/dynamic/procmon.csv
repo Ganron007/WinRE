@@ -1,0 +1,2 @@
+Time of Day,Process Name,PID,Operation,Path,Result,Detail
+12:00:00,sample.exe,4242,CreateFile,C:\drop\cfg.dat,SUCCESS,Desired Access: Write

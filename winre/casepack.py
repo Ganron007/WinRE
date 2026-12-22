@@ -88,7 +88,17 @@ def _timeline(pack_root: Path, sha: str) -> list[dict]:
         pass
     events: list[dict] = []
     order = ("intake", "quick", "deep", "dynamic", "yara", "report", "audit")
-    stages = (trace.get("stages") or {}) if isinstance(trace, dict) else {}
+    raw_stages = trace.get("stages") if isinstance(trace, dict) else None
+    if isinstance(raw_stages, list):
+        stages = {
+            str(entry["stage"]): entry
+            for entry in raw_stages
+            if isinstance(entry, dict) and entry.get("stage")
+        }
+    elif isinstance(raw_stages, dict):
+        stages = raw_stages
+    else:
+        stages = {}
     for name in order:
         m = stages.get(name) or {}
         if not m:
@@ -297,6 +307,8 @@ def build_case(pack_root: Path, sha: str, mode: str | None = None,
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="WinRE DFIR-Nexus case pack")
+    from winre import __version__ as _VER
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_VER}")
     ap.add_argument("sha")
     ap.add_argument("--mode", choices=["static", "agentic", "dbg", "dynamic"])
     ap.add_argument("--logs", default=None, help="evidence root (default "

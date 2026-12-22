@@ -1,0 +1,69 @@
+{
+  "schema": "winre-findings/v1",
+  "mode": "dbg",
+  "sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+  "ok": false,
+  "verdict": {
+    "level": "unknown",
+    "confidence": "low",
+    "basis": [],
+    "source": "deterministic"
+  },
+  "findings": {
+    "debugger": {
+      "arch": null,
+      "exe": null,
+      "launched": null,
+      "port": null,
+      "ok": null
+    },
+    "debug_observation": {
+      "requested": null,
+      "attempted": null,
+      "window_completed": false,
+      "requested_seconds": null,
+      "observed_seconds": null,
+      "exit_observed": null,
+      "natural_exit_observed": false,
+      "completion_reason": null,
+      "stopped_after_window": null,
+      "final_state": null,
+      "monitor_status": null,
+      "monitor_run_matches": false,
+      "target_observed": null,
+      "process_starts": null,
+      "process_stops": null,
+      "related_process_ids": [],
+      "active_sample_processes_before_cleanup": [],
+      "process_cleanup_status": null,
+      "process_cleanup_ok": null,
+      "terminated_process_ids": [],
+      "scope": null
+    },
+    "unpack": {},
+    "route": {
+      "managed": false,
+      "native_unpack_applies": true,
+      "method": "x64dbg memory-execute BP for packed native samples; entry-point observation otherwise"
+    }
+  },
+  "evidence_used": [
+    "deep.json",
+    "quick.json"
+  ],
+  "limitations": [
+    "the debugger was NOT available when the deep dive started: {}. The agent could not have used it, so the absence of debugger evidence is a product defect, not a planner choice."
+  ],
+  "run_id": "fixture-run-v110",
+  "correlation": {
+    "schema": "winre-correlation/v1",
+    "run_id": "fixture-run-v110",
+    "status": "not_requested",
+    "hypotheses": [],
+    "observations": [],
+    "relationships": [],
+    "limitations": [
+      "not requested"
+    ]
+  }
+}

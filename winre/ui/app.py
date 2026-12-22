@@ -568,6 +568,9 @@ def _pack_views(root: Path, files: dict) -> dict:
     # audit — gate checklist
     audit = _read_json(root / "audit.json") or {}
     rcr = audit.get("report_claim_review") or {}
+    from winre.evidence import read_verdict_contract
+    vc = read_verdict_contract(audit)
+    v["verdict_contract"] = vc
     v["audit"] = {
         "truly_green": audit.get("truly_green"),
         "all_green": audit.get("all_green"),
@@ -577,8 +580,9 @@ def _pack_views(root: Path, files: dict) -> dict:
         "failed_tools": audit.get("failed_tools") or [],
         # named gaps that block green (e.g. a deep dive with no verdict)
         "unmet_expectations": audit.get("unmet_expectations") or [],
-        "deep_verdict": audit.get("deep_verdict"),
-        "deep_verdict_source": audit.get("deep_verdict_source"),
+        "deep_verdict": vc["mode_verdict"],
+        "composite_verdict": vc["composite_verdict"],
+        "deep_verdict_source": vc["source"],
         # how many VM executions the run intended vs what the gate allowed
         "execution_plan": audit.get("execution_plan"),
         "dynamic_conflict": audit.get("dynamic_conflict"),
@@ -1707,7 +1711,7 @@ def _winre_version() -> str:
             from winre import __version__
             return __version__
         except ImportError:
-            return "1.0.0"
+            return "1.1.0"
 
 
 def main() -> int:

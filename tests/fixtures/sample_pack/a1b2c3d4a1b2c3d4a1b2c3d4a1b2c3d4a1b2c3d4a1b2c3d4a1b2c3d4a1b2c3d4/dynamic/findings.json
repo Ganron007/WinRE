@@ -1,0 +1,215 @@
+{
+  "schema": "winre-findings/v1",
+  "mode": "dynamic",
+  "sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+  "ok": false,
+  "run_observed": false,
+  "evidence_complete": false,
+  "verdict": {
+    "level": "unknown",
+    "confidence": "low",
+    "basis": [],
+    "source": "deterministic"
+  },
+  "findings": {
+    "drops": [],
+    "created_files": [],
+    "file_effect_intent": {
+      "status": "not_assessed",
+      "note": "A successful file creation/write is an observed effect, not by itself proof of malicious intent. Correlate with execution, persistence, payload content and sample-attributable context.",
+      "completed_write_paths": 0,
+      "created_or_truncated_paths": 0
+    },
+    "unverified_opens": [],
+    "device_writes": [],
+    "system_loads": 0,
+    "file_provenance": {
+      "available": true,
+      "events": 1,
+      "proven_writes": 1,
+      "write_attempts": 0,
+      "successful_writes": 2,
+      "created_or_truncated": 0
+    },
+    "frida_coverage": {
+      "process_coverage_complete": true,
+      "unavailable": false,
+      "failures": [],
+      "call_limit_reached": false
+    },
+    "persistence": [],
+    "persistence_note": "Procmon counts are window-wide event totals for the whole VM. They are context, not sample behaviour; only Frida's decoded_paths are sample-attributable.",
+    "process_spawns": null,
+    "process_spawns_scope": "system-wide Procmon count; no sample process attribution",
+    "network": {
+      "c2": [],
+      "leads": [],
+      "beacons": [],
+      "pcaps": [],
+      "pcap_deep_dive": "not-run: enrichment recorded no captures, so no pcap was analysed",
+      "frida_endpoints": [
+        {
+          "address": "198.51.100.7:443",
+          "api": null,
+          "pid": null,
+          "tid": null,
+          "event_ref": null,
+          "scope": "legacy-frida-endpoint"
+        }
+      ],
+      "frida_endpoint_count": 1,
+      "frida_endpoints_truncated": false,
+      "frida_endpoint_scope": "sample-process API observation; caller/module attribution and complete network-instrumentation coverage are not established by this field",
+      "beacon_scope": "vm-wide capture; sample process/flow ownership unresolved",
+      "lead_note": "The current pcap is VM-wide. These are network observations with no process/flow owner; they are leads, not sample contacts or C2. Promotion requires attributable process/flow evidence and intent."
+    },
+    "memory_activity": {
+      "apis": [],
+      "remote_allocation_api_observed": false,
+      "remote_write_api_observed": false,
+      "remote_execution_api_observed": false,
+      "scope": "API presence in sample-attributed Frida summary; targets not resolved"
+    },
+    "injection": [],
+    "memory": {
+      "dumps": 0,
+      "bytes": 0,
+      "harvest_ok": null,
+      "harvest_reason": null,
+      "windbg_analysis": {
+        "status": "not_run",
+        "highlights": {},
+        "analyzer": null,
+        "reason": null
+      },
+      "triage": {
+        "ran": true,
+        "rules_files": 57,
+        "rules_dir": "C:\\Tools\\yara-rules",
+        "dumps_scanned": 0,
+        "hits": [],
+        "hit_count": 0,
+        "timed_out": false,
+        "note": null
+      }
+    },
+    "window": {
+      "effective_s": null,
+      "requested_s": null,
+      "stop_reason": null,
+      "gate_fired": false,
+      "gate_kind": null,
+      "gate_api": null,
+      "gate_path": null,
+      "gate_arg0": null,
+      "gate_invocation_id": null,
+      "gate_at_s": null
+    },
+    "anti_emulation": {
+      "divergence": null,
+      "suspect": false,
+      "only_observed": []
+    }
+  },
+  "evidence_used": [
+    "META.json"
+  ],
+  "limitations": [
+    "the detonation never spawned the sample process - the findings below are instrumentation-only and cannot speak to behaviour",
+    "Frida hook installation coverage is unreported; observed-call counts alone cannot distinguish no behavior from no active hooks.",
+    "no memory dumps were produced: nothing to triage off-VM. A short-lived sample plus a gate that fired first is the usual cause",
+    "incomplete evidence collection: frida partial: artifact exists but collector completion is unverified; memory not_applicable: no sample process to harvest; procmon partial: artifact exists but collector completion is unverified. Absence of a signal below may mean the sensor never ran."
+  ],
+  "run_id": "fixture-run-v110",
+  "correlation": {
+    "schema": "winre-correlation/v1",
+    "run_id": "fixture-run-v110",
+    "status": "partial",
+    "coverage": {
+      "adequate_for_negative_claim": false,
+      "frida": "partial",
+      "network": "not_requested",
+      "process_lifecycle": "complete"
+    },
+    "hypotheses": [],
+    "observations": [
+      {
+        "id": "obs-a7e3e1e35451",
+        "kind": "path",
+        "value": "C:\\drop\\cfg.dat",
+        "normalized": "c:\\drop\\cfg.dat",
+        "source_ref": "dynamic/frida_summary.json#$.file_events[0]",
+        "event_ref": null,
+        "scope": "sample-process-api-observation",
+        "attribution": "sample-process API only; caller/control-flow unresolved",
+        "successful_writes": 1
+      }
+    ],
+    "relationships": [
+      {
+        "id": "rel-07eef87847d0",
+        "status": "observed_not_predicted",
+        "hypothesis_id": null,
+        "hypothesis_refs": [],
+        "observation_ids": [
+          "obs-a7e3e1e35451"
+        ],
+        "observation_refs": [
+          "dynamic/frida_summary.json#$.file_events[0]"
+        ],
+        "reason": "dynamic sample-process API indicator has no exact static counterpart"
+      }
+    ],
+    "counts": {
+      "confirmed": 0,
+      "predicted_not_observed": 0,
+      "observed_not_predicted": 1,
+      "unverifiable": 0
+    },
+    "limitations": [
+      "network capture coverage is incomplete or not current-run validated",
+      "Frida primary artifact coverage is incomplete"
+    ],
+    "verdict_contract": {
+      "schema": "winre-verdict-contract/v1",
+      "composite_verdict": "malicious",
+      "mode_verdict": "malicious",
+      "selected_verdict": "malicious",
+      "deciding_mode": "dynamic",
+      "confidence": "medium",
+      "source": "llm_judge",
+      "conflicts": []
+    },
+    "revai_leads": {
+      "schema": "winre-revai-leads/v1",
+      "run_id": "fixture-run-v110",
+      "sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+      "unpacked_dumps": [
+        {
+          "path": "dynamic/memory/unpacked_oep.bin",
+          "sha256": "014b8ce9fed0aaf124de966f635da95bf7025bee91d1a1c12d6ff5854eba3307",
+          "va": "0x401200",
+          "source_tool": "unpack_artifact"
+        }
+      ],
+      "frida_decoded_strings": [
+        "C:\\drop\\cfg.dat",
+        "http://c2.example.invalid/gate"
+      ],
+      "c2_endpoints": [
+        "198.51.100.7:443"
+      ],
+      "runtime_apis": [
+        "CreateFileW",
+        "connect"
+      ],
+      "dropped_files": [
+        "C:\\drop\\cfg.dat"
+      ],
+      "attributed_writes": [
+        "C:\\drop\\cfg.dat"
+      ]
+    },
+    "policy": "candidate links only; this artifact never changes the verdict"
+  }
+}

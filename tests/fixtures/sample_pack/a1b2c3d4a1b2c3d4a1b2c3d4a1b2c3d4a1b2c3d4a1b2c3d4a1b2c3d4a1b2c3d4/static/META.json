@@ -1,0 +1,9 @@
+{
+  "sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+  "run_id": "fixture-run-v110",
+  "mode": "static",
+  "pack_mode": "static",
+  "status": "completed",
+  "verdict": "suspicious",
+  "mode_verdict": "suspicious"
+}

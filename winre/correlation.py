@@ -238,6 +238,104 @@ def _observations(dyn: Path, fr: dict, ni: dict) -> list[dict]:
     return observations
 
 
+def _build_revai_leads(
+    root: Path,
+    dyn: Path,
+    fr: dict,
+    observations: list[dict],
+    *,
+    run_id: str | None = None,
+) -> dict:
+    """Build the versioned `revai_leads` block consumed by RevAI RE-4."""
+    meta = _read(dyn / "META.json")
+    deep = _read(root / "deep" / "deep.json")
+    unpacked_dumps: list[dict] = []
+    seen_dumps: set[str] = set()
+
+    def _add_dump(rel_path: str | None, source_tool: str, va: str | None = None, sha_val: str | None = None) -> None:
+        if not rel_path:
+            return
+        norm = str(rel_path).replace("\\", "/")
+        if norm in seen_dumps:
+            return
+        seen_dumps.add(norm)
+        full = root / norm if (root / norm).is_file() else (dyn / norm)
+        digest = sha_val or (sha256_file(full) if full.is_file() else "")
+        unpacked_dumps.append({
+            "path": norm,
+            "sha256": digest,
+            "va": str(va) if va else None,
+            "source_tool": source_tool,
+        })
+
+    unpack_meta = meta.get("unpack_artifact") if isinstance(meta.get("unpack_artifact"), dict) else {}
+    if unpack_meta.get("path"):
+        _add_dump(unpack_meta.get("path"), "unpack_artifact", unpack_meta.get("oep") or unpack_meta.get("va"), unpack_meta.get("sha256"))
+    for key in ("x64dbg_oep", "x64dbg_wpm_dump", "x64dbg_crypt_dump"):
+        blk = meta.get(key) if isinstance(meta.get(key), dict) else {}
+        if blk.get("dump_path") or blk.get("path"):
+            _add_dump(blk.get("dump_path") or blk.get("path"), key, blk.get("oep") or blk.get("va") or blk.get("address"), blk.get("sha256"))
+    dbg_run = deep.get("debug_run") if isinstance(deep.get("debug_run"), dict) else {}
+    for key in ("x64dbg_oep", "x64dbg_wpm_dump", "x64dbg_crypt_dump"):
+        blk = dbg_run.get(key) if isinstance(dbg_run.get(key), dict) else {}
+        if blk.get("dump_path") or blk.get("path"):
+            _add_dump(blk.get("dump_path") or blk.get("path"), key, blk.get("oep") or blk.get("va") or blk.get("address"), blk.get("sha256"))
+
+    decoded_strings = sorted({
+        str(s).strip()
+        for s in (fr.get("decoded_paths") or []) + (fr.get("decoded_strings") or [])
+        if str(s).strip()
+    })[:120]
+    c2_endpoints = sorted({
+        *(str(o.get("value") or "")
+          for o in observations
+          if o.get("kind") in ("ip", "host", "domain", "url", "endpoint", "sockaddr") and o.get("value")),
+        *(str(s).strip() for s in (fr.get("sockaddrs") or []) if str(s).strip()),
+        *(str(e.get("endpoint") or e.get("addr") or e).strip()
+          for e in (fr.get("network_endpoints") or [])
+          if (e.get("endpoint") or e.get("addr") if isinstance(e, dict) else e)),
+    })[:80]
+    top_apis = fr.get("top_apis") or []
+    runtime_apis: list[str] = []
+    for item in top_apis:
+        if isinstance(item, (list, tuple)) and item:
+            runtime_apis.append(str(item[0]))
+        elif isinstance(item, dict) and item.get("api"):
+            runtime_apis.append(str(item["api"]))
+        elif isinstance(item, str):
+            runtime_apis.append(item)
+    runtime_apis = sorted(set(runtime_apis))[:100]
+    dropped_files = sorted({
+        str(o.get("value") or "")
+        for o in observations
+        if o.get("kind") == "path" and o.get("value")
+    })[:80]
+    attributed_writes = sorted({
+        str(e.get("path") or "")
+        for e in (fr.get("file_events") or [])
+        if isinstance(e, dict) and e.get("write_succeeded") and e.get("path")
+    })[:80]
+
+    sha_val = str(meta.get("sha256") or _read(root / "META.json").get("sha256") or root.parent.name if len(root.parent.name) == 64 else "")
+    return {
+        "schema": "winre-revai-leads/v1",
+        "run_id": run_id or meta.get("run_id"),
+        "sha256": sha_val,
+        "unpacked_dumps": unpacked_dumps,
+        "frida_decoded_strings": decoded_strings,
+        "c2_endpoints": c2_endpoints,
+        "runtime_apis": runtime_apis,
+        "dropped_files": dropped_files,
+        "attributed_writes": attributed_writes,
+    }
+
+
+def sha256_file(path: Path) -> str:
+    """Thin delegate to evidence.sha256_file."""
+    from winre.evidence import sha256_file as _sha
+    return _sha(path)
+
+
 def build(pack_root: Path, *, run_id: str | None = None) -> dict:
     """Build exact-indicator relationships; all claims remain non-verdict."""
     root = Path(pack_root)
@@ -331,6 +429,9 @@ def build(pack_root: Path, *, run_id: str | None = None) -> dict:
         limitations.append("pcap observations are VM-wide; matching a static host does not prove the sample made the flow")
     if any(r["status"] == "unverifiable" for r in relationships):
         limitations.append("no relationship is promoted to confirmed without process/flow/caller attribution")
+    from winre.evidence import read_verdict_contract
+    verdict_contract = read_verdict_contract(root)
+    revai_leads = _build_revai_leads(root, dyn, fr, observations, run_id=run_id)
     return {
         "schema": "winre-correlation/v1", "run_id": run_id,
         "status": "complete" if coverage_adequate else "partial",
@@ -344,5 +445,7 @@ def build(pack_root: Path, *, run_id: str | None = None) -> dict:
                    for s in ("confirmed", "predicted_not_observed",
                              "observed_not_predicted", "unverifiable")},
         "limitations": limitations,
+        "verdict_contract": verdict_contract,
+        "revai_leads": revai_leads,
         "policy": "candidate links only; this artifact never changes the verdict",
     }

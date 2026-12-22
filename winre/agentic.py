@@ -431,11 +431,30 @@ class ToolRegistry:
             except Exception as e:
                 return {"error": str(e)[:250]}
         py = self._remote_py()
+        # Ship payload via SCP temp file instead of inline base64 so large
+        # import/string sets never exceed Windows cmd.exe's 8,191-char limit.
+        import os as _os
+        import tempfile as _tempfile
+        import uuid as _uuid
+        tag = _uuid.uuid4().hex[:12]
+        remote_tmp = f"C:/WinRE/logs/_sigmatch_{tag}.json"
+        fd, local_tmp = _tempfile.mkstemp(prefix="winre_sigmatch_", suffix=".json")
+        try:
+            with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            remote_driver.scp_to(self.cfg, Path(local_tmp), remote_tmp)
+        finally:
+            try:
+                _os.unlink(local_tmp)
+            except OSError:
+                pass
         _oneliner = (
-            "import sys,json,base64; "
+            "import os,sys,json; "
             "sys.path.insert(0, r'C:\\WinRE\\tools'); "
             "import flare_static_tools as fst; "
-            f"kw = json.loads(base64.b64decode('{b64}').decode()); "
+            f"p = r'{remote_tmp}'; "
+            "kw = json.loads(open(p, encoding='utf-8').read()); "
+            "os.unlink(p) if os.path.exists(p) else None; "
             "print(json.dumps({'signature_match': "
             "fst.signature_match(**kw)}))")
         cmd = _ps_py(py, _oneliner)

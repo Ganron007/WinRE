@@ -1,0 +1,18 @@
+{
+  "run_id": "fixture-run-v110",
+  "engine": "langgraph",
+  "source": "llm_judge",
+  "verdict": "malicious",
+  "agent": {
+    "source": "llm_judge",
+    "verdict": {
+      "verdict": "malicious"
+    }
+  },
+  "debug_run": {
+    "x64dbg_oep": {
+      "dump_path": "dynamic/unpacked_oep.bin",
+      "oep": "0x401200"
+    }
+  }
+}

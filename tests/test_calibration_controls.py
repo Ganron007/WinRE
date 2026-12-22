@@ -335,8 +335,15 @@ def test_no_pack_on_disk_reports_a_verdict_without_a_basis():
     """
     from winre import findings as F
     from winre.evidence import MODES
+    import os
     repo = pathlib.Path(__file__).resolve().parents[1]
-    logs = repo / "logs"
+    env_logs = os.environ.get("WINRE_PIPELINE_LOGS", "").strip()
+    if env_logs:
+        logs = pathlib.Path(env_logs)
+    elif (repo / "logs").is_dir() and any((repo / "logs").iterdir()):
+        logs = repo / "logs"
+    else:
+        logs = repo / "tests" / "fixtures" / "sample_pack"
     if not logs.is_dir():
         pytest.skip("no packs in logs/")
     checked = 0

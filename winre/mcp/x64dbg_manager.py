@@ -108,7 +108,7 @@ def _pe_bitness_local(path: str) -> int | None:
     """Read the PE Machine field from a file on THIS machine, or None."""
     try:
         with open(path, "rb") as fh:
-            head = fh.read(0x400)
+            head = fh.read(0x1000)
             if len(head) < 0x40 or head[:2] != b"MZ":
                 return None
             e_lfanew = int.from_bytes(head[0x3C:0x40], "little")
@@ -127,15 +127,15 @@ def _pe_bitness_local(path: str) -> int | None:
 def _pe_bitness_vm(cfg: dict, path: str) -> int | None:
     """Read the PE Machine field from a file on the VM (one SSH round trip).
 
-    Reads only the first 512 bytes: a 5 MB sample must not be slurped into
-    memory over SSH just to learn its bitness.
+    Reads up to the first 4096 bytes (real PEs can place e_lfanew at >=0x200,
+    so a 512-byte read fails closed to None and mis-launches x64dbg on PE32).
     """
     if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("WINRE_ALLOW_LIVE_SSH_TESTS", "").strip() != "1":
         return None
     p = path.replace("'", "''")
     ps = (
         f"$f=[IO.File]::Open('{p}','Open','Read','ReadWrite');"
-        "$b=New-Object byte[] 512; $n=$f.Read($b,0,512); $f.Close();"
+        "$b=New-Object byte[] 4096; $n=$f.Read($b,0,4096); $f.Close();"
         "if ($n -lt 64) { 'ERR' } else {"
         "$lf=[BitConverter]::ToInt32($b,0x3c);"
         "if ($lf -lt 0 -or ($lf+6) -gt $n) { 'ERR' } else {"

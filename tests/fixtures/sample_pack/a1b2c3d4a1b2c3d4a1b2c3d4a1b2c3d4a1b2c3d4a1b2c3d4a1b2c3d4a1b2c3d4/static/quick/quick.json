@@ -1,0 +1,21 @@
+{
+  "run_id": "fixture-run-v110",
+  "verdict": "suspicious",
+  "evidence": {
+    "capa": {
+      "ok": true,
+      "rules": [
+        "send data",
+        "parse PE header"
+      ]
+    },
+    "ioc_extract": {
+      "domains": [
+        "c2.example.invalid"
+      ],
+      "urls": [
+        "http://c2.example.invalid/gate"
+      ]
+    }
+  }
+}

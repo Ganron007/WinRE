@@ -1838,6 +1838,8 @@ def _behavior_context(ev: dict) -> dict:
 
 def build_audit_report(pack_root: Path) -> dict:
     audit = _load(pack_root / "audit.json") or {}
+    from winre.evidence import read_verdict_contract
+    vc = read_verdict_contract(audit)
     L = [f"# WinRE Audit Report — {sha_of(pack_root)[:16]}…", "",
          f"Generated: {_utc()}", "",
          f"- truly_green: **{audit.get('truly_green')}**",
@@ -1847,6 +1849,8 @@ def build_audit_report(pack_root: Path) -> dict:
          f"- failed tools: {audit.get('failed_tools') or 'none'}",
          f"- unmet expectations: "
          f"{', '.join(audit.get('unmet_expectations') or []) or 'none'}",
+         f"- composite verdict: {vc['composite_verdict']} | mode verdict: {vc['mode_verdict']} "
+         f"(source: {vc['source']})",
          f"- deep verdict: {audit.get('deep_verdict')} "
          f"(source: {audit.get('deep_verdict_source')})",
          f"- llm roles: {json.dumps(audit.get('llm_roles'))}",

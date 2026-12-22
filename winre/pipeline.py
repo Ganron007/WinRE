@@ -835,79 +835,127 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
         }, indent=2) + "\n", encoding="utf-8")
         return {"sha": sha, "results": results, "aborted": True}
 
-    # ---- STATIC phase (default, clean) ----
-    intake = _intake(sample, pack)
-    results["intake"] = intake
+    # ---- Canonical stage execution via winre.stage_core (DUAL-ORCH) ----
+    from .stage_core import STAGE_ORDER, record_stage_trace, run_stage_sequence
+    state: dict = {"quick": None, "deep": None, "dynamic": None, "audit": None, "dyn_exc": None}
 
-    quick = _quick(sample, pack)
-    results["quick"] = quick
+    def _st_intake() -> dict:
+        intake = _intake(sample, pack)
+        results["intake"] = intake
+        return {"ok": True, "summary": str(intake.get("sha256") or "")[:12]}
 
-    deep = _deep(sample, pack, quick, dry_llm=dry_llm, mode=mode,
-                 enable_agentic_dbg=enable_agentic_dbg)
-    results["deep"] = deep
+    def _st_quick() -> dict:
+        quick = _quick(sample, pack)
+        state["quick"] = quick
+        results["quick"] = quick
+        return {"ok": bool(quick.get("ok", True)) if isinstance(quick, dict) else True}
 
-    yara = _yara(pack, quick, None)
-    results["yara"] = yara
+    def _st_deep() -> dict:
+        deep = _deep(sample, pack, state["quick"], dry_llm=dry_llm, mode=mode,
+                     enable_agentic_dbg=enable_agentic_dbg)
+        state["deep"] = deep
+        results["deep"] = deep
+        return {"ok": bool(deep.get("ok", True)) if isinstance(deep, dict) else True}
 
-    # ---- DYNAMIC phase (segregated, opt-in, LAST) ----
-    dynamic = None
-    if not enable_dynamic:
-        from .evidence import mark_dynamic_not_requested
-        mark_dynamic_not_requested(pack)
-    if enable_dynamic:
+    def _st_dynamic() -> dict:
+        if not enable_dynamic:
+            from .evidence import mark_dynamic_not_requested
+            mark_dynamic_not_requested(pack)
+            return {"ok": True, "skipped": True, "summary": "dynamic not requested"}
         # local pipeline strictly refuses dynamic execution (requires remote driver)
-        raise RuntimeError(
+        exc = RuntimeError(
             "local pipeline refuses dynamic execution: dynamic detonation requires "
             "--driver remote (FlareVM guest via SSH)")
+        state["dyn_exc"] = exc
+        return {"ok": False, "error": str(exc)}
 
-    # Finalize the current mode's findings before any report or export reads
-    # them. The pending candidate is trusted only for this in-process run;
-    # other modes must pass persisted run/audit identity checks in compose.
-    findings_record = _build_findings(
-        pack_mode, pack.root, sha=sha, evidence_dir=pack.stages["dynamic"],
-        run_id=run_id)
-    results["findings"] = findings_record
-    if pack_mode == "dynamic":
-        dynamic_stage = pack.read("dynamic", "STAGE.json") or {}
-        dynamic_stage["findings"] = findings_record
-        dynamic_stage["verdict"] = (findings_record.get("verdict") or {}).get("level")
-        pack.write("dynamic", "STAGE.json", dynamic_stage)
-    from .compose import compose_for_sample
-    composite = compose_for_sample(sha, LOGS_DIR,
-                                  pending={pack_mode: findings_record})
-    composite["run_id"] = run_id
-    (pack.root / "composite.json").write_text(
-        json.dumps(composite, indent=2, default=str) + "\n", encoding="utf-8")
-    results["composite"] = composite
+    def _st_yara() -> dict:
+        yara = _yara(pack, state["quick"], None)
+        results["yara"] = yara
+        return {"ok": bool(yara.get("ok", True)) if isinstance(yara, dict) else True}
 
-    report = _report(pack, sha, quick, dynamic, deep, composition=composite)
-    results["report"] = report
+    def _st_report() -> dict:
+        # Finalize the current mode's findings before any report or export reads
+        # them. The pending candidate is trusted only for this in-process run;
+        # other modes must pass persisted run/audit identity checks in compose.
+        findings_record = _build_findings(
+            pack_mode, pack.root, sha=sha, evidence_dir=pack.stages["dynamic"],
+            run_id=run_id)
+        results["findings"] = findings_record
+        if pack_mode == "dynamic":
+            dynamic_stage = pack.read("dynamic", "STAGE.json") or {}
+            dynamic_stage["findings"] = findings_record
+            dynamic_stage["verdict"] = (findings_record.get("verdict") or {}).get("level")
+            pack.write("dynamic", "STAGE.json", dynamic_stage)
+        from .compose import compose_for_sample
+        composite = compose_for_sample(sha, LOGS_DIR,
+                                      pending={pack_mode: findings_record})
+        composite["run_id"] = run_id
+        (pack.root / "composite.json").write_text(
+            json.dumps(composite, indent=2, default=str) + "\n", encoding="utf-8")
+        results["composite"] = composite
 
-    # Per-stage manifests must exist before audit consumes collector coverage.
+        report = _report(pack, sha, state["quick"], state["dynamic"], state["deep"],
+                         composition=composite)
+        results["report"] = report
+
+        # Per-stage manifests must exist before audit consumes collector coverage.
+        try:
+            from .manifest import write_pack_manifests
+            results["artifact_manifests"] = write_pack_manifests(
+                pack.root, run_id=run_id, sha256=sha, mode=pack_mode,
+                dynamic_requested=enable_dynamic)
+        except Exception as e:
+            results["artifact_manifests"] = {
+                "ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+        # Render and source-review the first report draft before the final audit.
+        # The audit consumes report/claim-review.json, so publishing after audit
+        # would leave the most important prose-quality gate outside truly_green.
+        try:
+            from .reporting import generate_all
+            results["reporting"] = generate_all(
+                pack.root, review_claims=not dry_llm)
+        except Exception as e:
+            results["reporting"] = {"error": str(e)[:200]}
+        return {"ok": True, "summary": "findings+report+manifests"}
+
+    def _st_audit() -> dict:
+        # Final audit includes source-bound claim support for the exact report above.
+        audit_res = audit_mod.audit(pack.root, require_dynamic=enable_dynamic)
+        (pack.root / "audit.json").write_text(
+            json.dumps(audit_res, indent=2) + "\n", encoding="utf-8")
+        results["audit"] = audit_res
+        state["audit"] = audit_res
+        return {"ok": bool(audit_res.get("truly_green", True)),
+                "summary": f"truly_green={audit_res.get('truly_green')}"}
+
+    _stage_trace: list[dict] = []
+    _stage_order = STAGE_ORDER
+    run_stage_sequence(
+        {
+            "intake": _st_intake,
+            "quick": _st_quick,
+            "deep": _st_deep,
+            "dynamic": _st_dynamic,
+            "yara": _st_yara,
+            "report": _st_report,
+            "audit": _st_audit,
+        },
+        order=_stage_order,
+        trace=_stage_trace,
+        stop_on_error=False,
+    )
+    if state["dyn_exc"] is not None:
+        raise state["dyn_exc"]
+    dynamic = state["dynamic"]
+    findings_record = results.get("findings") or {}
+    composite = results.get("composite") or {}
+    audit_res = state["audit"] or {}
     try:
-        from .manifest import write_pack_manifests
-        results["artifact_manifests"] = write_pack_manifests(
-            pack.root, run_id=run_id, sha256=sha, mode=pack_mode,
-            dynamic_requested=enable_dynamic)
-    except Exception as e:
-        results["artifact_manifests"] = {
-            "ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
-
-    # Render and source-review the first report draft before the final audit.
-    # The audit consumes report/claim-review.json, so publishing after audit
-    # would leave the most important prose-quality gate outside truly_green.
-    try:
-        from .reporting import generate_all
-        results["reporting"] = generate_all(
-            pack.root, review_claims=not dry_llm)
-    except Exception as e:
-        results["reporting"] = {"error": str(e)[:200]}
-
-    # Final audit includes source-bound claim support for the exact report above.
-    audit_res = audit_mod.audit(pack.root, require_dynamic=enable_dynamic)
-    (pack.root / "audit.json").write_text(
-        json.dumps(audit_res, indent=2) + "\n", encoding="utf-8")
-    results["audit"] = audit_res
+        record_stage_trace(pack.root, _stage_trace, run_id=run_id, mode=pack_mode, driver="local")
+    except Exception:
+        pass
     try:
         from .reporting import build_audit_report, build_evidence_bundle
         results["reporting"]["audit_report"] = build_audit_report(pack.root)
@@ -1024,7 +1072,7 @@ def _winre_version() -> str:
             from winre import __version__
             return __version__
         except ImportError:
-            return "1.0.0"
+            return "1.1.0"
 
 
 def main() -> int:

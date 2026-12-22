@@ -2163,44 +2163,62 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
     })
     results["staging"] = staging
 
-    # intake (local — we have the file)
-    from .pipeline import _intake
-    results["intake"] = _intake(sample, pack)
+    # ---- Canonical stage execution via winre.stage_core (DUAL-ORCH) ----
+    from .pipeline import _intake, _report
+    from .stage_core import STAGE_ORDER, record_stage_trace, run_stage_sequence
+    _state: dict = {"abort": None, "audit": None}
 
-    # ---- STATIC phase (quick + deep over SSH/HTTP) ----
-    results["quick"] = remote_quick(sample.name, pack, cfg,
-                                    remote_sample=remote_sample)
-    if (not results["quick"].get("ok")
-            and "staging identity:" in str(results["quick"].get("error") or "")):
-        aborted = _remote_staging_abort(
-            pack, sha, run_id, str(results["quick"].get("error")), remote_path)
-        aborted["results"].update(results)
-        aborted["results"]["staging"] = {
-            **staging, "ok": False,
-            "error": results["quick"].get("error"),
-        }
-        return aborted
-    results["deep"] = remote_deep(sample.name, pack, cfg, dry_llm, sha=sha,
-                                  dynamic=enable_agentic_dbg, mode=mode,
-                                  remote_sample=remote_sample,
-                                  local_sample_path=sample.resolve(),
-                                  run_id=run_id)
-    if (not results["deep"].get("ok")
-            and "staging identity:" in str(results["deep"].get("error") or "")):
-        aborted = _remote_staging_abort(
-            pack, sha, run_id, str(results["deep"].get("error")), remote_path)
-        aborted["results"].update(results)
-        aborted["results"]["staging"] = {
-            **staging, "ok": False,
-            "error": results["deep"].get("error"),
-        }
-        return aborted
+    def _r_intake() -> dict:
+        intake = _intake(sample, pack)
+        results["intake"] = intake
+        return {"ok": True, "summary": str(intake.get("sha256") or "")[:12]}
 
-    # ---- DYNAMIC phase (segregated, opt-in, runs LAST after static) ----
-    if not enable_dynamic:
-        from .evidence import mark_dynamic_not_requested
-        mark_dynamic_not_requested(pack)
-    if enable_dynamic:
+    def _r_quick() -> dict:
+        results["quick"] = remote_quick(sample.name, pack, cfg,
+                                        remote_sample=remote_sample)
+        if (not results["quick"].get("ok")
+                and "staging identity:" in str(results["quick"].get("error") or "")):
+            aborted = _remote_staging_abort(
+                pack, sha, run_id, str(results["quick"].get("error")), remote_path)
+            aborted["results"].update(results)
+            aborted["results"]["staging"] = {
+                **staging, "ok": False,
+                "error": results["quick"].get("error"),
+            }
+            _state["abort"] = aborted
+            return {"ok": False, "error": str(results["quick"].get("error"))}
+        return {"ok": bool(results["quick"].get("ok", True)),
+                "error": results["quick"].get("error")}
+
+    def _r_deep() -> dict:
+        if _state["abort"] is not None:
+            return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
+        results["deep"] = remote_deep(sample.name, pack, cfg, dry_llm, sha=sha,
+                                      dynamic=enable_agentic_dbg, mode=mode,
+                                      remote_sample=remote_sample,
+                                      local_sample_path=sample.resolve(),
+                                      run_id=run_id)
+        if (not results["deep"].get("ok")
+                and "staging identity:" in str(results["deep"].get("error") or "")):
+            aborted = _remote_staging_abort(
+                pack, sha, run_id, str(results["deep"].get("error")), remote_path)
+            aborted["results"].update(results)
+            aborted["results"]["staging"] = {
+                **staging, "ok": False,
+                "error": results["deep"].get("error"),
+            }
+            _state["abort"] = aborted
+            return {"ok": False, "error": str(results["deep"].get("error"))}
+        return {"ok": bool(results["deep"].get("ok", True)),
+                "error": results["deep"].get("error")}
+
+    def _r_dynamic() -> dict:
+        if _state["abort"] is not None:
+            return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
+        if not enable_dynamic:
+            from .evidence import mark_dynamic_not_requested
+            mark_dynamic_not_requested(pack)
+            return {"ok": True, "skipped": True, "summary": "dynamic not requested"}
         results["dynamic"] = remote_dynamic(sample.name, sha, pack, cfg,
                                             max_seconds, enable_pesieve,
                                             adaptive=adaptive,
@@ -2212,71 +2230,109 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
                                             run_id=run_id,
                                             require_external_capture=require_external_capture,
                                             dll_entry=dll_entry)
+        return {"ok": bool(results["dynamic"].get("ok", True)),
+                "error": results["dynamic"].get("error")}
 
-    # yara (local, from evidence)
+    def _r_yara() -> dict:
+        if _state["abort"] is not None:
+            return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
+        try:
+            rep = yara_gen.generate_rules(pack.root, pack.stages["yara"])
+            # mirror the local path: an evidence-free rule is a fallback, so the
+            # audit can see it (the remote writer previously omitted it entirely,
+            # making `condition: false` rules invisible - code audit 2026-09-28)
+            pack.write("yara", "META.json", stage_result(
+                "yara", True, summary=f"rule={rep.get('rule_id')}",
+                rule_id=rep.get("rule_id"),
+                fallback=bool(rep.get("empty_rule")),
+                error="empty rule (no evidence)" if rep.get("empty_rule") else None))
+            results["yara"] = {"ok": True, "rule_id": rep.get("rule_id"),
+                               "empty_rule": rep.get("empty_rule")}
+            return {"ok": True, "summary": f"rule={rep.get('rule_id')}"}
+        except Exception as e:
+            results["yara"] = {"ok": False, "error": str(e)}
+            return {"ok": False, "error": str(e)}
+
+    def _r_report() -> dict:
+        if _state["abort"] is not None:
+            return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
+        # Findings are finalized after enrichment and before report/export.
+        results["findings"] = _findings.build(
+            pack_mode, pack.root, sha=sha,
+            evidence_dir=pack.stages["dynamic"], run_id=run_id,
+            run_meta=results.get("dynamic"))
+        if pack_mode == "dynamic":
+            dynamic_stage = pack.read("dynamic", "STAGE.json") or {}
+            dynamic_stage["findings"] = results["findings"]
+            dynamic_stage["verdict"] = (results["findings"].get("verdict") or {}).get("level")
+            pack.write("dynamic", "STAGE.json", dynamic_stage)
+        from .compose import compose_for_sample
+        results["composite"] = compose_for_sample(
+            sha, LOCAL_LOGS, pending={pack_mode: results["findings"]})
+        results["composite"]["run_id"] = run_id
+        (pack.root / "composite.json").write_text(
+            json.dumps(results["composite"], indent=2, default=str) + "\n",
+            encoding="utf-8")
+
+        # report + audit + RevAI-contract reporting chain (local)
+        results["report"] = _report(pack, sha, results["quick"],
+                                    results.get("dynamic"), results["deep"],
+                                    composition=results["composite"])
+
+        # Stage manifests feed the audit's requested-source coverage gate.
+        try:
+            from .manifest import write_pack_manifests
+            results["artifact_manifests"] = write_pack_manifests(
+                pack.root, run_id=run_id, sha256=sha, mode=pack_mode,
+                dynamic_requested=enable_dynamic)
+        except Exception as e:
+            results["artifact_manifests"] = {
+                "ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+        # Render and source-review the report before the final audit. Claim support
+        # is part of the quality gate, so the report cannot be generated only after
+        # the run has already been declared green.
+        try:
+            from .reporting import generate_all
+            results["reporting"] = generate_all(
+                pack.root, review_claims=not dry_llm)
+        except Exception as e:
+            results["reporting"] = {"error": str(e)[:200]}
+        return {"ok": True, "summary": "findings+report+manifests"}
+
+    def _r_audit() -> dict:
+        if _state["abort"] is not None:
+            return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
+        audit_res = audit_mod.audit(pack.root, require_dynamic=enable_dynamic)
+        (pack.root / "audit.json").write_text(
+            json.dumps(audit_res, indent=2) + "\n", encoding="utf-8")
+        results["audit"] = audit_res
+        _state["audit"] = audit_res
+        return {"ok": bool(audit_res.get("truly_green", True)),
+                "summary": f"truly_green={audit_res.get('truly_green')}"}
+
+    _stage_trace: list[dict] = []
+    run_stage_sequence(
+        {
+            "intake": _r_intake,
+            "quick": _r_quick,
+            "deep": _r_deep,
+            "dynamic": _r_dynamic,
+            "yara": _r_yara,
+            "report": _r_report,
+            "audit": _r_audit,
+        },
+        order=STAGE_ORDER,
+        trace=_stage_trace,
+        stop_on_error=False,
+    )
+    if _state["abort"] is not None:
+        return _state["abort"]
+    audit_res = _state["audit"] or {}
     try:
-        rep = yara_gen.generate_rules(pack.root, pack.stages["yara"])
-        # mirror the local path: an evidence-free rule is a fallback, so the
-        # audit can see it (the remote writer previously omitted it entirely,
-        # making `condition: false` rules invisible - code audit 2026-09-28)
-        pack.write("yara", "META.json", stage_result(
-            "yara", True, summary=f"rule={rep.get('rule_id')}",
-            rule_id=rep.get("rule_id"),
-            fallback=bool(rep.get("empty_rule")),
-            error="empty rule (no evidence)" if rep.get("empty_rule") else None))
-        results["yara"] = {"ok": True, "rule_id": rep.get("rule_id"),
-                           "empty_rule": rep.get("empty_rule")}
-    except Exception as e:
-        results["yara"] = {"ok": False, "error": str(e)}
-
-    # Findings are finalized after enrichment and before report/export.
-    results["findings"] = _findings.build(
-        pack_mode, pack.root, sha=sha,
-        evidence_dir=pack.stages["dynamic"], run_id=run_id,
-        run_meta=results.get("dynamic"))
-    if pack_mode == "dynamic":
-        dynamic_stage = pack.read("dynamic", "STAGE.json") or {}
-        dynamic_stage["findings"] = results["findings"]
-        dynamic_stage["verdict"] = (results["findings"].get("verdict") or {}).get("level")
-        pack.write("dynamic", "STAGE.json", dynamic_stage)
-    from .compose import compose_for_sample
-    results["composite"] = compose_for_sample(
-        sha, LOCAL_LOGS, pending={pack_mode: results["findings"]})
-    results["composite"]["run_id"] = run_id
-    (pack.root / "composite.json").write_text(
-        json.dumps(results["composite"], indent=2, default=str) + "\n",
-        encoding="utf-8")
-
-    # report + audit + RevAI-contract reporting chain (local)
-    from .pipeline import _report
-    results["report"] = _report(pack, sha, results["quick"],
-                                results.get("dynamic"), results["deep"],
-                                composition=results["composite"])
-
-    # Stage manifests feed the audit's requested-source coverage gate.
-    try:
-        from .manifest import write_pack_manifests
-        results["artifact_manifests"] = write_pack_manifests(
-            pack.root, run_id=run_id, sha256=sha, mode=pack_mode,
-            dynamic_requested=enable_dynamic)
-    except Exception as e:
-        results["artifact_manifests"] = {
-            "ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
-
-    # Render and source-review the report before the final audit. Claim support
-    # is part of the quality gate, so the report cannot be generated only after
-    # the run has already been declared green.
-    try:
-        from .reporting import generate_all
-        results["reporting"] = generate_all(
-            pack.root, review_claims=not dry_llm)
-    except Exception as e:
-        results["reporting"] = {"error": str(e)[:200]}
-
-    audit_res = audit_mod.audit(pack.root, require_dynamic=enable_dynamic)
-    (pack.root / "audit.json").write_text(
-        json.dumps(audit_res, indent=2) + "\n", encoding="utf-8")
-    results["audit"] = audit_res
+        record_stage_trace(pack.root, _stage_trace, run_id=run_id, mode=pack_mode, driver="remote")
+    except Exception:
+        pass
     try:
         from .reporting import build_audit_report, build_evidence_bundle
         results["reporting"]["audit_report"] = build_audit_report(pack.root)
@@ -2432,7 +2488,7 @@ def _winre_version() -> str:
             from winre import __version__
             return __version__
         except ImportError:
-            return "1.0.0"
+            return "1.1.0"
 
 
 def main() -> int:

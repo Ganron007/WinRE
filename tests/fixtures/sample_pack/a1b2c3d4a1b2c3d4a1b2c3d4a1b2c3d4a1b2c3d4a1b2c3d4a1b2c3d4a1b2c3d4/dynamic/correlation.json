@@ -1,0 +1,91 @@
+{
+  "schema": "winre-correlation/v1",
+  "run_id": "fixture-run-v110",
+  "status": "partial",
+  "coverage": {
+    "adequate_for_negative_claim": false,
+    "frida": "partial",
+    "network": "not_requested",
+    "process_lifecycle": "complete"
+  },
+  "hypotheses": [],
+  "observations": [
+    {
+      "id": "obs-a7e3e1e35451",
+      "kind": "path",
+      "value": "C:\\drop\\cfg.dat",
+      "normalized": "c:\\drop\\cfg.dat",
+      "source_ref": "dynamic/frida_summary.json#$.file_events[0]",
+      "event_ref": null,
+      "scope": "sample-process-api-observation",
+      "attribution": "sample-process API only; caller/control-flow unresolved",
+      "successful_writes": 1
+    }
+  ],
+  "relationships": [
+    {
+      "id": "rel-07eef87847d0",
+      "status": "observed_not_predicted",
+      "hypothesis_id": null,
+      "hypothesis_refs": [],
+      "observation_ids": [
+        "obs-a7e3e1e35451"
+      ],
+      "observation_refs": [
+        "dynamic/frida_summary.json#$.file_events[0]"
+      ],
+      "reason": "dynamic sample-process API indicator has no exact static counterpart"
+    }
+  ],
+  "counts": {
+    "confirmed": 0,
+    "predicted_not_observed": 0,
+    "observed_not_predicted": 1,
+    "unverifiable": 0
+  },
+  "limitations": [
+    "network capture coverage is incomplete or not current-run validated",
+    "Frida primary artifact coverage is incomplete"
+  ],
+  "verdict_contract": {
+    "schema": "winre-verdict-contract/v1",
+    "composite_verdict": "malicious",
+    "mode_verdict": "malicious",
+    "selected_verdict": "malicious",
+    "deciding_mode": "dynamic",
+    "confidence": "medium",
+    "source": "llm_judge",
+    "conflicts": []
+  },
+  "revai_leads": {
+    "schema": "winre-revai-leads/v1",
+    "run_id": "fixture-run-v110",
+    "sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+    "unpacked_dumps": [
+      {
+        "path": "dynamic/memory/unpacked_oep.bin",
+        "sha256": "014b8ce9fed0aaf124de966f635da95bf7025bee91d1a1c12d6ff5854eba3307",
+        "va": "0x401200",
+        "source_tool": "unpack_artifact"
+      }
+    ],
+    "frida_decoded_strings": [
+      "C:\\drop\\cfg.dat",
+      "http://c2.example.invalid/gate"
+    ],
+    "c2_endpoints": [
+      "198.51.100.7:443"
+    ],
+    "runtime_apis": [
+      "CreateFileW",
+      "connect"
+    ],
+    "dropped_files": [
+      "C:\\drop\\cfg.dat"
+    ],
+    "attributed_writes": [
+      "C:\\drop\\cfg.dat"
+    ]
+  },
+  "policy": "candidate links only; this artifact never changes the verdict"
+}

@@ -519,7 +519,7 @@ if __name__ == "__main__":
         try:
             from winre import __version__ as _VER
         except ImportError:
-            _VER = "1.0.0"
+            _VER = "1.1.0"
     ap = argparse.ArgumentParser(description="WinRE snapshot gate")
     ap.add_argument("--version", action="version", version=f"%(prog)s {_VER}")
     ap.add_argument("cmd", choices=["status", "attest", "marker-create", "plan"])

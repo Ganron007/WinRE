@@ -1,0 +1,61 @@
+{
+  "schema": "winre-stage-core/v1",
+  "driver": "fixture",
+  "mode": "agentic",
+  "run_id": "fixture-run-v110",
+  "canonical_order": [
+    "intake",
+    "quick",
+    "deep",
+    "dynamic",
+    "yara",
+    "report",
+    "audit"
+  ],
+  "stages": [
+    {
+      "stage": "intake",
+      "ok": true,
+      "elapsed_s": 0.4,
+      "skipped": false
+    },
+    {
+      "stage": "quick",
+      "ok": true,
+      "elapsed_s": 2.1,
+      "skipped": false
+    },
+    {
+      "stage": "deep",
+      "ok": true,
+      "elapsed_s": 5.5,
+      "skipped": false
+    },
+    {
+      "stage": "dynamic",
+      "ok": true,
+      "elapsed_s": 0.0,
+      "skipped": true
+    },
+    {
+      "stage": "yara",
+      "ok": true,
+      "elapsed_s": 0.5,
+      "skipped": false
+    },
+    {
+      "stage": "report",
+      "ok": true,
+      "elapsed_s": 1.8,
+      "skipped": false
+    },
+    {
+      "stage": "audit",
+      "ok": true,
+      "elapsed_s": 0.3,
+      "skipped": false
+    }
+  ],
+  "total_elapsed_s": 10.6,
+  "ok": true
+}

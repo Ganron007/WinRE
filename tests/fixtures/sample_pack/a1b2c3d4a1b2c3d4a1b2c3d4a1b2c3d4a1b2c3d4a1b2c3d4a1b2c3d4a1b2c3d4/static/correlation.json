@@ -1,0 +1,11 @@
+{
+  "schema": "winre-correlation/v1",
+  "run_id": "fixture-run-v110",
+  "status": "not_requested",
+  "hypotheses": [],
+  "observations": [],
+  "relationships": [],
+  "limitations": [
+    "not requested"
+  ]
+}

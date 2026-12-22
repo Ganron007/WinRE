@@ -1,0 +1,560 @@
+{
+  "schema": "winre-artifact-manifest/v1",
+  "run_id": "fixture-run-v110",
+  "sample_sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+  "mode": "dynamic",
+  "generated_at": "2026-12-21T20:11:02Z",
+  "stage_dir": "tests\\fixtures\\sample_pack\\a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4\\dynamic\\dynamic",
+  "artifact_count": 6,
+  "sources": [
+    "frida",
+    "memory",
+    "network_enrichment",
+    "procmon"
+  ],
+  "coverage": {
+    "frida": {
+      "requested": true,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "present": [
+        "dynamic/frida_summary.json",
+        "dynamic/frida_trace.jsonl"
+      ],
+      "status": "partial",
+      "reason": "artifact exists but collector completion is unverified",
+      "validation": {
+        "status": "valid",
+        "kind": "jsonl",
+        "records": 3
+      }
+    },
+    "procmon": {
+      "requested": true,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "present": [
+        "dynamic/procmon.csv",
+        "dynamic/procmon_summary.json"
+      ],
+      "status": "partial",
+      "reason": "artifact exists but collector completion is unverified",
+      "validation": {
+        "status": "valid",
+        "kind": "csv",
+        "columns": 7
+      }
+    },
+    "debug_monitor": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "debug monitor terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "debug monitor terminal record absent"
+    },
+    "memory": {
+      "requested": true,
+      "required": false,
+      "collector_status": "not_applicable",
+      "collector_reason": "no sample process to harvest",
+      "present": [
+        "dynamic/memory/unpacked_oep.bin"
+      ],
+      "status": "not_applicable",
+      "reason": "no sample process to harvest"
+    },
+    "network": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "present": [],
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "network_enrichment": {
+      "requested": true,
+      "required": false,
+      "collector_status": "completed",
+      "collector_reason": "pcap enrichment completed",
+      "present": [
+        "dynamic/network_intel.json"
+      ],
+      "status": "complete",
+      "reason": "pcap enrichment completed",
+      "validation": {
+        "status": "not_checked",
+        "reason": "no format validator"
+      }
+    },
+    "windbg": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "host-side WinDbg terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "host-side WinDbg terminal record absent"
+    },
+    "process_snapshot": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "present": [],
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "malcat": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "present": [],
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "job": {
+      "requested": false,
+      "required": false,
+      "collector_status": "failed",
+      "collector_reason": "job META not ok",
+      "present": [],
+      "status": "not_requested",
+      "reason": "job META not ok"
+    },
+    "pe_sieve": {
+      "requested": false,
+      "required": false,
+      "collector_status": "not_requested",
+      "collector_reason": "pe-sieve not enabled",
+      "present": [],
+      "status": "not_requested",
+      "reason": "pe-sieve not enabled"
+    },
+    "hollows_hunter": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "present": [],
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "external_capture": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "external capture terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "external capture terminal record absent"
+    },
+    "x64dbg": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "present": [],
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "quick_analysis": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "quick terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "quick terminal record absent"
+    },
+    "deep_analysis": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "deep terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "deep terminal record absent"
+    },
+    "yara": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "yara terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "yara terminal record absent"
+    },
+    "report": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "report terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "report terminal record absent"
+    },
+    "intake": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "intake terminal record absent",
+      "present": [],
+      "status": "not_requested",
+      "reason": "intake terminal record absent"
+    },
+    "composition": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "composite.json absent or unreadable",
+      "present": [],
+      "status": "not_requested",
+      "reason": "composite.json absent or unreadable"
+    },
+    "audit": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "audit.json absent or unreadable",
+      "present": [],
+      "status": "not_requested",
+      "reason": "audit.json absent or unreadable"
+    },
+    "pipeline": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "execution_plan.json absent or unreadable",
+      "present": [],
+      "status": "not_requested",
+      "reason": "execution_plan.json absent or unreadable"
+    }
+  },
+  "coverage_gaps": 3,
+  "collector_status": {
+    "frida": {
+      "requested": true,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "status": "partial",
+      "reason": "artifact exists but collector completion is unverified"
+    },
+    "procmon": {
+      "requested": true,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "status": "partial",
+      "reason": "artifact exists but collector completion is unverified"
+    },
+    "debug_monitor": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "debug monitor terminal record absent",
+      "status": "not_requested",
+      "reason": "debug monitor terminal record absent"
+    },
+    "memory": {
+      "requested": true,
+      "required": false,
+      "collector_status": "not_applicable",
+      "collector_reason": "no sample process to harvest",
+      "status": "not_applicable",
+      "reason": "no sample process to harvest"
+    },
+    "network": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "network_enrichment": {
+      "requested": true,
+      "required": false,
+      "collector_status": "completed",
+      "collector_reason": "pcap enrichment completed",
+      "status": "complete",
+      "reason": "pcap enrichment completed"
+    },
+    "windbg": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "host-side WinDbg terminal record absent",
+      "status": "not_requested",
+      "reason": "host-side WinDbg terminal record absent"
+    },
+    "process_snapshot": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "malcat": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "job": {
+      "requested": false,
+      "required": false,
+      "collector_status": "failed",
+      "collector_reason": "job META not ok",
+      "status": "not_requested",
+      "reason": "job META not ok"
+    },
+    "pe_sieve": {
+      "requested": false,
+      "required": false,
+      "collector_status": "not_requested",
+      "collector_reason": "pe-sieve not enabled",
+      "status": "not_requested",
+      "reason": "pe-sieve not enabled"
+    },
+    "hollows_hunter": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "external_capture": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "external capture terminal record absent",
+      "status": "not_requested",
+      "reason": "external capture terminal record absent"
+    },
+    "x64dbg": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "collector terminal status not recorded",
+      "status": "not_requested",
+      "reason": "collector terminal status not recorded"
+    },
+    "quick_analysis": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "quick terminal record absent",
+      "status": "not_requested",
+      "reason": "quick terminal record absent"
+    },
+    "deep_analysis": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "deep terminal record absent",
+      "status": "not_requested",
+      "reason": "deep terminal record absent"
+    },
+    "yara": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "yara terminal record absent",
+      "status": "not_requested",
+      "reason": "yara terminal record absent"
+    },
+    "report": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "report terminal record absent",
+      "status": "not_requested",
+      "reason": "report terminal record absent"
+    },
+    "intake": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "intake terminal record absent",
+      "status": "not_requested",
+      "reason": "intake terminal record absent"
+    },
+    "composition": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "composite.json absent or unreadable",
+      "status": "not_requested",
+      "reason": "composite.json absent or unreadable"
+    },
+    "audit": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "audit.json absent or unreadable",
+      "status": "not_requested",
+      "reason": "audit.json absent or unreadable"
+    },
+    "pipeline": {
+      "requested": false,
+      "required": false,
+      "collector_status": "unknown",
+      "collector_reason": "execution_plan.json absent or unreadable",
+      "status": "not_requested",
+      "reason": "execution_plan.json absent or unreadable"
+    }
+  },
+  "artifacts": [
+    {
+      "id": "frida-001-frida-summary-json",
+      "path": "frida_summary.json",
+      "sha256": "0aefca0fe0f60cdf11edae70e410760318476109afe35b8bc6b34540dd52844f",
+      "hash_skipped_reason": null,
+      "size_bytes": 862,
+      "kind": "derived_summary",
+      "source_domain": "in_guest",
+      "source": "frida",
+      "producer": {
+        "name": "winre.summarize_dynamic",
+        "location": "in_guest",
+        "version": null,
+        "version_status": "not_recorded"
+      },
+      "run_id": "fixture-run-v110",
+      "collection_window": null,
+      "derived_from": [
+        "frida_trace.jsonl"
+      ],
+      "validation": null
+    },
+    {
+      "id": "frida-002-frida-trace-jsonl",
+      "path": "frida_trace.jsonl",
+      "sha256": "632a273948562dd76d9b67d0ca8103e029ba71d3f82e0a9cbf3b0801d54e4022",
+      "hash_skipped_reason": null,
+      "size_bytes": 393,
+      "kind": "raw_observation",
+      "source_domain": "in_guest",
+      "source": "frida",
+      "producer": {
+        "name": "Frida API tracer",
+        "location": "in_guest",
+        "version": null,
+        "version_status": "not_recorded"
+      },
+      "run_id": "fixture-run-v110",
+      "collection_window": null,
+      "derived_from": [],
+      "validation": {
+        "status": "valid",
+        "kind": "jsonl",
+        "records": 3
+      }
+    },
+    {
+      "id": "memory-001-unpacked-oep-bin",
+      "path": "memory/unpacked_oep.bin",
+      "sha256": "014b8ce9fed0aaf124de966f635da95bf7025bee91d1a1c12d6ff5854eba3307",
+      "hash_skipped_reason": null,
+      "size_bytes": 64,
+      "kind": "raw_observation",
+      "source_domain": "in_guest",
+      "source": "memory",
+      "producer": {
+        "name": "WinRE source:memory",
+        "location": "in_guest",
+        "version": null,
+        "version_status": "not_recorded"
+      },
+      "run_id": "fixture-run-v110",
+      "collection_window": null,
+      "derived_from": [],
+      "validation": {
+        "status": "valid",
+        "kind": "directory",
+        "file_count": 1
+      }
+    },
+    {
+      "id": "network_enrichment-001-network-intel-json",
+      "path": "network_intel.json",
+      "sha256": "2a56ea028e02931025ab129530f9cf687947f04151e5387505d123fe1aa5f57f",
+      "hash_skipped_reason": null,
+      "size_bytes": 97,
+      "kind": "derived_summary",
+      "source_domain": "derived",
+      "source": "network_enrichment",
+      "producer": {
+        "name": "winre.enrich_pcap_tshark",
+        "location": "control_plane_or_unrecorded",
+        "version": null,
+        "version_status": "not_recorded"
+      },
+      "run_id": "fixture-run-v110",
+      "collection_window": null,
+      "derived_from": [],
+      "validation": {
+        "status": "not_checked",
+        "reason": "no format validator"
+      }
+    },
+    {
+      "id": "procmon-001-procmon-csv",
+      "path": "procmon.csv",
+      "sha256": "93c3844136e75b4f2ddcf43d682d341310b9e49bf54318f23e4f23a36b25cd33",
+      "hash_skipped_reason": null,
+      "size_bytes": 142,
+      "kind": "raw_observation",
+      "source_domain": "in_guest",
+      "source": "procmon",
+      "producer": {
+        "name": "Sysinternals Procmon",
+        "location": "in_guest",
+        "version": null,
+        "version_status": "not_recorded"
+      },
+      "run_id": "fixture-run-v110",
+      "collection_window": null,
+      "derived_from": [],
+      "validation": {
+        "status": "valid",
+        "kind": "csv",
+        "columns": 7
+      }
+    },
+    {
+      "id": "procmon-002-procmon-summary-json",
+      "path": "procmon_summary.json",
+      "sha256": "b3ec133e8298e9212008cbb5f5aa0eca13357be16b4ae572882afac619e13586",
+      "hash_skipped_reason": null,
+      "size_bytes": 133,
+      "kind": "derived_summary",
+      "source_domain": "in_guest",
+      "source": "procmon",
+      "producer": {
+        "name": "winre.summarize_dynamic",
+        "location": "in_guest",
+        "version": null,
+        "version_status": "not_recorded"
+      },
+      "run_id": "fixture-run-v110",
+      "collection_window": null,
+      "derived_from": [
+        "procmon.csv"
+      ],
+      "validation": null
+    }
+  ],
+  "note": "Coverage describes COLLECTION, not trust: raw evidence is untrusted data in every domain. A source recorded as complete produced its primary output; it does not mean the sample behaved, or that the sample could not have tampered with the collector."
+}

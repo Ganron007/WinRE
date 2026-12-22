@@ -1,0 +1,13 @@
+{
+  "run_id": "fixture-run-v110",
+  "engine": "langgraph",
+  "source": "llm_judge",
+  "verdict": "malicious",
+  "agent": {
+    "source": "llm_judge",
+    "verdict": {
+      "verdict": "malicious"
+    }
+  },
+  "debug_run": {}
+}

@@ -1,0 +1,77 @@
+{
+  "truly_green": true,
+  "all_green": true,
+  "quality_green": true,
+  "run_id": "fixture-run-v110",
+  "selected_verdict": "malicious",
+  "static_verdict": "suspicious",
+  "deep_verdict": "malicious",
+  "deep_verdict_source": "llm_judge",
+  "checks": [
+    {
+      "stage": "intake",
+      "ran": true,
+      "error": null,
+      "fallback": false,
+      "tool_failures": [],
+      "summary": "fixture ok"
+    },
+    {
+      "stage": "quick",
+      "ran": true,
+      "error": null,
+      "fallback": false,
+      "tool_failures": [],
+      "summary": "fixture ok"
+    },
+    {
+      "stage": "deep",
+      "ran": true,
+      "error": null,
+      "fallback": false,
+      "tool_failures": [],
+      "summary": "fixture ok"
+    },
+    {
+      "stage": "dynamic",
+      "ran": false,
+      "error": null,
+      "fallback": false,
+      "tool_failures": [],
+      "summary": "fixture ok"
+    },
+    {
+      "stage": "yara",
+      "ran": true,
+      "error": null,
+      "fallback": false,
+      "tool_failures": [],
+      "summary": "fixture ok"
+    },
+    {
+      "stage": "report",
+      "ran": true,
+      "error": null,
+      "fallback": false,
+      "tool_failures": [],
+      "summary": "fixture ok"
+    }
+  ],
+  "report_claim_review": {
+    "ok": true,
+    "status": "complete",
+    "claims_total": 10,
+    "by_status": {
+      "supported": 10
+    }
+  },
+  "composite": {
+    "level": "malicious",
+    "confidence": "medium",
+    "deciding_mode": "dbg",
+    "basis": [
+      "capa:send data"
+    ],
+    "conflicts": []
+  }
+}

@@ -224,6 +224,8 @@ def revert() -> dict:
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser()
+    from winre import __version__ as _VER
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_VER}")
     ap.add_argument("action", choices=["check", "apply", "revert"])
     args = ap.parse_args()
     fn = {"check": check, "apply": apply, "revert": revert}[args.action]

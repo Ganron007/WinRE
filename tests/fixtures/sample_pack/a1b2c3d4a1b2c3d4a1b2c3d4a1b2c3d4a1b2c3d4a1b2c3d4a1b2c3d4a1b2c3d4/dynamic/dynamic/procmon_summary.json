@@ -1,0 +1,11 @@
+{
+  "status": "ok",
+  "rows_total": 1,
+  "total": 1,
+  "process_creates": [
+    [
+      "sample.exe",
+      1
+    ]
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "run_id": "fixture-run-v110",
+  "sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+  "frida_events": 2,
+  "unpack_artifact": {
+    "path": "dynamic/memory/unpacked_oep.bin",
+    "sha256": "014b8ce9fed0aaf124de966f635da95bf7025bee91d1a1c12d6ff5854eba3307",
+    "oep": "0x401200"
+  },
+  "x64dbg_oep": {
+    "dump_path": "dynamic/memory/unpacked_oep.bin",
+    "sha256": "014b8ce9fed0aaf124de966f635da95bf7025bee91d1a1c12d6ff5854eba3307",
+    "oep": "0x401200"
+  }
+}

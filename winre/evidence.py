@@ -39,6 +39,55 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def read_verdict_contract(source: Path | dict) -> dict:
+    """Single authoritative accessor separating composite vs mode verdict.
+
+    Accepts either an already-loaded `audit.json` dict or a pack root `Path`
+    containing `audit.json` (and optionally `composite.json`). Never conflates
+    a section's `mode_verdict` (`deep_verdict` / `dynamic_verdict`) with the
+    cross-mode `composite_verdict`.
+    """
+    audit: dict = {}
+    composite_file: dict = {}
+    if isinstance(source, dict):
+        audit = source
+    else:
+        root = Path(source)
+        for target_name, dest in (("audit.json", audit), ("composite.json", composite_file)):
+            p = root / target_name
+            if p.is_file():
+                try:
+                    loaded = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
+                    if isinstance(loaded, dict):
+                        dest.update(loaded)
+                except (OSError, json.JSONDecodeError):
+                    pass
+    comp = audit.get("composite") if isinstance(audit.get("composite"), dict) else composite_file
+    comp = comp if isinstance(comp, dict) else {}
+    composite_verdict = (
+        comp.get("level")
+        or audit.get("selected_verdict")
+        or audit.get("static_verdict")
+        or "unknown"
+    )
+    mode_verdict = (
+        audit.get("deep_verdict")
+        or audit.get("dynamic_verdict")
+        or audit.get("static_verdict")
+        or composite_verdict
+    )
+    return {
+        "schema": "winre-verdict-contract/v1",
+        "composite_verdict": str(composite_verdict),
+        "mode_verdict": str(mode_verdict),
+        "selected_verdict": str(audit.get("selected_verdict") or composite_verdict),
+        "deciding_mode": comp.get("deciding_mode"),
+        "confidence": comp.get("confidence") or "low",
+        "source": audit.get("deep_verdict_source") or comp.get("source") or "deterministic",
+        "conflicts": list(comp.get("conflicts") or audit.get("composition_conflicts") or []),
+    }
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:

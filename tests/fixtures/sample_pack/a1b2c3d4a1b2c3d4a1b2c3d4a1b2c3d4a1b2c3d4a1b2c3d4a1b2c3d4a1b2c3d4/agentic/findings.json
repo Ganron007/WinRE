@@ -1,0 +1,60 @@
+{
+  "schema": "winre-findings/v1",
+  "mode": "agentic",
+  "sha256": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+  "ok": true,
+  "verdict": {
+    "level": "malicious",
+    "confidence": "high",
+    "basis": [
+      "deep:malicious"
+    ],
+    "source": "deterministic"
+  },
+  "findings": {
+    "curated_yara_floor": {
+      "applied": false,
+      "level": null,
+      "rules": [],
+      "policy": "family-distinctive curated YARA cannot be cleared by dynamic evidence"
+    },
+    "capa": [],
+    "yara": [],
+    "entropy": {
+      "file_bits_per_byte": null,
+      "sections": []
+    },
+    "malcat_anomalies": [],
+    "diec": [],
+    "emulation": {
+      "api_calls": 0,
+      "ok": false
+    },
+    "deep_verdict": {
+      "verdict": "malicious",
+      "confidence": null,
+      "source": "llm_judge",
+      "engine": "langgraph"
+    }
+  },
+  "evidence_used": [
+    "quick.json",
+    "deep.json",
+    "deep.json verdict"
+  ],
+  "limitations": [
+    "capa returned no capabilities"
+  ],
+  "run_id": "fixture-run-v110",
+  "correlation": {
+    "schema": "winre-correlation/v1",
+    "run_id": "fixture-run-v110",
+    "status": "not_requested",
+    "hypotheses": [],
+    "observations": [],
+    "relationships": [],
+    "limitations": [
+      "not requested"
+    ]
+  }
+}

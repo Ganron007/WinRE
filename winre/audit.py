@@ -852,6 +852,10 @@ def audit(evidence: Path, *, stages: tuple[str, ...] = ("intake", "quick",
 
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+        from winre import __version__ as _VER
+        print(f"audit.py {_VER}")
+        sys.exit(0)
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print("usage: audit.py <evidence_dir>")
         sys.exit(0 if len(sys.argv) > 1 else 2)

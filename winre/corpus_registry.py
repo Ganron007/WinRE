@@ -528,6 +528,8 @@ def classify_family(registry_path: Path, sha: str, *, family: str,
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Inventory, stage, and track corpus files by SHA-256")
+    from winre import __version__ as _VER
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_VER}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     inv = sub.add_parser("inventory", help="hash files in an extracted corpus; never execute them")

@@ -1,0 +1,48 @@
+{
+  "status": "ok",
+  "calls": 2,
+  "returns": 1,
+  "top_apis": [
+    [
+      "connect",
+      1
+    ],
+    [
+      "CreateFileW",
+      1
+    ]
+  ],
+  "decoded_paths": [
+    "C:\\drop\\cfg.dat"
+  ],
+  "decoded_strings": [
+    "http://c2.example.invalid/gate"
+  ],
+  "sockaddrs": [
+    "198.51.100.7:443"
+  ],
+  "network_endpoint_count": 1,
+  "truncated": false,
+  "total_paths": 1,
+  "total_file_events": 1,
+  "dropped_events_count": 0,
+  "file_events": [
+    {
+      "path": "C:\\drop\\cfg.dat",
+      "write_succeeded": true,
+      "pid": 4242
+    }
+  ],
+  "file_effects": {
+    "C:\\drop\\cfg.dat": {
+      "successful_writes": 1,
+      "failed_calls": 0
+    }
+  },
+  "hook_coverage": {
+    "process_coverage_complete": true,
+    "unavailable": false,
+    "failures": [],
+    "call_limit_reached": false
+  }
+}
