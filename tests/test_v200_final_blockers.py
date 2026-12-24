@@ -300,6 +300,25 @@ def test_blocker3_frida_attach_does_not_retry_unexpected_errors():
     assert dev.killed == []
 
 
+def test_blocker5_job_launches_pesieve_before_resume_and_retries_fast_exit():
+    """s03.exe (8263fcdd) writes its payloads within ~0.1s and exits; pe-sieve
+    returned -1 with no report when started after Frida resumed the sample.
+    The job must poll the pid fast enough to scan the suspended process, not
+    let the monitor scan the same root pid concurrently, and retry once."""
+    job = (ROOT / "winre" / "flare_dynamic_job.ps1").read_text(encoding="utf-8")
+    # fast pid polling in the capture loop (was 500ms, which consumed the
+    # ~0.3-0.5s suspended window before Frida resumes the sample)
+    assert "Start-Sleep -Milliseconds 50\n  }" in job
+    assert "Start-Sleep -Milliseconds 500" not in job
+    # the suspended-process monitor skips the root sample pid (main block scans it)
+    assert "$SkipPid" in job
+    assert "`$isRoot = (`$SkipPid -ne \"\") -and (`$procId -eq [int]`$SkipPid)" in job
+    assert '"$SampleProcName", $PeSieveExe, $memDir, "$MaxSeconds", "$samplePid"' in job
+    # retry once when pe-sieve returns -1 while the pid is still alive
+    assert "pe-sieve retry after exit=-1 while pid={0} still alive" in job
+    assert "($peSieveRc -eq -1) -and (Get-Process -Id $peSievePid" in job
+
+
 def test_blocker4_t1055_removed_from_bare_virtualalloc_and_floss_falls_back(tmp_path):
     sig_map = {api: attacks for api, _label, attacks in fst._PE_IMPORT_SIGNALS}
     assert sig_map["VirtualAlloc"] == []

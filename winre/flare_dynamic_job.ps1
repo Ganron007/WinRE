@@ -266,7 +266,13 @@ try {
       Log ("sample pid={0}" -f $samplePid)
       break
     }
-    Start-Sleep -Milliseconds 500
+    # Poll fast: the tracer prints spawned_pid while the sample is still
+    # suspended, then attaches hooks and resumes ~0.3-0.5s later. A 500ms
+    # poll burned most of that window, so pe-sieve used to start only after
+    # resume - and a fast-exiting sample (s03.exe writes its payloads within
+    # ~0.1s and exits) made pe-sieve return -1 with no report. A 50ms poll
+    # lets pe-sieve scan the suspended process (verified: rc=1, JSON report).
+    Start-Sleep -Milliseconds 50
   }
   if (-not $samplePid) { Log "WARN: sample process not observed (fast exit?)" }
 
@@ -344,14 +350,19 @@ exit `$LASTEXITCODE
   $monitor = Join-Path $OutDir "_monitor_suspended.ps1"
   $jiggle = Join-Path $OutDir "_input_jiggle.ps1"
   @"
-param(`$SampleName, `$PeSieveExe, `$MemDir, `$MaxSeconds)
+param(`$SampleName, `$PeSieveExe, `$MemDir, `$MaxSeconds, `$SkipPid = "")
 `$deadline = (Get-Date).AddSeconds(`$MaxSeconds)
 `$seen = @{}
 while ((Get-Date) -lt `$deadline) {
   Get-Process -Name `$SampleName -ErrorAction SilentlyContinue | ForEach-Object {
-    if (-not `$seen.ContainsKey(`$_.Id)) {
-      `$seen[`$_.Id] = `$true
-      & `$PeSieveExe /pid `$_.Id /dir `$MemDir /quiet /minidmp /shellc A /dnet 4 /data 3 2>`$null | Out-Null
+    `$procId = `$_.Id
+    # The EnablePeSieve block already scans the ROOT sample pid (with /json
+    # report). Scanning the same pid twice at once made the main pe-sieve
+    # fail on fast-exiting samples; this monitor only needs NEW pids.
+    `$isRoot = (`$SkipPid -ne "") -and (`$procId -eq [int]`$SkipPid)
+    if ((-not `$isRoot) -and (-not `$seen.ContainsKey(`$procId))) {
+      `$seen[`$procId] = `$true
+      & `$PeSieveExe /pid `$procId /dir `$MemDir /quiet /minidmp /shellc A /dnet 4 /data 3 2>`$null | Out-Null
     }
   }
   Start-Sleep -Seconds 3
@@ -374,7 +385,7 @@ while ((Get-Date) -lt `$deadline) {
     New-Item -ItemType Directory -Force -Path $memDir | Out-Null
     $monProc = Start-Process powershell -ArgumentList @(
       "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $monitor,
-      "$SampleProcName", $PeSieveExe, $memDir, "$MaxSeconds"
+      "$SampleProcName", $PeSieveExe, $memDir, "$MaxSeconds", "$samplePid"
     ) -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
     Log ("suspended-process monitor started pid={0}" -f $monProc.Id)
   }
@@ -427,6 +438,20 @@ while ((Get-Date) -lt `$deadline) {
       # bounded wait: a hung pe-sieve must not stall the whole job
       if (-not ($psProc | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue)) { Stop-Process -Id $psProc.Id -Force -ErrorAction SilentlyContinue }
       $peSieveRc = $psProc.ExitCode
+      # A fast-exiting target can make pe-sieve return -1 (no report) in its
+      # first attempt even while the pid still exists; retry once immediately.
+      if (($peSieveRc -eq -1) -and (Get-Process -Id $peSievePid -ErrorAction SilentlyContinue)) {
+        Log ("pe-sieve retry after exit=-1 while pid={0} still alive" -f $peSievePid)
+        Start-Sleep -Milliseconds 100
+        $psProc2 = Start-Process -FilePath $PeSieveExe -ArgumentList @(
+          "/pid", "$peSievePid", "/dir", $memDir, "/quiet", "/json", "/jlvl", "1",
+          "/minidmp", "/refl", "/ofilter", "0", "/shellc", "A", "/data", "3", "/dnet", "4"
+        ) -PassThru -WindowStyle Hidden `
+          -RedirectStandardOutput $psLog `
+          -RedirectStandardError $psErr
+        if ($psProc2 -and -not ($psProc2 | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue)) { Stop-Process -Id $psProc2.Id -Force -ErrorAction SilentlyContinue }
+        if ($psProc2) { $peSieveRc = $psProc2.ExitCode }
+      }
       $peSieveRan = $true
       # When /json is active pe-sieve writes the report to STDOUT, so make
       # pe_sieve_report.json the real JSON artifact — and PROVE it parses.
