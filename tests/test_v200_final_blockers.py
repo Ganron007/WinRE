@@ -150,6 +150,38 @@ def test_blocker3_proven_write_into_program_files_is_a_drop_not_a_system_load(tm
     assert "deep:malicious (preserved from deep analysis)" in res2["verdict"]["basis"]
 
 
+def test_blocker3_implanted_pe_raises_dynamic_verdict_to_malicious(tmp_path):
+    """A non-Frida PE loaded in the sample process (pe-sieve implanted_pe) is
+    code execution, not file-write-only evidence capped at suspicious."""
+    root = tmp_path / "pack"
+    dyn = root / "dynamic"
+    mem = dyn / "memory" / "process_4242"
+    mem.mkdir(parents=True)
+    drop = r"C:\Program Files\Common Files\System\symsrv.dll"
+    (dyn / "META.job.json").write_text(json.dumps({"detonation_ran": True, "sample_pid": 4242}), encoding="utf-8")
+    (dyn / "STAGE.json").write_text(json.dumps({"ok": True, "detonation_ran": True, "sample_pid": 4242}), encoding="utf-8")
+    (dyn / "frida_summary.json").write_text(json.dumps({
+        "decoded_paths": [drop],
+        "file_effects": {drop: {
+            "path": drop, "write_attempts": 2, "successful_writes": 2,
+            "bytes_written": 138674, "created_or_truncated": 2,
+            "apis": ["CreateFileW", "WriteFile"], "event_refs": ["4242:1:2"],
+        }},
+    }), encoding="utf-8")
+    (mem / "scan_report.json").write_text(json.dumps({
+        "pid": 4242,
+        "scanned": {"modified": {
+            "total": 17, "patched": 8, "iat_hooked": 0,
+            "implanted_pe": 1, "implanted_shc": 7,
+        }},
+    }), encoding="utf-8")
+    res = dyn_mod.dynamic_findings(root, sha="h" * 64)
+    assert [d["path"] for d in res["findings"]["drops"]] == [drop]
+    assert res["findings"]["memory"]["pe_sieve_findings"]["implanted_pe"] == 1
+    assert res["verdict"]["level"] == "malicious"
+    assert "pe-sieve:implanted_pe=1" in res["verdict"]["basis"]
+
+
 def test_blocker2_yara_and_revai_leads_drop_microsoft_os_hosts(tmp_path):
     assert yara_gen._is_background_host("mobile.events.data.microsoft.com") is True
     assert yara_gen._is_background_host("fe3cr.delivery.mp.microsoft.com") is True

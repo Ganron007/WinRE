@@ -682,6 +682,14 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         "triage": _triage_dumps(dyn_dir, dumps),
         **({"pe_sieve_findings": pe_sieve_findings} if pe_sieve_findings is not None else {}),
     }
+    # A PE that pe-sieve found loaded in the sample process without a backing
+    # file (implanted_pe) is in-memory code execution, not a mere file write.
+    # Frida's own agent is a normally loaded module and is NOT counted as
+    # implanted_pe (verified on the benign control: frida_present=True,
+    # implanted_pe=0). Keep this separate from the file-write-only cap.
+    implanted_pe_total = int((pe_sieve_findings or {}).get("implanted_pe") or 0)
+    if implanted_pe_total > 0:
+        basis.append(f"pe-sieve:implanted_pe={implanted_pe_total}")
     if not dumps:
         if transfer_incomplete:
             limitations.append(
@@ -761,6 +769,8 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         level, conf = MALICIOUS, "high"
     elif net["c2"]:
         level, conf = MALICIOUS, "medium"
+    elif implanted_pe_total > 0:
+        level, conf = MALICIOUS, "high"
     elif drops:
         level, conf = SUSPICIOUS, "medium"
     elif findings["injection"]:
