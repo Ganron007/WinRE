@@ -255,7 +255,10 @@ try {
         if ($se -match "(?m)^spawned_pid=(\d+)") { $samplePid = [int]$Matches[1] }
       }
     }
-    if (-not $samplePid) {
+    if (-not $samplePid -and $fridaProc.HasExited) {
+      # Name-based fallback only once the tracer has exited: while it is
+      # still retrying its own spawn+attach, a suspended attempt process
+      # named after the sample must not be mistaken for the attached pid.
       $sp = Get-Process -Name $SampleProcName -ErrorAction SilentlyContinue | Select-Object -First 1
       if ($sp) { $samplePid = $sp.Id }
     }

@@ -369,6 +369,50 @@ def gate_for(api, kinds, apis, args=None, path=None, *, sample_path=None):
     return None
 
 
+_ATTACH_RETRYABLE = ("ProcessNotRespondingError", "TransportError",
+                      "ProcessNotFoundError")
+
+
+def _spawn_with_attach(device, argv, *, attempts: int = 3,
+                        sleep=time.sleep):
+    """Spawn argv and attach Frida, retrying the WHOLE spawn+attach on a race.
+
+    Frida's Windows injector intermittently raises ProcessNotRespondingError
+    ("either refused to load frida-agent, or terminated during injection") on
+    a freshly spawned suspended process, and the process is usually already
+    gone by the time a second attach is attempted - re-attaching to the same
+    pid can never recover. Instead kill any survivor, spawn a fresh suspended
+    process and try again.
+
+    `spawned_pid=` is printed ONLY after the attach succeeded: the dynamic job
+    waits for that line before launching procdump/pe-sieve against the live
+    sample, so it must never point at a discarded attempt.
+    """
+    last_exc: Exception | None = None
+    total = max(1, int(attempts))
+    for attempt in range(1, total + 1):
+        pid = device.spawn(argv)
+        try:
+            session = device.attach(pid)
+        except Exception as exc:
+            if type(exc).__name__ not in _ATTACH_RETRYABLE:
+                raise
+            last_exc = exc
+            print(f"frida attach attempt {attempt}/{total} failed after "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            try:
+                device.kill(pid)
+            except Exception:
+                pass
+            if attempt >= total:
+                raise
+            sleep(min(2.0, 0.5 * attempt))
+            continue
+        print(f"spawned_pid={pid}", file=sys.stderr)
+        return pid, session
+    raise last_exc if last_exc else RuntimeError("frida attach failed")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Frida API tracer for Flare-VM (Frida 17+)")
     ap.add_argument("--target", help="path to PE binary to spawn")
@@ -975,20 +1019,11 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
         argv, loader, entry = _launch_argv(args.target, args.dll_entry)
         launch = {"argv": argv, "loader": loader, "entry": entry}
         print(f"loader={loader} entry={entry}", file=sys.stderr)
-        spawned_pid = device.spawn(argv)
         # The job tracks this run by PROCESS NAME, which is rundll32 when we
         # host a DLL - and a name match finds nothing when several rundll32s
-        # are alive. Report the real pid so the job can use it verbatim.
-        print(f"spawned_pid={spawned_pid}", file=sys.stderr)
-        try:
-            session = device.attach(spawned_pid)
-        except Exception as _attach_exc:
-            if type(_attach_exc).__name__ in ("ProcessNotRespondingError", "TransportError"):
-                print(f"frida attach retry after {type(_attach_exc).__name__}: {_attach_exc}", file=sys.stderr)
-                time.sleep(0.5)
-                session = device.attach(spawned_pid)
-            else:
-                raise
+        # are alive. Report the real pid so the job can use it verbatim; the
+        # helper prints it only once the attach succeeded.
+        spawned_pid, session = _spawn_with_attach(device, argv)
     else:
         print("FATAL: must specify --target or --pid", file=sys.stderr)
         sys.exit(1)

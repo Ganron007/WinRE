@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -159,6 +160,33 @@ def test_manifest_uses_run_scoped_capture_terminal_record(tmp_path):
 
     assert result["status"] == "completed"
     assert wrong_run["status"] == "failed"
+
+
+def test_manifest_finds_capture_under_nested_dynamic_stage(tmp_path):
+    """The pack-level artifact-manifest receives the MODE root, while the
+    capture sits one level below in the stage dir (dynamic/off_box/...). Both
+    placements must resolve to the same completed capture."""
+    mode_root = tmp_path / "dynamic"
+    stage = mode_root / "dynamic"
+    off_box = stage / "off_box"
+    (off_box / "network_raw").mkdir(parents=True)
+    pcap = b"\xd4\xc3\xb2\xa1" + b"\x00" * 20
+    (off_box / "network_raw" / "vmnet2.pcap").write_bytes(pcap)
+    capture = {
+        "requested": True, "status": "collected", "run_id": "run-1",
+        "promoted_sha256": hashlib.sha256(pcap).hexdigest(),
+    }
+    (off_box / "capture.json").write_text(json.dumps(capture), encoding="utf-8")
+    meta = {"external_capture_requested": True, "external_capture": capture}
+
+    from_root = manifest._terminal(
+        "external_capture", mode_root, meta, {}, "run-1")
+    from_stage = manifest._terminal(
+        "external_capture", stage, meta, {}, "run-1")
+
+    assert from_root["status"] == "completed"
+    assert from_root["reason"] == "off-box packet capture closed and hashed"
+    assert from_stage["status"] == "completed"
 
 
 def test_capture_starts_tcpdump_promiscuously_for_only_the_guest_ip(monkeypatch, tmp_path):

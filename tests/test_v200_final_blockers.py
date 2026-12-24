@@ -187,6 +187,87 @@ def test_blocker2_yara_and_revai_leads_drop_microsoft_os_hosts(tmp_path):
     assert leads["c2_endpoints"] == ["192.0.2.123:80"]
 
 
+class _FakeFridaDevice:
+    def __init__(self, spawn_pids, attach_errors=None):
+        self.spawn_pids = list(spawn_pids)
+        self.attach_errors = list(attach_errors or [])
+        self.spawned: list[int] = []
+        self.attached: list[int] = []
+        self.killed: list[int] = []
+
+    def spawn(self, argv):
+        pid = self.spawn_pids.pop(0)
+        self.spawned.append(pid)
+        return pid
+
+    def attach(self, pid):
+        self.attached.append(pid)
+        err = self.attach_errors.pop(0) if self.attach_errors else None
+        if err is not None:
+            raise err
+        return {"session_pid": pid}
+
+    def kill(self, pid):
+        self.killed.append(pid)
+
+
+def test_blocker3_frida_attach_retries_with_a_fresh_spawn(capsys):
+    from tools import frida_api_trace as fat
+
+    class ProcessNotRespondingError(Exception):
+        pass
+
+    dev = _FakeFridaDevice([111, 222], [ProcessNotRespondingError("refused")])
+    sleeps: list[float] = []
+    pid, session = fat._spawn_with_attach(dev, ["sample.vir"], attempts=3,
+                                          sleep=sleeps.append)
+    assert pid == 222 and session == {"session_pid": 222}
+    assert dev.spawned == [111, 222]
+    assert dev.attached == [111, 222]
+    assert dev.killed == [111]
+    assert sleeps == [0.5]
+    err = capsys.readouterr().err
+    assert "spawned_pid=222" in err
+    assert "spawned_pid=111" not in err
+    assert "frida attach attempt 1/3 failed after ProcessNotRespondingError" in err
+
+
+def test_blocker3_frida_attach_gives_up_after_bounded_attempts(capsys):
+    from tools import frida_api_trace as fat
+
+    class ProcessNotRespondingError(Exception):
+        pass
+
+    dev = _FakeFridaDevice([1, 2, 3], [ProcessNotRespondingError("refused")] * 3)
+    try:
+        fat._spawn_with_attach(dev, ["sample.vir"], attempts=3,
+                                sleep=lambda _s: None)
+        raise AssertionError("expected attach failure to propagate")
+    except ProcessNotRespondingError:
+        pass
+    assert dev.spawned == [1, 2, 3]
+    assert dev.killed == [1, 2, 3]
+    assert "spawned_pid=" not in capsys.readouterr().err
+
+
+def test_blocker3_frida_attach_does_not_retry_unexpected_errors():
+    from tools import frida_api_trace as fat
+
+    class InvalidArgumentError(Exception):
+        pass
+
+    dev = _FakeFridaDevice([7], [InvalidArgumentError("bad target")])
+    try:
+        fat._spawn_with_attach(dev, ["sample.vir"], attempts=3,
+                                sleep=lambda _s: None)
+        raise AssertionError("expected unexpected error to propagate")
+    except InvalidArgumentError:
+        pass
+    assert dev.spawned == [7]
+    assert dev.attached == [7]
+    assert dev.killed == []
+
+
 def test_blocker4_t1055_removed_from_bare_virtualalloc_and_floss_falls_back(tmp_path):
     sig_map = {api: attacks for api, _label, attacks in fst._PE_IMPORT_SIGNALS}
     assert sig_map["VirtualAlloc"] == []

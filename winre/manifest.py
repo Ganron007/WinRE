@@ -597,8 +597,11 @@ def _terminal(source: str, stage_dir: Path, meta: dict, job: dict,
                     ni.get("reason") or "pcap enrichment did not report success"}
         return {"status": "unknown", "reason": "network enrichment record absent"}
     if source == "external_capture":
-        capture_path = stage_dir / "off_box" / "capture.json"
-        capture = _load_json(capture_path) if capture_path.is_file() else (
+        # The pack-level artifact-manifest receives the MODE root, while the
+        # capture lives in the stage dir one level below (dynamic/off_box/...).
+        # Resolve both placements through _find_path so both manifests agree.
+        capture_path = _find_path(stage_dir, "off_box/capture.json")
+        capture = _load_json(capture_path) if capture_path else (
             meta.get("external_capture") if isinstance(meta, dict) else None)
         if not isinstance(capture, dict):
             return {"status": "unknown", "reason": "external capture terminal record absent"}
@@ -606,8 +609,8 @@ def _terminal(source: str, stage_dir: Path, meta: dict, job: dict,
             return {"status": "failed", "reason": "external capture belongs to another run"}
         status = capture.get("status")
         if status == "collected":
-            pcap = stage_dir / "off_box" / "network_raw" / "vmnet2.pcap"
-            if not pcap.is_file():
+            pcap = _find_path(stage_dir, "off_box/network_raw/vmnet2.pcap")
+            if pcap is None or not pcap.is_file():
                 return {"status": "failed", "reason": "capture reports collected but pcap is absent"}
             expected_hash = capture.get("promoted_sha256") or capture.get("pcap_sha256")
             if expected_hash:
