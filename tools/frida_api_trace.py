@@ -413,10 +413,36 @@ def _spawn_with_attach(device, argv, *, attempts: int = 3,
     raise last_exc if last_exc else RuntimeError("frida attach failed")
 
 
+def _wait_for_resume_gate(path: str | None, *, timeout: float = 90.0,
+                          sleep=time.sleep) -> float:
+    """Block until the dynamic job finishes scanning the SUSPENDED process.
+
+    The job launches pe-sieve as soon as it reads `spawned_pid=` (printed while
+    the sample is still suspended). If the tracer resumes the sample mid-scan,
+    pe-sieve's thread suspension/resume and Frida's resume collide and a fast
+    sample can hang after its first API calls (observed on s03.exe: 46 calls,
+    then silent for the whole 150s window, no drops). The job therefore passes
+    `--resume-gate <file>` and creates that file once its pe-sieve pass is
+    done. Returns seconds waited (0.0 when no gate was requested).
+    """
+    if not path:
+        return 0.0
+    started = time.time()
+    deadline = started + max(0.0, float(timeout))
+    while time.time() < deadline:
+        if os.path.exists(path):
+            break
+        sleep(0.05)
+    return time.time() - started
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Frida API tracer for Flare-VM (Frida 17+)")
     ap.add_argument("--target", help="path to PE binary to spawn")
     ap.add_argument("--pid", type=int, help="PID to attach to (instead of --target)")
+    ap.add_argument("--resume-gate", default=None,
+                    help="wait for this file to exist before resuming a spawned "
+                         "process (lets pe-sieve scan the suspended sample safely)")
     ap.add_argument("--dll-entry", default=None,
                 help="entry point to call when --target is a DLL "
                      "(export name, or #<ordinal>). Defaults to the first of "
@@ -1227,6 +1253,12 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
     time.sleep(0.3)
 
     if spawned_pid is not None:
+        _gate = getattr(args, "resume_gate", None)
+        if _gate:
+            _gate_wait = _wait_for_resume_gate(_gate)
+            _gate_ok = os.path.exists(_gate)
+            print(f"resume gate {'released' if _gate_ok else 'timeout'} after "
+                  f"{_gate_wait:.2f}s", file=sys.stderr)
         device.resume(spawned_pid)
 
     print(f"tracing for up to {args.max_seconds}s (max {args.max_calls} calls)", file=sys.stderr)

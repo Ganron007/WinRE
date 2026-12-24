@@ -319,6 +319,53 @@ def test_blocker5_job_launches_pesieve_before_resume_and_retries_fast_exit():
     assert "($peSieveRc -eq -1) -and (Get-Process -Id $peSievePid" in job
 
 
+def test_blocker5_resume_gate_waits_for_the_suspended_pesieve_scan(tmp_path):
+    """Frida resumes only after the job's pe-sieve finished scanning the
+    suspended sample (resuming mid-scan hung s03.exe at startup)."""
+    from tools import frida_api_trace as fat
+
+    # no gate -> immediate no-op
+    assert fat._wait_for_resume_gate(None) == 0.0
+
+    gate = tmp_path / "pesieve_resume_go"
+    ticks = {"n": 0}
+
+    def fake_sleep(_s):
+        ticks["n"] += 1
+        if ticks["n"] == 3:
+            gate.write_text("go", encoding="utf-8")
+
+    waited = fat._wait_for_resume_gate(str(gate), timeout=10, sleep=fake_sleep)
+    assert ticks["n"] == 3
+    assert waited >= 0.0
+
+    # never-created gate respects the timeout bound
+    ticks2 = {"n": 0}
+
+    def count_sleep(_s):
+        ticks2["n"] += 1
+
+    fat._wait_for_resume_gate(str(tmp_path / "missing"), timeout=0.0,
+                              sleep=count_sleep)
+    assert ticks2["n"] == 0
+
+    fat_src = (ROOT / "tools" / "frida_api_trace.py").read_text(encoding="utf-8")
+    assert '"--resume-gate"' in fat_src
+    assert "_wait_for_resume_gate(_gate)" in fat_src
+    before_resume = fat_src.split("_wait_for_resume_gate(_gate)", 1)[1]
+    assert before_resume.index("device.resume(spawned_pid)") < \
+        before_resume.index("tracing for up to")
+
+    job = (ROOT / "winre" / "flare_dynamic_job.ps1").read_text(encoding="utf-8")
+    assert '$resumeGate = Join-Path $OutDir "pesieve_resume_go"' in job
+    assert '$fridaArgs += @("--resume-gate", $resumeGate)' in job
+    assert "New-Item -ItemType File -Path $resumeGate" in job
+    # released right after the main scan (before the late pass sleep), in the
+    # skipped branch, and in the finally block so the tracer can never hang.
+    assert job.count("New-Item -ItemType File -Path $resumeGate") >= 3
+    assert "} finally {" in job
+
+
 def test_blocker4_t1055_removed_from_bare_virtualalloc_and_floss_falls_back(tmp_path):
     sig_map = {api: attacks for api, _label, attacks in fst._PE_IMPORT_SIGNALS}
     assert sig_map["VirtualAlloc"] == []

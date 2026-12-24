@@ -193,6 +193,12 @@ Log ("Procmon pid={0}" -f $pmProc.Id)
 
 $trace = Join-Path $OutDir "frida_trace.jsonl"
 $memDir = Join-Path $OutDir "memory"
+# Resume gate: when pe-sieve is enabled the tracer keeps the spawned sample
+# SUSPENDED until this file exists. The EnablePeSieve block below scans the
+# suspended process (reliable, even for fast-exiting samples) and then
+# creates the file, so Frida's resume cannot collide with pe-sieve's own
+# thread suspend/resume (which hung s03.exe mid-startup).
+$resumeGate = Join-Path $OutDir "pesieve_resume_go"
 # Pack hygiene: drop dump dirs from PREVIOUS runs sharing this work root —
 # stale process_* evidence must never masquerade as this run's capture.
 if (Test-Path $memDir) {
@@ -236,6 +242,10 @@ try {
       # PE header and ignores it for an executable
       $fridaArgs += @("--dll-entry", "$DllEntry")
     }
+  if ($EnablePeSieve) {
+    Remove-Item $resumeGate -Force -ErrorAction SilentlyContinue
+    $fridaArgs += @("--resume-gate", $resumeGate)
+  }
   $fridaStart = Get-Date
   $fridaProc = Start-Process -FilePath $Python -ArgumentList $fridaArgs -PassThru -NoNewWindow `
     -RedirectStandardError (Join-Path $OutDir "frida.stderr.txt") `
@@ -469,6 +479,9 @@ while ((Get-Date) -lt `$deadline) {
         }
       }
       Log ("pe-sieve exit={0} report={1} valid={2} log={3}" -f $peSieveRc, (Test-Path $psReport), $psReportValid, (Test-Path $psLog))
+      # Release the tracer: the suspended-process scan is done, so Frida may
+      # resume the sample now (see $resumeGate above).
+      New-Item -ItemType File -Path $resumeGate -Force -ErrorAction SilentlyContinue | Out-Null
       # Second pe-sieve pass after brief settle so fast unpackers/injectors (e.g.
       # shellcode written seconds after launch) are captured while still alive.
       Start-Sleep -Seconds 5
@@ -501,6 +514,7 @@ while ((Get-Date) -lt `$deadline) {
       }
     } else {
       Log ("WARN: pe-sieve skipped (pid={0} exe={1})" -f $peSievePid, (Test-Path $PeSieveExe))
+      New-Item -ItemType File -Path $resumeGate -Force -ErrorAction SilentlyContinue | Out-Null
     }
   }
 
@@ -515,6 +529,11 @@ while ((Get-Date) -lt `$deadline) {
   if ($null -eq $fridaExit) { $fridaExit = 0 }
 } catch {
   Log "Frida launch error: $_"
+} finally {
+  if ($EnablePeSieve) {
+    # Never leave the tracer blocked on the resume gate.
+    New-Item -ItemType File -Path $resumeGate -Force -ErrorAction SilentlyContinue | Out-Null
+  }
 }
 Log ("Frida exit={0}" -f $fridaExit)
 
