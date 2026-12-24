@@ -100,6 +100,93 @@ def test_blocker3_dynamic_preserves_deep_malicious_when_frida_incomplete(tmp_pat
     assert res["verdict"]["level"] == "malicious"
 
 
+def test_blocker3_dynamic_preserves_deep_malicious_after_complete_detonation(tmp_path):
+    """A complete detonation that only observed unknown must not erase the
+    dynamic pack's own deep malicious verdict (composite downgrade bug)."""
+    for deep_verdict, expected in (("malicious", "malicious"), ("benign", "unknown")):
+        root = tmp_path / deep_verdict
+        dyn = root / "dynamic"
+        deep = root / "deep"
+        dyn.mkdir(parents=True)
+        deep.mkdir(parents=True)
+        (deep / "deep.json").write_text(json.dumps({"verdict": deep_verdict}), encoding="utf-8")
+        (dyn / "META.job.json").write_text(json.dumps({"detonation_ran": True, "sample_pid": 1234}), encoding="utf-8")
+        (dyn / "STAGE.json").write_text(json.dumps({"ok": True, "detonation_ran": True, "sample_pid": 1234}), encoding="utf-8")
+        (dyn / "frida_summary.json").write_text(json.dumps({"status": "ok"}), encoding="utf-8")
+        res = dyn_mod.dynamic_findings(root, sha="f" * 64)
+        assert res["verdict"]["level"] == expected, (deep_verdict, res["verdict"])
+        if expected == "malicious":
+            assert any(b.startswith("deep:malicious") for b in res["verdict"]["basis"])
+
+
+def test_blocker3_proven_write_into_program_files_is_a_drop_not_a_system_load(tmp_path):
+    """A completed write to C:\\Program Files\\...\\symsrv.dll is a drop, and the
+    file-write-only cap stays at suspicious without a deep malicious verdict."""
+    root = tmp_path / "pack"
+    dyn = root / "dynamic"
+    dyn.mkdir(parents=True)
+    drop = r"C:\Program Files\Common Files\System\symsrv.dll"
+    (dyn / "META.job.json").write_text(json.dumps({"detonation_ran": True, "sample_pid": 4242}), encoding="utf-8")
+    (dyn / "STAGE.json").write_text(json.dumps({"ok": True, "detonation_ran": True, "sample_pid": 4242}), encoding="utf-8")
+    (dyn / "frida_summary.json").write_text(json.dumps({
+        "decoded_paths": [drop],
+        "file_effects": {drop: {
+            "path": drop, "write_attempts": 2, "successful_writes": 2,
+            "bytes_written": 138674, "created_or_truncated": 2,
+            "apis": ["CreateFileW", "WriteFile"], "event_refs": ["4242:1:2"],
+        }},
+    }), encoding="utf-8")
+    res = dyn_mod.dynamic_findings(root, sha="g" * 64)
+    assert [d["path"] for d in res["findings"]["drops"]] == [drop]
+    assert res["findings"]["system_loads"] == 0
+    assert res["verdict"]["level"] == "suspicious"
+    assert "file-write:symsrv" in res["verdict"]["basis"]
+
+    (root / "deep").mkdir()
+    (root / "deep" / "deep.json").write_text(json.dumps({"verdict": "malicious"}), encoding="utf-8")
+    res2 = dyn_mod.dynamic_findings(root, sha="g" * 64)
+    assert res2["verdict"]["level"] == "malicious"
+    assert "file-write:symsrv" in res2["verdict"]["basis"]
+    assert "deep:malicious (preserved from deep analysis)" in res2["verdict"]["basis"]
+
+
+def test_blocker2_yara_and_revai_leads_drop_microsoft_os_hosts(tmp_path):
+    assert yara_gen._is_background_host("mobile.events.data.microsoft.com") is True
+    assert yara_gen._is_background_host("fe3cr.delivery.mp.microsoft.com") is True
+    assert yara_gen._is_background_host("wecan.hasthe.technology") is False
+
+    strings = yara_gen._strings_from_evidence(
+        {"strings": {"strings": [
+            "mobile.events.data.microsoft.com",
+            "fe3cr.delivery.mp.microsoft.com",
+            "unique_marker_xyz",
+        ]}},
+        {"network_intel": {"captures": [{
+            "dns_queries": ["mobile.events.data.microsoft.com",
+                              "fe3cr.delivery.mp.microsoft.com"],
+            "tls_sni": [], "http_requests": [],
+        }]}},
+        deep=None,
+    )
+    assert "unique_marker_xyz" in strings
+    assert not any("microsoft.com" in s for s in strings), strings
+
+    sha = "9" * 64
+    root = tmp_path / sha / "dynamic"
+    dyn = root / "dynamic"
+    dyn.mkdir(parents=True)
+    (dyn / "META.json").write_text(json.dumps({"sha256": sha, "run_id": "r9"}), encoding="utf-8")
+    fr = {"sockaddrs": ["fe3cr.delivery.mp.microsoft.com",
+                          "mobile.events.data.microsoft.com",
+                          "192.0.2.123:80"]}
+    obs = [
+        {"kind": "host", "value": "fe3cr.delivery.mp.microsoft.com"},
+        {"kind": "host", "value": "mobile.events.data.microsoft.com"},
+    ]
+    leads = correlation._build_revai_leads(root, dyn, fr, obs, run_id="r9")
+    assert leads["c2_endpoints"] == ["192.0.2.123:80"]
+
+
 def test_blocker4_t1055_removed_from_bare_virtualalloc_and_floss_falls_back(tmp_path):
     sig_map = {api: attacks for api, _label, attacks in fst._PE_IMPORT_SIGNALS}
     assert sig_map["VirtualAlloc"] == []

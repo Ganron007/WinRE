@@ -205,6 +205,7 @@ def _is_background_host(s: str) -> bool:
         ".windows.com", ".msftconnecttest.com", ".msftncsi.com",
         ".sectigo.com", ".verisign.com", ".globalsign.com", ".letsencrypt.org",
         ".office.com", ".office.net", ".live.com", ".update.microsoft.com",
+        ".microsoft.com", ".msn.com", ".bing.com",
     )) or low.startswith(("ocsp.", "crl."))
 
 
@@ -242,6 +243,10 @@ def _strings_from_evidence(quick: dict, dynamic: dict | None,
             return
         low = val.lower()
         if low in seen_lower or _is_crt_or_noise_string(val):
+            return
+        # Never emit OS telemetry / update hosts as rule strings, regardless
+        # of which evidence bucket they came from.
+        if _is_url_or_host(val) and _is_background_host(val):
             return
         seen_lower.add(low)
         bucket.append(val)

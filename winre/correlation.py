@@ -358,6 +358,8 @@ def _build_revai_leads(
         ".in-addr.arpa", ".ip6.arpa", ".local",
         ".c.lencr.org", ".lencr.org", ".digicert.com",
         ".sectigo.com", ".globalsign.com", ".verisign.com", ".letsencrypt.org",
+        ".microsoft.com", ".windowsupdate.com", ".windows.com",
+        ".msftncsi.com", ".office.com", ".office.net", ".live.com",
     )
     def _is_noise_c2(val: str) -> bool:
         low = str(val or "").strip().lower()

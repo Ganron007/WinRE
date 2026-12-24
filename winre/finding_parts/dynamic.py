@@ -325,6 +325,15 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         kind = _classify_path(p, own)
         pv = prov.get(p)
         proven = bool(pv and pv.get("writes"))
+        # A path under a system directory is normally a DLL LOAD, but a
+        # PROVEN write/create into one (e.g. C:\Program Files\Common
+        # Files\System\symsrv.dll) is a drop, not a load. Keeping it under
+        # system_loads made a completed payload write invisible to
+        # drops/created_files and left the verdict at unknown.
+        if kind == "system-load" and pv and (
+                pv.get("writes") or pv.get("created_or_truncated")
+                or pv.get("write_attempts")):
+            kind = "drop"
         if kind == "drop":
             if pv and pv.get("created_or_truncated"):
                 created_files.append({
@@ -764,6 +773,16 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
                 "recorded in the collected evidence. This describes the current "
                 "run record only and does not establish that those behaviors "
                 "never occurred.")
+    # The dynamic pack runs the same deep analysis as an agentic run before
+    # detonating. A definite deep `malicious` verdict is not erased by a
+    # detonation that saw nothing above unknown (or only a proven file write,
+    # which alone is capped at suspicious): preserve it as a floor so the
+    # composite cannot silently downgrade dynamic/deep malicious to the older
+    # static section's suspicious verdict. Deep `benign` is NOT promoted here
+    # — an uneventful detonation is not a benign verdict.
+    if _deep_verdict == MALICIOUS and level != MALICIOUS:
+        level, conf = MALICIOUS, "medium"
+        basis.append("deep:malicious (preserved from deep analysis)")
 
     tools = _host_tools()
     if not tools["tshark"]:
