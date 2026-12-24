@@ -732,8 +732,22 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
 
     # --- verdict ----------------------------------------------------------
     level, conf = UNKNOWN, "low"
+    _deep_verdict = None
+    try:
+        _dp = Path(dyn_dir).parent / "deep" / "deep.json"
+        if _dp.is_file():
+            _dd = json.loads(_dp.read_text(encoding="utf-8", errors="replace"))
+            _dv = str((_dd or {}).get("verdict") or "").strip().lower()
+            if _dv in (MALICIOUS, SUSPICIOUS, BENIGN):
+                _deep_verdict = _dv
+    except Exception:
+        pass
     if not ran or transfer_incomplete:
-        level, conf = UNKNOWN, "low"
+        if _deep_verdict == MALICIOUS:
+            level, conf = MALICIOUS, "medium"
+            basis.append("deep:malicious (preserved despite incomplete dynamic capture)")
+        else:
+            level, conf = UNKNOWN, "low"
     elif device_writes:
         level, conf = MALICIOUS, "high"
     elif net["c2"]:

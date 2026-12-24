@@ -20,13 +20,15 @@ import time
 from pathlib import Path
 
 # High-signal imports that commonly appear in YARA rules.
+# Universal benign imports (LoadLibraryW, GetProcAddress, WriteFile) are
+# intentionally excluded to prevent mass false positives against goodware.
 SIGNAL_IMPORTS = {
     "CreateRemoteThread", "WriteProcessMemory", "VirtualAllocEx",
     "SetWindowsHookExW", "WinHttpOpen", "InternetOpenW", "URLDownloadToFileW",
     "CreateProcessW", "ShellExecuteW", "RegSetValueExW", "RegCreateKeyExW",
     "CryptEncrypt", "CryptDecrypt", "WSAStartup", "send", "recv",
-    "LoadLibraryW", "GetProcAddress", "VirtualProtect", "WriteFile",
-    "ReadProcessMemory", "QueueUserAPC", "NtUnmapViewOfSection",
+    "VirtualProtect", "ReadProcessMemory", "QueueUserAPC",
+    "NtUnmapViewOfSection",
 }
 
 
@@ -98,6 +100,23 @@ def _curate(strings: list[str], imports: list[str]) -> dict:
 
 _CRT_SUBSTRINGS = (
     "this program cannot be run in dos mode",
+    "this program must be run under win32",
+    "xx.cpp",
+    "libgcj_s.dll",
+    "ecs.office.com",
+    "g.live.com",
+    "clients.config.office.net",
+    "tzres.dll",
+    "winsock2\\parameters",
+    "slscr.update.microsoft.com",
+    ".c.lencr.org",
+    "digicert.com",
+    "ocsp.",
+    "crl.",
+    "sectigo.com",
+    "verisign.com",
+    "globalsign.com",
+    "letsencrypt.org",
     "microsoft visual c++ runtime library",
     "runtime error!",
     "tloss error",
@@ -133,6 +152,23 @@ _CRT_SUBSTRINGS = (
     "t.;t$$t(",
     "h((((                  h",
     "abcdefghijklmnopqrstuvwxyz",
+    "application/octet-stream",
+    "text/plain",
+    "text/html",
+    "application/xml",
+    "image/gif",
+    "image/jpeg",
+    "no_proxy",
+    "http_proxy",
+    "all_proxy",
+    "ftp@example.com",
+    "example.com",
+    "curl.haxx.se",
+    "no error",
+    "unknown error %d",
+    "multipart/form-data",
+    "content-disposition:",
+    "/etc/ssl/certs/ca-certificates.crt",
 )
 
 _CRT_EXACT = {
@@ -167,7 +203,9 @@ def _is_background_host(s: str) -> bool:
         ".in-addr.arpa", ".ip6.arpa", ".local",
         ".lencr.org", ".windowsupdate.com", ".digicert.com",
         ".windows.com", ".msftconnecttest.com", ".msftncsi.com",
-    ))
+        ".sectigo.com", ".verisign.com", ".globalsign.com", ".letsencrypt.org",
+        ".office.com", ".office.net", ".live.com", ".update.microsoft.com",
+    )) or low.startswith(("ocsp.", "crl."))
 
 
 def _resolve_pack_sha(evidence: Path) -> str:
@@ -272,17 +310,37 @@ def _imports_from_evidence(quick: dict) -> list[str]:
     return sorted(set(out))
 
 
+_RESERVED_MODE_NAMES = frozenset({"static", "agentic", "dbg", "dynamic", "unknown", "none"})
+
+
 def _safe_rule_id(sha: str, family: str | None) -> str:
-    if family and re.match(r"^[A-Za-z0-9_\-]{1,32}$", family):
-        return f"CADRE_{family}"
+    fam = str(family or "").strip()
+    if fam and fam.lower() not in _RESERVED_MODE_NAMES and re.match(r"^[A-Za-z0-9_\-]{1,32}$", fam):
+        return f"CADRE_{fam}"
     return f"CADRE_{sha[:8]}"
 
 
-def _yara_body(rule_id: str, strings: list[str], imports: list[str]) -> str:
+def _rule_severity_for_verdict(verdict_label: str | None) -> str:
+    low = str(verdict_label or "").strip().lower()
+    if "malicious" in low:
+        return "high"
+    if "benign" in low or "clean" in low or "legitimate" in low:
+        return "informational"
+    return "low"
+
+
+def _yara_body(rule_id: str, strings: list[str], imports: list[str],
+               *, verdict_label: str | None = None) -> str:
     """Build a YARA rule body: imports-first, then unique strings."""
+    severity = _rule_severity_for_verdict(verdict_label)
+    desc = "Generated deterministically from WinRE evidence"
+    if severity == "informational":
+        desc += " (informational: benign/legitimate sample — not a malware hunt rule)"
     lines = [f'rule {rule_id} {{', "    meta:", "        author = \"WinRE pipeline\"",
-             "        description = \"Generated deterministically from WinRE evidence\"",
-             "        source = \"evidence-pack\"", "    strings:"]
+             f"        description = \"{desc}\"",
+             "        source = \"evidence-pack\"",
+             f"        severity = \"{severity}\"",
+             "    strings:"]
     for i, imp in enumerate(imports):
         lines.append(f"        $imp{i} = \"{_sanitize_hex(imp)}\"")
     for i, s in enumerate(strings):
@@ -436,11 +494,34 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
     strings = _strings_from_evidence(quick or {}, dynamic or None, deep=deep)
     imports = _imports_from_evidence(quick or {})
     family = (quick or {}).get("family") or None
+    verdict_label = None
+    for _vp in (
+        evidence / "META.json",
+        evidence / "findings.json",
+        evidence / "deep" / "deep.json",
+    ):
+        if _vp.is_file():
+            try:
+                _vd = json.loads(_vp.read_text(encoding="utf-8")) or {}
+                _vv = _vd.get("verdict")
+                if isinstance(_vv, dict):
+                    _vv = _vv.get("level") or _vv.get("verdict")
+                if isinstance(_vv, str) and _vv.strip() and _vv.strip().lower() != "unknown":
+                    verdict_label = _vv.strip()
+                    break
+            except (OSError, json.JSONDecodeError):
+                pass
     rule_id = _safe_rule_id(sha, family)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale mode-named rule files (e.g. CADRE_dynamic.yar).
+    for _stale in _RESERVED_MODE_NAMES:
+        for _ext in (".yar", ".yml"):
+            _sp = out_dir / f"CADRE_{_stale}{_ext}"
+            if _sp.is_file():
+                _sp.unlink(missing_ok=True)
     yara_path = out_dir / f"{rule_id}.yar"
-    yara_body = _yara_body(rule_id, strings, imports)
+    yara_body = _yara_body(rule_id, strings, imports, verdict_label=verdict_label)
     yara_path.write_text(yara_body, encoding="utf-8")
     sigma_path = out_dir / f"{rule_id}.yml"
     sigma_body = _sigma_body(rule_id, dynamic)
@@ -468,6 +549,8 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
         "empty_rule": empty_rule,
         "sigma_status": "empty" if sigma_empty else "populated",
         "sigma_selection_count": sigma_selections,
+        "severity": _rule_severity_for_verdict(verdict_label),
+        "verdict_basis": verdict_label or "unknown",
         "curation": curation,
         "honesty": "rules are deterministic; no LLM-authored content",
     }

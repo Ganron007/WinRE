@@ -281,20 +281,120 @@ def _build_revai_leads(
         if blk.get("dump_path") or blk.get("path"):
             _add_dump(blk.get("dump_path") or blk.get("path"), key, blk.get("oep") or blk.get("va") or blk.get("address"), blk.get("sha256"))
 
+    # Harvest pe-sieve process_<pid>/ scan & dump reports (plus root pe_sieve_report.json
+    # fallback when the process exited before a process_<pid> dump dir was emitted).
+    pe_sieve_summary: dict = {"scanned": 0, "modified": 0, "patched": 0, "implanted_shc": 0, "scan_reports_count": 0}
+    dyn_mem_root = dyn / "memory"
+    if dyn_mem_root.is_dir():
+        report_paths = list(sorted(dyn_mem_root.rglob("scan_report.json")))
+        root_pe_sieve = dyn_mem_root / "pe_sieve_report.json"
+        if root_pe_sieve.is_file():
+            report_paths.append(root_pe_sieve)
+        for sr_path in report_paths:
+            sr_raw = _read(sr_path)
+            if not isinstance(sr_raw, dict) or not sr_raw:
+                continue
+            sr = sr_raw.get("scan_report") if isinstance(sr_raw.get("scan_report"), dict) else sr_raw
+            scanned_blk = sr.get("scanned") if isinstance(sr.get("scanned"), dict) else {}
+            if not scanned_blk and not isinstance(sr.get("modified"), dict):
+                continue
+            pe_sieve_summary["scan_reports_count"] += 1
+            pe_sieve_summary["scanned"] = max(
+                int(pe_sieve_summary.get("scanned") or 0),
+                int(scanned_blk.get("total") or 0),
+            )
+            mod = scanned_blk.get("modified") or {}
+            if isinstance(mod, dict):
+                pe_sieve_summary["modified"] = max(pe_sieve_summary["modified"], int(mod.get("total") or 0))
+                pe_sieve_summary["patched"] = max(pe_sieve_summary["patched"], int(mod.get("patched") or 0))
+                pe_sieve_summary["implanted_shc"] = max(pe_sieve_summary["implanted_shc"], int(mod.get("implanted_shc") or 0))
+        for dr_path in sorted(dyn_mem_root.rglob("dump_report.json")):
+            dr = _read(dr_path)
+            if not isinstance(dr, dict):
+                continue
+            for item in (dr.get("dumps") or []):
+                if not isinstance(item, dict):
+                    continue
+                fname = str(item.get("dump_file") or "").strip()
+                if not fname or "frida-agent" in fname.lower():
+                    continue
+                fpath = dr_path.parent / fname
+                if not fpath.is_file():
+                    continue
+                rel = fpath.relative_to(root).as_posix()
+                _add_dump(rel, "pe_sieve", item.get("module"))
+        for dmp_path in sorted(dyn_mem_root.rglob("*.dmp")):
+            if dmp_path.is_file():
+                _add_dump(dmp_path.relative_to(root).as_posix(), "pe_sieve", None)
+    for _unp_root in (root / "dbg", root / "dynamic", dyn):
+        if _unp_root.is_dir():
+            for _up in sorted(_unp_root.rglob("x64_sample_*_unpacked.exe")):
+                if _up.is_file():
+                    _add_dump(_up.relative_to(root).as_posix(), "x64dbg_unpack", None)
+
+    def _is_frida_or_os_noise_path(val: str) -> bool:
+        low = str(val or "").strip().lower()
+        return (
+            not low
+            or ("\\temp\\frida-" in low and "symsrv.dll" in low)
+            or low.endswith("\\tzres.dll")
+            or "winsock2\\parameters" in low
+            or "frida-agent" in low
+        )
+
     decoded_strings = sorted({
         str(s).strip()
         for s in (fr.get("decoded_paths") or []) + (fr.get("decoded_strings") or [])
-        if str(s).strip()
+        if str(s).strip() and not _is_frida_or_os_noise_path(str(s))
     })[:120]
+
+    _noise_hosts = {
+        "ecs.office.com", "ctldl.windowsupdate.com", "dns.msftncsi.com",
+        "g.live.com", "mobile.events.data.microsoft.com",
+        "clients.config.office.net", "officeclient.microsoft.com",
+        "slscr.update.microsoft.com",
+    }
+    _noise_suffixes = (
+        ".in-addr.arpa", ".ip6.arpa", ".local",
+        ".c.lencr.org", ".lencr.org", ".digicert.com",
+        ".sectigo.com", ".globalsign.com", ".verisign.com", ".letsencrypt.org",
+    )
+    def _is_noise_c2(val: str) -> bool:
+        low = str(val or "").strip().lower()
+        if not low:
+            return True
+        host = low.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+        if host in _noise_hosts:
+            return True
+        if host.startswith(("ocsp.", "crl.", "224.", "239.", "ff02::", "127.")):
+            return True
+        if host.endswith(_noise_suffixes):
+            return True
+        return False
+
     c2_endpoints = sorted({
-        *(str(o.get("value") or "")
-          for o in observations
-          if o.get("kind") in ("ip", "host", "domain", "url", "endpoint", "sockaddr") and o.get("value")),
-        *(str(s).strip() for s in (fr.get("sockaddrs") or []) if str(s).strip()),
-        *(str(e.get("endpoint") or e.get("addr") or e).strip()
-          for e in (fr.get("network_endpoints") or [])
-          if (e.get("endpoint") or e.get("addr") if isinstance(e, dict) else e)),
+        val
+        for val in (
+            *(str(o.get("value") or "").strip()
+              for o in observations
+              if o.get("kind") in ("ip", "host", "domain", "url", "endpoint", "sockaddr") and o.get("value")),
+            *(str(s).strip() for s in (fr.get("sockaddrs") or []) if str(s).strip()),
+            *(str(e.get("endpoint") or e.get("address") or e.get("addr") or e).strip()
+              for e in (fr.get("network_endpoints") or [])
+              if (e.get("endpoint") or e.get("address") or e.get("addr") if isinstance(e, dict) else e)),
+        )
+        if not _is_noise_c2(val)
     })[:80]
+    network_callers = []
+    for e in (fr.get("network_endpoints") or []):
+        if isinstance(e, dict) and e.get("caller"):
+            caller = e.get("caller") or {}
+            network_callers.append({
+                "address": e.get("address") or e.get("endpoint"),
+                "api": e.get("api"),
+                "caller_address": caller.get("address"),
+                "caller_symbol": caller.get("symbol"),
+            })
     top_apis = fr.get("top_apis") or []
     runtime_apis: list[str] = []
     for item in top_apis:
@@ -308,7 +408,7 @@ def _build_revai_leads(
     dropped_files = sorted({
         str(o.get("value") or "")
         for o in observations
-        if o.get("kind") == "path" and o.get("value")
+        if o.get("kind") == "path" and o.get("value") and not _is_frida_or_os_noise_path(str(o.get("value")))
     })[:80]
     attributed_writes = sorted({
         str(e.get("path") or "")
@@ -322,8 +422,10 @@ def _build_revai_leads(
         "run_id": run_id or meta.get("run_id"),
         "sha256": sha_val,
         "unpacked_dumps": unpacked_dumps,
+        "pe_sieve_summary": pe_sieve_summary,
         "frida_decoded_strings": decoded_strings,
         "c2_endpoints": c2_endpoints,
+        "network_callers": network_callers[:40],
         "runtime_apis": runtime_apis,
         "dropped_files": dropped_files,
         "attributed_writes": attributed_writes,

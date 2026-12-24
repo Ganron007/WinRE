@@ -441,6 +441,24 @@ while ((Get-Date) -lt `$deadline) {
         }
       }
       Log ("pe-sieve exit={0} report={1} valid={2} log={3}" -f $peSieveRc, (Test-Path $psReport), $psReportValid, (Test-Path $psLog))
+      # Second pe-sieve pass after brief settle so fast unpackers/injectors (e.g.
+      # shellcode written seconds after launch) are captured while still alive.
+      Start-Sleep -Seconds 5
+      if (Get-Process -Id $peSievePid -ErrorAction SilentlyContinue) {
+        Log ("pe-sieve[late] /pid {0} /dir {1}" -f $peSievePid, $memDir)
+        $psLateLog = Join-Path $memDir "pe_sieve_late.stdout.txt"
+        $psLateErr = Join-Path $memDir "pe_sieve_late.stderr.txt"
+        $psLateProc = Start-Process -FilePath $PeSieveExe -ArgumentList @(
+          "/pid", "$peSievePid", "/dir", $memDir, "/quiet", "/json", "/jlvl", "1",
+          "/minidmp", "/refl", "/ofilter", "0", "/shellc", "A", "/data", "3", "/dnet", "4"
+        ) -PassThru -WindowStyle Hidden `
+          -RedirectStandardOutput $psLateLog `
+          -RedirectStandardError $psLateErr
+        if ($psLateProc -and -not ($psLateProc | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue)) { Stop-Process -Id $psLateProc.Id -Force -ErrorAction SilentlyContinue }
+        if ((Test-Path $psLateLog) -and ((Get-Item $psLateLog).Length -gt 0)) {
+          Copy-Item $psLateLog $psReport -Force -ErrorAction SilentlyContinue
+        }
+      }
       # Optional hollows_hunter on same PID (best-effort, bounded)
       if (Test-Path $HollowsHunterExe) {
         $hhOut = Join-Path $memDir "hollows_hunter"
@@ -616,7 +634,11 @@ if (-not (Test-Path $summaryPy)) { $summaryPy = "C:\tools\reveng-dynamic\summari
 $summaryErrors = @()
 if (Test-Path $summaryPy) {
   Log "running summarize_dynamic.py"
-  $summaryArgs = @("--out-dir", $OutDir, "--sample-name", "$SampleProcName.exe")
+  $stagedLeaf = if ($SamplePath) { Split-Path -Leaf $SamplePath } else { "$SampleProcName.exe" }
+  $summaryArgs = @("--out-dir", $OutDir, "--sample-name", $stagedLeaf)
+  if ($SamplePid) {
+    $summaryArgs += @("--sample-pids", "$SamplePid")
+  }
   & $Python $summaryPy @summaryArgs 2>&1 | ForEach-Object { Log "$_" }
   if ($LASTEXITCODE -ne 0) {
     $summaryErrors += "summarize_dynamic.py exited $LASTEXITCODE"

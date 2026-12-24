@@ -179,7 +179,10 @@ def compose(findings: dict[str, dict]) -> dict:
                     top_mode = m
                     weight = _WEIGHT.get(m, 1)
             elif _RANK.get(s["level"], 0) < _RANK.get(level, 0):
-                if _WEIGHT.get(m, 1) >= _WEIGHT.get(top_mode, 1):
+                # Only a strictly higher-weight mode (dbg > static/agentic,
+                # dynamic > dbg) may downgrade a definite finding; equal-weight
+                # static must never downgrade agentic malicious -> suspicious.
+                if _WEIGHT.get(m, 1) > _WEIGHT.get(top_mode, 1):
                     conflicts.append({"kind": "downgrade", "from": top_mode,
                                       "to": m, "levels": [level, s["level"]]})
                     level, conf = s["level"], s["confidence"]

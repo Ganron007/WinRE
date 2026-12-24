@@ -90,8 +90,10 @@ def test_conflicts_name_every_source():
 def test_static_mode_disagreement_does_not_claim_dynamic_evidence():
     out = compose.compose({"static": _f("static", SUSPICIOUS),
                            "agentic": _f("agentic", MALICIOUS, conf="high")})
-    assert out["level"] == SUSPICIOUS
-    assert out["deciding_mode"] == "static"
+    # Equal-weight static (suspicious) must not downgrade agentic (malicious)
+    # (v2.0.0 Audit B3 fix: strict `>` weight comparison).
+    assert out["level"] == MALICIOUS
+    assert out["deciding_mode"] == "agentic"
     disagreement = next(c for c in out["conflicts"]
                         if c["kind"] == "disagreement")
     assert "dynamic" not in disagreement["detail"]

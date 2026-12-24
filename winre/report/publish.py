@@ -31,7 +31,10 @@ def _behavior_context(ev: dict) -> dict:
     for s in text_pool:
         t = str(s).strip()
         if (t.startswith(("-", "/", "--")) and 2 <= len(t) <= 32
-                and not t.lower().startswith(("https://", "http://", "hxxp"))):
+                and not t.lower().startswith(("https://", "http://", "hxxp"))
+                and not t.startswith("---")
+                and "%08x" not in t.lower()
+                and not _re.search(r"^[/-]{3,}", t)):
             cli.append(t)
     cli = list(dict.fromkeys(cli))[:10]
 

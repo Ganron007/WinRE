@@ -461,7 +461,9 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
         set_evidence("quick/quick.json#$.evidence.ghidra.func_rows",
                      "quick/quick.json#$.evidence.ghidra",
                      *(history_refs_by_tool.get("ghidra_query") or []))
-        A(f"- Ghidra: {gh.get('func_rows', 0)} functions")
+        _gh_rows = gh.get("func_rows", 0)
+        _gh_cap_note = " (quick-stage cap)" if _gh_rows == 20 else ""
+        A(f"- Ghidra: {_gh_rows} functions{_gh_cap_note}")
     else:
         set_evidence("quick/quick.json#$.tool_failures")
         A("- Ghidra: no result recorded by the quick stage.")
@@ -1198,6 +1200,17 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                 A(f"  - Frida endpoint observations: "
                   f"{net.get('frida_endpoint_count')} (sample-process API scope; "
                   f"truncated={net.get('frida_endpoints_truncated')})")
+                _fr_doc = _load(pack_root / "dynamic" / "frida_summary.json") or {}
+                for _ep in (_fr_doc.get("network_endpoints") or [])[:10]:
+                    if not isinstance(_ep, dict):
+                        continue
+                    _addr = _ep.get("address") or _ep.get("endpoint") or ""
+                    _caller = _ep.get("caller") or {}
+                    _caddr = _caller.get("address") or ""
+                    _csym = _caller.get("symbol") or ""
+                    _cpart = f" (caller `{_caddr}` {_csym})".rstrip() if _caddr else ""
+                    if _addr:
+                        A(f"    - `{_ep.get('api') or 'connect'}` -> `{_addr}`{_cpart}")
             fc = fd.get("frida_coverage") or {}
             if fc:
                 # The whole record is >6 KB (installed_exports alone is 5.6 KB),

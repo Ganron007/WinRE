@@ -980,7 +980,15 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
         # host a DLL - and a name match finds nothing when several rundll32s
         # are alive. Report the real pid so the job can use it verbatim.
         print(f"spawned_pid={spawned_pid}", file=sys.stderr)
-        session = device.attach(spawned_pid)
+        try:
+            session = device.attach(spawned_pid)
+        except Exception as _attach_exc:
+            if type(_attach_exc).__name__ in ("ProcessNotRespondingError", "TransportError"):
+                print(f"frida attach retry after {type(_attach_exc).__name__}: {_attach_exc}", file=sys.stderr)
+                time.sleep(0.5)
+                session = device.attach(spawned_pid)
+            else:
+                raise
     else:
         print("FATAL: must specify --target or --pid", file=sys.stderr)
         sys.exit(1)

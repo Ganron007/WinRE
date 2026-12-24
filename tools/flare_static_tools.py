@@ -284,7 +284,30 @@ def floss(sample: str, timeout: int = 900) -> dict:
         return _skipped("floss", "no python module and no C:\\Tools\\FLOSS\\floss.exe")
     rc, out, err = _run(cmd, timeout)
     if rc != 0:
-        return {"ok": False, "error": (err or out)[-300:], "tool": "floss"}
+        # Retry with --only static when full vivisect/version-resource parse crashes
+        # (e.g. upstream flare-floss vsParse:198 TypeError on signed/trojanized PEs).
+        if standalone.is_file():
+            rc2, out2, err2 = _run([str(standalone), "--only", "static", "--json", sample], timeout)
+            if rc2 == 0 and out2:
+                rc, out, err = rc2, out2, err2
+        if rc != 0:
+            # Pure-Python ASCII + UTF-16LE fallback so callers never lose string visibility.
+            try:
+                raw_b = Path(sample).read_bytes()[:8 * 1024 * 1024]
+                import re as _re_floss
+                ascii_hits = [m.decode("ascii", "ignore") for m in _re_floss.findall(rb"[\x20-\x7e]{6,200}", raw_b)]
+                utf16_hits = [m.decode("utf-16le", "ignore") for m in _re_floss.findall(rb"(?:[\x20-\x7e]\x00){6,200}", raw_b)]
+                merged_fb = list(dict.fromkeys(ascii_hits + utf16_hits))[:60]
+                return {
+                    "ok": True,
+                    "tool": "floss",
+                    "fallback": "static_only",
+                    "floss_error": (err or out)[-240:],
+                    "decoded_strings": merged_fb,
+                    "total_decoded": len(merged_fb),
+                }
+            except OSError as fb_exc:
+                return {"ok": False, "error": f"{(err or out)[-200:]} | fallback_err={fb_exc}", "tool": "floss"}
     # tolerate leading log lines: floss prints one JSON blob (take { .. })
     d = None
     try:
@@ -701,8 +724,8 @@ _PE_IMPORT_SIGNALS = (
     ("ShellExecute", "shell_execute", ["T1106"]),
     ("LoadLibrary", "load_library", ["T1129"]),
     ("GetProcAddress", "get_proc_address", ["T1129"]),
-    ("VirtualProtect", "change_memory_protection", ["T1055"]),
-    ("VirtualAlloc", "allocate_memory", ["T1055"]),
+    ("VirtualProtect", "change_memory_protection", []),
+    ("VirtualAlloc", "allocate_memory", []),
 )
 
 
@@ -1263,8 +1286,28 @@ def xor_string_search(sample: str, max_results: int = 30,
                 cur.append(d)
             else:
                 if len(cur) >= 8:
+                    raw_slice = data[start:start + len(cur)]
+                    # Skip shifted plaintext across ALL keys & modes (e.g. DOS stub
+                    # or ASCII text XOR'd with key=1,2,3,4,7 -> garbage).
+                    raw_printable = sum(1 for rb in raw_slice if rb in printable)
+                    if raw_printable / len(raw_slice) >= 0.70:
+                        cur = []
+                        continue
                     s = bytes(cur).decode("ascii")
-                    if sum(c.isalpha() or c.isspace() for c in s) / len(s) >= 0.7:
+                    s_stripped = s.strip()
+                    rare_punct = sum(1 for c in s if c in '`"!#$%&')
+                    # Reject null-byte XOR padding spam (e.g. 'AAAA...' or '    ...').
+                    if len(s_stripped) < 8 or len(set(s_stripped)) < 5:
+                        cur = []
+                        continue
+                    most_common = max(s_stripped.count(ch) for ch in set(s_stripped))
+                    if most_common / len(s_stripped) > 0.45:
+                        cur = []
+                        continue
+                    if (
+                        sum(c.isalpha() or c.isspace() for c in s) / len(s) >= 0.7
+                        and rare_punct / len(s) <= 0.15
+                    ):
                         hits.append({"offset": start, "mode": mode,
                                      "key": key, "string": s[:120]})
                         if len(hits) >= max_results:

@@ -358,9 +358,42 @@ def _hook_coverage(records: list[dict], apis: Counter, calls: int,
     }
 
 
-def summarize_procmon(csv_path: Path, sample_name: str) -> dict:
+def _load_seed_sample_pids(out_dir: Path | None, explicit_pids: set[str] | None) -> set[str]:
+    pids: set[str] = {str(p).strip() for p in (explicit_pids or set()) if str(p).strip().isdigit()}
+    if not out_dir or not out_dir.is_dir():
+        return pids
+    meta_job = out_dir / "META.job.json"
+    if meta_job.is_file():
+        try:
+            mj = json.loads(meta_job.read_text(encoding="utf-8", errors="replace"))
+            for k in ("sample_pid", "pid"):
+                if str(mj.get(k) or "").isdigit():
+                    pids.add(str(mj[k]))
+            for cp in (mj.get("sample_pids") or mj.get("child_pids") or []):
+                if str(cp).isdigit():
+                    pids.add(str(cp))
+        except Exception:
+            pass
+    frida_sum = out_dir / "frida_summary.json"
+    if frida_sum.is_file():
+        try:
+            fs = json.loads(frida_sum.read_text(encoding="utf-8", errors="replace"))
+            for pr in (fs.get("processes") or []):
+                if isinstance(pr, dict) and str(pr.get("pid") or "").isdigit():
+                    pids.add(str(pr["pid"]))
+            for ev in (fs.get("network_endpoints") or []):
+                if isinstance(ev, dict) and str(ev.get("pid") or "").isdigit():
+                    pids.add(str(ev["pid"]))
+        except Exception:
+            pass
+    return pids
+
+
+def summarize_procmon(csv_path: Path, sample_name: str,
+                      sample_pids: set[str] | None = None) -> dict:
     if not csv_path.is_file() or csv_path.stat().st_size == 0:
         return {"status": "missing", "path": str(csv_path)}
+    tracked_pids = _load_seed_sample_pids(csv_path.parent, sample_pids)
     ops: Counter = Counter()
     paths: Counter = Counter()
     regs: Counter = Counter()
@@ -392,12 +425,18 @@ def summarize_procmon(csv_path: Path, sample_name: str) -> dict:
             pid = (row.get("PID") or "").strip()
 
             # Filter known global background processes early
-            if is_global_noise(pname):
+            if is_global_noise(pname) and pid not in tracked_pids:
                 filtered_events_count += 1
                 filtered_by_category["global_process"] += 1
                 continue
 
-            is_sample = bool(not sample_name or sample_name.lower() in pname.lower())
+            _name_match = bool(sample_name and sample_name.lower() in pname.lower())
+            _pid_match = bool(pid and pid in tracked_pids)
+            _stem = Path(sample_name).stem.lower() if sample_name else ""
+            _stem_match = bool(_stem and len(_stem) >= 4 and pname.lower().startswith(_stem + "."))
+            is_sample = _pid_match or _name_match or _stem_match or not (sample_name or tracked_pids)
+            if is_sample and pid.isdigit():
+                tracked_pids.add(pid)
             if not is_sample:
                 # Capture notable non-sample process creations (e.g. child spawns)
                 if op == "Process Create":
@@ -409,6 +448,10 @@ def summarize_procmon(csv_path: Path, sample_name: str) -> dict:
                 continue
 
             rows_sample += 1
+            if op == "Process Create":
+                m_pid = re.search(r"\bPID:\s*(\d+)", detail)
+                if m_pid:
+                    tracked_pids.add(m_pid.group(1))
 
             # Registry operations
             if op.lower().startswith("reg") or "\\Registry\\" in path or path.startswith("HK"):
@@ -473,8 +516,11 @@ def summarize_procmon(csv_path: Path, sample_name: str) -> dict:
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
+    filter_mismatch = bool(rows_total > 1000 and rows_sample == 0)
     return {
-        "status": "ok",
+        "status": "filter_mismatch" if filter_mismatch else "ok",
+        "filter_mismatch_suspected": filter_mismatch,
+        "sample_pids": sorted(tracked_pids),
         "rows_total": rows_total,
         "rows_sample": rows_sample,
         "top_operations": ops.most_common(20),
@@ -526,17 +572,19 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--sample-name", default="sample.exe")
+    ap.add_argument("--sample-pids", default="", help="comma-separated sample root+child PIDs")
     ap.add_argument(
         "--skip-network", action="store_true",
         help="leave network.json untouched when capture is delegated off-host",
     )
     args = ap.parse_args()
     out = Path(args.out_dir)
+    explicit_pids = {p.strip() for p in args.sample_pids.split(",") if p.strip().isdigit()}
     fr = summarize_frida(out / "frida_trace.jsonl")
     if fr.get("status") == "missing":
         fr = summarize_frida(out / "frida_trace.json")
     (out / "frida_summary.json").write_text(json.dumps(fr, indent=2), encoding="utf-8")
-    pm = summarize_procmon(out / "procmon.csv", args.sample_name)
+    pm = summarize_procmon(out / "procmon.csv", args.sample_name, sample_pids=explicit_pids)
     (out / "procmon_summary.json").write_text(json.dumps(pm, indent=2), encoding="utf-8")
     result = {"frida": fr.get("status"), "procmon": pm.get("status")}
     if args.skip_network:

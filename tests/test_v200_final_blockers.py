@@ -1,0 +1,116 @@
+"""Regression tests for the v2.0.0 Final 5 Audit Blockers (WinRE)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools import flare_static_tools as fst  # noqa: E402
+from winre import correlation, yara_gen  # noqa: E402
+from winre.finding_parts import dynamic as dyn_mod  # noqa: E402
+
+
+def test_blocker1_xor_rejects_all_key_shifted_dos_stub_and_catches_real_xor_c5(tmp_path):
+    dos_stub = b"!This program cannot be run in DOS mode."
+    # Plaintext DOS stub must produce zero hits across keys 1, 2, 3, 4, 7.
+    raw = bytearray(b"\x00" * 64 + dos_stub + b"\x00" * 64)
+    # Append real XOR-0xC5-encoded PE stub (MZ + "This program cannot be run in DOS mode.")
+    real_pe = b"MZ\x90\x00" + b"\x00" * 60 + b"This program cannot be run in DOS mode."
+    enc = bytes(b ^ 0xC5 for b in real_pe)
+    raw.extend(b"\x00" * 16 + enc + b"\x00" * 16)
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(bytes(raw))
+
+    res = fst.xor_string_search(str(sample), max_results=50)
+    assert res["ok"] is True
+    # Zero hits from the plaintext DOS stub region (offset 64..104) for ANY key/mode
+    stub_hits = [c for c in res["candidates"] if 60 <= c["offset"] <= 110]
+    assert stub_hits == [], f"Unexpected shifted-plaintext hits: {stub_hits}"
+    # Real XOR-0xC5 encoded string MUST be detected
+    real_hits = [
+        c for c in res["candidates"]
+        if c["mode"] == "xor" and c["key"] == 0xC5 and "This program" in c["string"]
+    ]
+    assert real_hits, f"Missed XOR-0xC5 payload: {res['candidates'][:10]}"
+
+
+def test_blocker2_yara_gen_rejects_mode_family_cleans_stale_and_filters_pki_noise(tmp_path):
+    assert yara_gen._safe_rule_id("a" * 64, "dynamic") == "CADRE_aaaaaaaa"
+    assert yara_gen._safe_rule_id("b" * 64, "static") == "CADRE_bbbbbbbb"
+    assert yara_gen._is_crt_or_noise_string("http://ocsp.digicert.com") is True
+    assert yara_gen._is_crt_or_noise_string("x2.c.lencr.org") is True
+    assert yara_gen._is_crt_or_noise_string("This program must be run under Win32") is True
+    assert yara_gen._is_crt_or_noise_string("slscr.update.microsoft.com") is True
+    assert yara_gen._is_crt_or_noise_string("libgcj_s.dll") is True
+    assert yara_gen._is_background_host("x1.c.lencr.org") is True
+    assert yara_gen._is_background_host("ocsp.digicert.com") is True
+    assert yara_gen._is_background_host("wecan.hasthe.technology") is False
+
+    ev = tmp_path / "pack"
+    out = tmp_path / "yara_out"
+    (ev / "quick").mkdir(parents=True)
+    out.mkdir(parents=True)
+    (out / "CADRE_dynamic.yar").write_text("rule stale {}", encoding="utf-8")
+    (ev / "META.json").write_text(json.dumps({"sha256": "c" * 64, "verdict": "malicious"}), encoding="utf-8")
+    (ev / "quick" / "quick.json").write_text(json.dumps({"evidence": {"family": "dynamic", "strings": {"strings": ["rifaien2-%s.exe"]}}}), encoding="utf-8")
+    rep = yara_gen.generate_rules(ev, out)
+    assert rep["rule_id"] == "CADRE_cccccccc"
+    assert not (out / "CADRE_dynamic.yar").exists()
+
+
+def test_blocker2_correlation_filters_crl_and_frida_symsrv_and_wires_x64dbg_unpack(tmp_path):
+    root = tmp_path / ("e" * 64) / "dynamic"
+    dyn = root / "dynamic"
+    dbg = root / "dbg"
+    dyn.mkdir(parents=True)
+    dbg.mkdir(parents=True)
+    (dyn / "META.json").write_text(json.dumps({"sha256": "e" * 64, "run_id": "r1"}), encoding="utf-8")
+    (dbg / "x64_sample_1234_unpacked.exe").write_bytes(b"MZ" + b"\x00" * 64)
+    fr = {
+        "decoded_paths": [
+            r"C:\Users\Flare-VM\AppData\Local\Temp\frida-abc\symsrv.dll",
+            r"C:\Windows\System32\tzres.dll",
+            r"C:\Windows\System32\lcss.exe",
+        ],
+        "sockaddrs": ["x2.c.lencr.org", "ocsp.digicert.com", "slscr.update.microsoft.com", "192.0.2.123:80"],
+    }
+    obs = [{"kind": "path", "value": r"C:\Users\Flare-VM\AppData\Local\Temp\frida-abc\symsrv.dll"}]
+    leads = correlation._build_revai_leads(root, dyn, fr, obs, run_id="r1")
+    assert leads["c2_endpoints"] == ["192.0.2.123:80"]
+    assert leads["frida_decoded_strings"] == [r"C:\Windows\System32\lcss.exe"]
+    assert leads["dropped_files"] == []
+    assert any(d["source_tool"] == "x64dbg_unpack" for d in leads["unpacked_dumps"])
+
+
+def test_blocker3_dynamic_preserves_deep_malicious_when_frida_incomplete(tmp_path):
+    root = tmp_path / "pack"
+    dyn = root / "dynamic"
+    deep = root / "deep"
+    dyn.mkdir(parents=True)
+    deep.mkdir(parents=True)
+    (deep / "deep.json").write_text(json.dumps({"verdict": "malicious"}), encoding="utf-8")
+    (dyn / "META.job.json").write_text(json.dumps({"detonation_ran": True, "sample_pid": 999}), encoding="utf-8")
+    (dyn / "STAGE.json").write_text(json.dumps({"ok": False, "detonation_ran": True, "sample_pid": 999}), encoding="utf-8")
+    res = dyn_mod.dynamic_findings(root, sha="f" * 64)
+    assert res["verdict"]["level"] == "malicious"
+
+
+def test_blocker4_t1055_removed_from_bare_virtualalloc_and_floss_falls_back(tmp_path):
+    sig_map = {api: attacks for api, _label, attacks in fst._PE_IMPORT_SIGNALS}
+    assert sig_map["VirtualAlloc"] == []
+    assert sig_map["VirtualProtect"] == []
+    assert "T1055" in sig_map["VirtualAllocEx"]
+    assert "T1055" in sig_map["WriteProcessMemory"]
+
+    sample = tmp_path / "whale.bin"
+    sample.write_bytes(b"MZ" + b"\x00" * 32 + b"WHALE_UPDATER_MARKER_12345" + b"\x00" * 32)
+    with patch.object(fst, "_run", return_value=(1, "", "TypeError: 'NoneType' object is not subscriptable")):
+        res = fst.floss(str(sample))
+    assert res["ok"] is True
+    assert res.get("fallback") == "static_only"
+    assert any("WHALE_UPDATER_MARKER_12345" in s for s in res["decoded_strings"])
