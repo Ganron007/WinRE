@@ -162,3 +162,15 @@ def test_ghidra_server_startup_timeout_kills_tree_and_never_registers(
                               _retry=False)
     assert killed == [424242], "startup timeout leaked the server"
     assert registered == [] and client._servers == {}
+
+
+def test_flare_dynamic_job_caches_handle_and_refreshes_exitcode():
+    """PowerShell 5.1 Start-Process -PassThru returns $null ExitCode without .Handle/.Refresh()."""
+    from pathlib import Path
+
+    text = Path(__file__).resolve().parents[1].joinpath(
+        "winre", "flare_dynamic_job.ps1").read_text(encoding="utf-8")
+    assert "$null = $Process.Handle" in text
+    assert "$Process.Refresh()" in text
+    assert "$null = $sumProc.Handle" in text
+    assert "$sumProc.Refresh()" in text

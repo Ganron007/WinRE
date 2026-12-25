@@ -114,8 +114,14 @@ function Stop-ProcessTree {
 function Wait-BoundedProcess {
   param([System.Diagnostics.Process]$Process, [int]$TimeoutSeconds, [string]$Reason = "")
   if (-not $Process) { return $true }
+  # PowerShell 5.1 Start-Process -PassThru returns $null for .ExitCode unless
+  # .Handle is touched while the process handle is open and refreshed after exit.
+  try { $null = $Process.Handle } catch { }
   try {
-    if ($Process.HasExited) { return $true }
+    if ($Process.HasExited) {
+      try { $Process.Refresh() } catch { }
+      return $true
+    }
   } catch { }
   $exited = $false
   try { $exited = $Process.WaitForExit([Math]::Max(1, $TimeoutSeconds) * 1000) } catch { $exited = $false }
@@ -123,8 +129,10 @@ function Wait-BoundedProcess {
     Log ("WARN: pid={0} exceeded {1}s wait ({2}); killing tree" -f $Process.Id, $TimeoutSeconds, $Reason)
     Stop-ProcessTree -ProcessId $Process.Id -Reason $Reason
     try { $null = $Process.WaitForExit(10000) } catch { }
+    try { $Process.Refresh() } catch { }
     return $false
   }
+  try { $Process.Refresh() } catch { }
   return $true
 }
 
@@ -909,8 +917,10 @@ if (Test-Path $summaryPy) {
   $sumProc = Start-Process -FilePath $Python -ArgumentList (@($summaryPy) + $summaryArgs) -PassThru -WindowStyle Hidden -RedirectStandardOutput $sumOut -RedirectStandardError $sumErr -ErrorAction SilentlyContinue
   $sumRc = -1
   if ($sumProc) {
+    try { $null = $sumProc.Handle } catch { }
     if (Wait-BoundedProcess -Process $sumProc -TimeoutSeconds 300 -Reason "summarize_dynamic") {
-      $sumRc = $sumProc.ExitCode
+      try { $sumProc.Refresh() } catch { }
+      $sumRc = if ($null -ne $sumProc.ExitCode) { [int]$sumProc.ExitCode } else { -1 }
     }
   }
   foreach ($sf in @($sumOut, $sumErr)) {
