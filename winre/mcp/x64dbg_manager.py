@@ -246,9 +246,9 @@ def _launch_local(arch: int = DEFAULT_ARCH) -> bool:
         f"-Settings $s -Force | Out-Null; Start-ScheduledTask -TaskName '{task}'"
     )
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy",
-                            "Bypass", "-Command", ps],
-                           capture_output=True, text=True, timeout=60)
+        from winre.process_util import run_bounded
+        r = run_bounded(["powershell", "-NoProfile", "-ExecutionPolicy",
+                         "Bypass", "-Command", ps], timeout=60)
         return r.returncode == 0
     except Exception:
         return False
@@ -295,11 +295,11 @@ def _heal_firewall_vm(cfg: dict) -> dict:
 
 
 def _heal_firewall_local() -> dict:
-    import subprocess
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy",
-                            "Bypass", "-Command", _DBG_BLOCK_HEAL_PS],
-                           capture_output=True, text=True, timeout=60)
+        from winre.process_util import run_bounded
+        r = run_bounded(["powershell", "-NoProfile", "-ExecutionPolicy",
+                         "Bypass", "-Command", _DBG_BLOCK_HEAL_PS],
+                        timeout=60)
         return {"disabled": _parse_heal(r.stdout)}
     except Exception as e:
         return {"disabled": [], "error": f"{type(e).__name__}: {str(e)[:150]}"}

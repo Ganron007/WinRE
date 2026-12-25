@@ -25,6 +25,12 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from winre.process_util import run_bounded
+except ImportError:  # direct script execution from tools/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from winre.process_util import run_bounded  # type: ignore
+
 PY = sys.executable or r"C:\Python313\python.exe"
 CAPA_RULES = r"C:\Tools\capa-rules"
 YARA_RULES_DIR = r"C:\Tools\yara-rules"
@@ -196,13 +202,14 @@ STRINGS64 = _first(r"C:\Tools\sysinternals\strings64.exe") or _which("strings64.
 
 def _run(cmd: list[str], timeout: int, env: dict | None = None) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           encoding="utf-8", errors="replace", env=env)
+        p = run_bounded(cmd, timeout, env=env)
         return p.returncode, p.stdout or "", p.stderr or ""
     except subprocess.TimeoutExpired:
         return -1, "", f"timeout after {timeout}s"
     except FileNotFoundError as e:
         return -1, "", f"not found: {e}"
+    except Exception as e:
+        return -1, "", f"run failed: {e}"
 
 
 def _skipped(tool: str, detail: str = "") -> dict:
@@ -1115,6 +1122,7 @@ def api_hash_resolver(sample: str, timeout: int = 300) -> dict:
     evidence + IOC value (they reveal the resolved API surface).
     """
     t0 = time.time()
+    deadline = time.monotonic() + max(0.05, float(timeout or 0))
     try:
         import pefile
         pe = pefile.PE(sample, fast_load=True)
@@ -1136,6 +1144,15 @@ def api_hash_resolver(sample: str, timeout: int = 300) -> dict:
     seen: set[tuple] = set()
     limit = 96
     for i in range(len(target) - 3):
+        if (i & 0x3FFF) == 0 and time.monotonic() >= deadline:
+            return {
+                "ok": False, "tool": "api_hash_resolver",
+                "status": "budget_exhausted",
+                "reason_code": "tool_timeout",
+                "timed_out": True,
+                "error": f"timeout after {timeout}s",
+                "scan_bytes": i,
+            }
         v = int.from_bytes(target[i:i + 4], "little")
         for cand in idx.get(v, ()):
             key = (cand["dll"], cand["func"], cand["algo"])
@@ -1147,6 +1164,14 @@ def api_hash_resolver(sample: str, timeout: int = 300) -> dict:
                 break
         if len(matches) >= limit:
             break
+    if time.monotonic() >= deadline:
+        return {
+            "ok": False, "tool": "api_hash_resolver",
+            "status": "budget_exhausted", "reason_code": "tool_timeout",
+            "timed_out": True, "error": f"timeout after {timeout}s",
+            "match_count": len(matches), "functions": [
+                m["func"] for m in matches],
+        }
 
     matches.sort(key=lambda m: (m["dll"], m["func"]))
     by_dll: dict[str, list[str]] = {}
@@ -1255,7 +1280,7 @@ def xor_string_search(sample: str, max_results: int = 30,
                       timeout: int = 120) -> dict:
     """Find XOR/ROL/ADD/SHIFT encoded printable strings — pure-python
     brute force (same candidates contract as RevAI's xorsearch binary)."""
-    import math
+    import time as _time
     try:
         data = Path(sample).read_bytes()
     except OSError as e:
@@ -1264,12 +1289,18 @@ def xor_string_search(sample: str, max_results: int = 30,
         data = data[:8 * 1024 * 1024]  # cap scan window
     candidates: list[dict] = []
     printable = set(range(0x20, 0x7F))
+    deadline = _time.monotonic() + max(0.05, float(timeout or 0))
+    timed_out = False
 
     def _scan_keyed(key: int, mode: str):
+        nonlocal timed_out
         hits = []
         cur = []
         start = 0
         for i, b in enumerate(data):
+            if (i & 0x3FFF) == 0 and _time.monotonic() >= deadline:
+                timed_out = True
+                break
             if mode == "xor":
                 d = b ^ key
             elif mode == "add":
@@ -1318,14 +1349,23 @@ def xor_string_search(sample: str, max_results: int = 30,
     for mode in ("xor", "add", "sub", "rol5"):
         keys = range(1, 256) if mode == "xor" else range(1, 64)
         for key in keys:
+            if _time.monotonic() >= deadline:
+                timed_out = True
+                break
             for h in _scan_keyed(key, mode):
                 candidates.append(h)
                 if len(candidates) >= max_results:
                     break
-            if len(candidates) >= max_results:
+            if timed_out or len(candidates) >= max_results:
                 break
-        if len(candidates) >= max_results:
+        if timed_out or len(candidates) >= max_results:
             break
+    if timed_out:
+        return {"ok": False, "status": "budget_exhausted",
+                "reason_code": "tool_timeout", "timed_out": True,
+                "tool": "xor_string_search",
+                "error": f"timeout after {timeout}s",
+                "candidates": candidates, "total": len(candidates)}
     return {"ok": True, "tool": "xor_string_search",
             "candidates": candidates, "total": len(candidates)}
 
@@ -1857,8 +1897,12 @@ def ghidra_decompile(sample: str, function_addr: str = "",
     env = os.environ.copy()
     env["GHIDRA_DECOMP_FUNC"] = function_addr or "entry"
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env,
-                           timeout=timeout, encoding="utf-8", errors="replace")
+        p = run_bounded(cmd, timeout, env=env)
+        if getattr(p, "timed_out", False):
+            return {"ok": False, "error": f"headless decompile timeout {timeout}s",
+                    "status": "failed", "reason_code": "ghidra_timeout",
+                    "pyghidra_error": pyghidra_error,
+                    "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"headless decompile timeout {timeout}s",
                 "status": "failed", "reason_code": "ghidra_timeout",

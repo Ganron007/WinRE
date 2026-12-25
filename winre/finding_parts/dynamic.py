@@ -629,44 +629,109 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
     for d in device_writes[:3]:
         basis.append("device:" + d)
 
-    # --- memory inventory (dumps were made, on the VM; triaged here) ------
+    # --- classified memory inventory + bounded triage ---------------------
     mem_dir = dyn_dir / "memory"
-    dumps = [f for f in mem_dir.rglob("*.dmp")] if mem_dir.is_dir() else []
+    root_mode = Path(dyn_dir).parent
+    try:
+        from ..memory_classifier import discover_artifacts, load_memory_manifest
+        memory_manifest = load_memory_manifest(dyn_dir)
+        if not isinstance(memory_manifest, dict):
+            deep_doc = _read(root_mode / "deep" / "deep.json") or {}
+            memory_manifest = discover_artifacts(
+                root_mode, dyn_dir, deep=deep_doc if isinstance(deep_doc, dict) else {})
+        mem_minidumps = memory_manifest.get("memory_minidumps") or []
+        unpacked_pes = memory_manifest.get("unpacked_pe_dumps") or []
+        shellcode_blobs = memory_manifest.get("shellcode_blobs") or []
+        excluded_mem = memory_manifest.get("excluded_artifacts") or []
+    except Exception:
+        memory_manifest = {}
+        mem_minidumps = unpacked_pes = shellcode_blobs = excluded_mem = []
+        if mem_dir.is_dir():
+            all_dmp = list(mem_dir.rglob("*.dmp"))
+            mem_minidumps = [{"path": str(f), "size_bytes": f.stat().st_size}
+                             for f in all_dmp]
+    dumps = [Path(str(r.get("path") or "")) for r in mem_minidumps
+             if str(r.get("path") or "")]
     mh = (pm.get("memory_harvest") or {}) if isinstance(pm, dict) else {}
     pe_sieve_findings = None
     if mem_dir.is_dir():
-        scan_reports = sorted(mem_dir.rglob("scan_report.json"))
-        if scan_reports:
-            patched = iat_hooked = implanted_pe = implanted_shc = modified_total = 0
-            pids_scanned: list[int] = []
-            for sr_path in scan_reports:
-                sr = _read(sr_path)
-                if not isinstance(sr, dict):
-                    continue
-                if sr.get("pid") is not None:
-                    pids_scanned.append(int(sr["pid"]))
-                mod = ((sr.get("scanned") or {}).get("modified") or {})
-                modified_total += int(mod.get("total") or 0)
-                patched += int(mod.get("patched") or 0)
-                iat_hooked += int(mod.get("iat_hooked") or 0)
-                implanted_pe += int(mod.get("implanted_pe") or 0)
-                implanted_shc += int(mod.get("implanted_shc") or 0)
-            frida_present = any("frida-agent" in f.name.lower() for f in mem_dir.rglob("*.dll"))
+        # Prefer the classified manifest's summary; fall back to direct scan
+        # reports when an old pack has no manifest.
+        pss = memory_manifest.get("pe_sieve_summary") if isinstance(
+            memory_manifest, dict) else None
+        if isinstance(pss, dict) and int(pss.get("scan_reports_count") or 0) > 0:
             pe_sieve_findings = {
-                "pids_scanned": pids_scanned,
-                "modified_total": modified_total,
-                "patched": patched,
-                "iat_hooked": iat_hooked,
-                "implanted_pe": implanted_pe,
-                "implanted_shc": implanted_shc,
-                "frida_present": frida_present,
-                "note": ("frida-agent.dll detected in scanned process; API hook "
-                         "trampolines account for patched/shellcode artifacts unless correlated"
-                         if frida_present else "scanned process memory anomalies"),
+                "pids_scanned": list(pss.get("pids_scanned") or []),
+                "modified_total": int(pss.get("modified") or 0),
+                "patched": int(pss.get("patched") or 0),
+                "iat_hooked": int(pss.get("iat_hooked") or 0),
+                "implanted_pe": int(pss.get("implanted_pe") or 0),
+                "implanted_shc": int(pss.get("implanted_shc") or 0),
+                "frida_present": bool(pss.get("frida_present")),
+                "scan_reports_count": int(pss.get("scan_reports_count") or 0),
+                "sources": pss.get("sources") or [],
+                "note": ("classified pe-sieve/hollows_hunter summary"
+                         if not pss.get("frida_present") else
+                         "frida-agent.dll detected in scanned process; API hook "
+                         "trampolines account for patched/shellcode artifacts unless correlated"),
             }
+        else:
+            scan_reports = sorted(mem_dir.rglob("scan_report.json"))
+            root_report = mem_dir / "pe_sieve_report.json"
+            if root_report.is_file():
+                scan_reports.append(root_report)
+            if scan_reports:
+                patched = iat_hooked = implanted_pe = implanted_shc = modified_total = 0
+                pids_scanned: list[int] = []
+                for sr_path in scan_reports:
+                    raw = _read(sr_path)
+                    if not isinstance(raw, dict):
+                        continue
+                    sr = raw.get("scan_report") if isinstance(
+                        raw.get("scan_report"), dict) else raw
+                    if sr.get("pid") is not None:
+                        try:
+                            pids_scanned.append(int(sr["pid"]))
+                        except (TypeError, ValueError):
+                            pass
+                    mod = ((sr.get("scanned") or {}).get("modified") or {})
+                    modified_total += int(mod.get("total") or 0)
+                    patched += int(mod.get("patched") or 0)
+                    iat_hooked += int(mod.get("iat_hooked") or 0)
+                    implanted_pe += int(mod.get("implanted_pe") or 0)
+                    implanted_shc += int(mod.get("implanted_shc") or 0)
+                frida_present = any("frida-agent" in f.name.lower()
+                                    for f in mem_dir.rglob("*.dll"))
+                pe_sieve_findings = {
+                    "pids_scanned": pids_scanned,
+                    "modified_total": modified_total,
+                    "patched": patched,
+                    "iat_hooked": iat_hooked,
+                    "implanted_pe": implanted_pe,
+                    "implanted_shc": implanted_shc,
+                    "frida_present": frida_present,
+                    "note": ("frida-agent.dll detected in scanned process; API hook "
+                             "trampolines account for patched/shellcode artifacts unless correlated"
+                             if frida_present else "scanned process memory anomalies"),
+                }
+    triage = _triage_dumps(dyn_dir, dumps,
+                           memory_manifest=memory_manifest,
+                           run_id=(stage_status.get("run_id")
+                                   if isinstance(stage_status, dict) else None),
+                           sha=sha)
     findings["memory"] = {
-        "dumps": len(dumps),
-        "bytes": sum(f.stat().st_size for f in dumps if f.is_file()),
+        "dumps": len(mem_minidumps),
+        "bytes": sum(int(r.get("size_bytes") or 0) for r in mem_minidumps),
+        "memory_minidumps": len(mem_minidumps),
+        "unpacked_pe_dumps": len(unpacked_pes),
+        "shellcode_blobs": len(shellcode_blobs),
+        "excluded_artifacts": len(excluded_mem),
+        "artifact_counts": {
+            "memory_minidumps": len(mem_minidumps),
+            "unpacked_pe_dumps": len(unpacked_pes),
+            "shellcode_blobs": len(shellcode_blobs),
+            "excluded_artifacts": len(excluded_mem),
+        },
         "harvest_ok": mh.get("ok"),
         "harvest_reason": mh.get("reason"),
         "windbg_analysis": {
@@ -677,10 +742,53 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
                        "failed" if windbg.get("error") else "not_run"),
             "highlights": windbg.get("highlights") or {},
             "analyzer": windbg.get("analyzer"),
+            "dump": (Path(str(windbg.get("dump"))).name
+                     if windbg.get("dump") else None),
             "reason": windbg.get("skipped") or windbg.get("error"),
         },
-        "triage": _triage_dumps(dyn_dir, dumps),
+        "triage": triage,
         **({"pe_sieve_findings": pe_sieve_findings} if pe_sieve_findings is not None else {}),
+    }
+    if triage.get("timed_out"):
+        limitations.append(
+            "memory-dump YARA triage hit its wall/time budget; unscanned dump "
+            "contents remain unknown, not clean")
+    if (mem_minidumps and windbg.get("skipped")
+            and "cdb" in str(windbg.get("skipped")).lower()):
+        limitations.append(
+            "WinDbg host analysis unavailable (local cdb.exe missing); "
+            f"{len(mem_minidumps)} full minidump(s) were not interpreted")
+    _floor_rules: list[str] = []
+    _floor_sources: list[str] = []
+    _floor_candidates: list[tuple[str, dict]] = []
+    _qdoc = _read(root_mode / "quick" / "quick.json") or {}
+    if isinstance(_qdoc, dict):
+        _floor_candidates.append(("quick", _qdoc.get("evidence") or {}))
+    _ddoc = _read(root_mode / "deep" / "deep.json") or {}
+    if isinstance(_ddoc, dict):
+        _floor_candidates.append(("deep", _ddoc.get("evidence") or _ddoc))
+    # Union evidence across sibling mode sections when a full pack exists.
+    _sha_root = root_mode.parent
+    for _sib in ("static", "agentic", "dbg"):
+        if _sib == root_mode.name:
+            continue
+        _sdoc = _read(_sha_root / _sib / "quick" / "quick.json") or {}
+        if isinstance(_sdoc, dict) and _sdoc.get("evidence"):
+            _floor_candidates.append((_sib, _sdoc.get("evidence") or {}))
+    for _source, _ev in _floor_candidates:
+        _f = curated_yara_floor_from_evidence(_ev if isinstance(_ev, dict) else {})
+        if _f.get("applied"):
+            _floor_sources.append(_source)
+            for _r in _f.get("rules") or []:
+                if _r not in _floor_rules:
+                    _floor_rules.append(_r)
+    findings["curated_yara_floor"] = {
+        "applied": bool(_floor_rules),
+        "level": "malicious" if _floor_rules else None,
+        "rules": _floor_rules[:10],
+        "sources": _floor_sources,
+        "policy": ("family-distinctive curated YARA cannot be cleared by "
+                   "dynamic evidence"),
     }
     # A PE that pe-sieve found loaded in the sample process without a backing
     # file (implanted_pe) is in-memory code execution, not a mere file write.

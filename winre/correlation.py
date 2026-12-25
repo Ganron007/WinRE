@@ -13,6 +13,17 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .memory_classifier import (
+    discover_artifacts,
+    load_memory_manifest,
+    write_memory_manifest,
+)
+from .noise import (
+    is_background_host,
+    is_generic_api_or_crt_string,
+    is_os_or_frida_path,
+)
+
 _FILELIKE_HOST_SUFFIXES = frozenset({
     "dll", "exe", "sys", "ocx", "cpl", "drv", "efi", "scr",
     "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
@@ -238,6 +249,73 @@ def _observations(dyn: Path, fr: dict, ni: dict) -> list[dict]:
     return observations
 
 
+def _should_persist_manifest(dyn: Path) -> bool:
+    """Never mutate shipped test fixtures while still caching real packs."""
+    try:
+        repo = Path(__file__).resolve().parents[1]
+        d = Path(dyn).resolve()
+        fixtures = (repo / "tests" / "fixtures").resolve()
+        if d == fixtures or fixtures in d.parents:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _compact_windbg_summary(dyn: Path) -> dict:
+    wb = _read(dyn / "windbg_analysis.json")
+    nt = _read(dyn / "ntdll_integrity.json")
+    if not wb and not nt:
+        return {"status": "not_run"}
+    status = "not_run"
+    if wb.get("ok") is True:
+        status = "completed"
+    elif wb.get("timed_out"):
+        status = "failed"
+    elif wb.get("skipped"):
+        reason = str(wb.get("skipped") or "")
+        status = "not_applicable" if "no dump" in reason.lower() else "unavailable"
+    elif wb.get("error"):
+        status = "failed"
+    return {
+        "status": status,
+        "ok": wb.get("ok") is True,
+        "analyzer": wb.get("analyzer"),
+        "dump": (Path(str(wb.get("dump"))).name if wb.get("dump") else None),
+        "dump_size": wb.get("dump_size"),
+        "highlights": wb.get("highlights") or {},
+        "error": wb.get("error") or wb.get("skipped"),
+        "ntdll_integrity": (
+            {"status": nt.get("status"), "ok": nt.get("ok"),
+             "checked": nt.get("checked"), "tampered": nt.get("tampered")}
+            if isinstance(nt, dict) and nt else None),
+    }
+
+
+def _revai_dump_record(rec: dict) -> dict:
+    return {
+        "path": str(rec.get("path") or "").replace("\\", "/"),
+        "sha256": str(rec.get("sha256") or ""),
+        "size_bytes": int(rec.get("size_bytes") or 0),
+        "producer": rec.get("producer"),
+        "source_tool": rec.get("source_tool"),
+        "source_class": rec.get("source_class"),
+        "va": str(rec.get("va")) if rec.get("va") is not None else None,
+        "module": rec.get("module") or rec.get("module_file"),
+        "dump_kind": rec.get("dump_kind"),
+        "artifact_class": rec.get("artifact_class"),
+        "is_pe": rec.get("is_pe"),
+        "pe_valid": rec.get("pe_valid"),
+        "imports_count": rec.get("imports_count"),
+        "machine": rec.get("machine"),
+        "is_shellcode": rec.get("is_shellcode"),
+        "pid": rec.get("pid"),
+        "kind": rec.get("dump_kind") or rec.get("artifact_class"),
+        "dup_of": rec.get("dup_of"),
+        "excluded_reason": rec.get("excluded_reason"),
+    }
+
+
 def _build_revai_leads(
     root: Path,
     dyn: Path,
@@ -246,101 +324,46 @@ def _build_revai_leads(
     *,
     run_id: str | None = None,
 ) -> dict:
-    """Build the versioned `revai_leads` block consumed by RevAI RE-4."""
+    """Build the versioned v2 `revai_leads` block (strict 4-bucket split)."""
     meta = _read(dyn / "META.json")
     deep = _read(root / "deep" / "deep.json")
-    unpacked_dumps: list[dict] = []
-    seen_dumps: set[str] = set()
-
-    def _add_dump(rel_path: str | None, source_tool: str, va: str | None = None, sha_val: str | None = None) -> None:
-        if not rel_path:
-            return
-        norm = str(rel_path).replace("\\", "/")
-        if norm in seen_dumps:
-            return
-        seen_dumps.add(norm)
-        full = root / norm if (root / norm).is_file() else (dyn / norm)
-        digest = sha_val or (sha256_file(full) if full.is_file() else "")
-        unpacked_dumps.append({
-            "path": norm,
-            "sha256": digest,
-            "va": str(va) if va else None,
-            "source_tool": source_tool,
-        })
-
-    unpack_meta = meta.get("unpack_artifact") if isinstance(meta.get("unpack_artifact"), dict) else {}
-    if unpack_meta.get("path"):
-        _add_dump(unpack_meta.get("path"), "unpack_artifact", unpack_meta.get("oep") or unpack_meta.get("va"), unpack_meta.get("sha256"))
-    for key in ("x64dbg_oep", "x64dbg_wpm_dump", "x64dbg_crypt_dump"):
-        blk = meta.get(key) if isinstance(meta.get(key), dict) else {}
-        if blk.get("dump_path") or blk.get("path"):
-            _add_dump(blk.get("dump_path") or blk.get("path"), key, blk.get("oep") or blk.get("va") or blk.get("address"), blk.get("sha256"))
-    dbg_run = deep.get("debug_run") if isinstance(deep.get("debug_run"), dict) else {}
-    for key in ("x64dbg_oep", "x64dbg_wpm_dump", "x64dbg_crypt_dump"):
-        blk = dbg_run.get(key) if isinstance(dbg_run.get(key), dict) else {}
-        if blk.get("dump_path") or blk.get("path"):
-            _add_dump(blk.get("dump_path") or blk.get("path"), key, blk.get("oep") or blk.get("va") or blk.get("address"), blk.get("sha256"))
-
-    # Harvest pe-sieve process_<pid>/ scan & dump reports (plus root pe_sieve_report.json
-    # fallback when the process exited before a process_<pid> dump dir was emitted).
-    pe_sieve_summary: dict = {"scanned": 0, "modified": 0, "patched": 0, "implanted_shc": 0, "scan_reports_count": 0}
-    dyn_mem_root = dyn / "memory"
-    if dyn_mem_root.is_dir():
-        report_paths = list(sorted(dyn_mem_root.rglob("scan_report.json")))
-        root_pe_sieve = dyn_mem_root / "pe_sieve_report.json"
-        if root_pe_sieve.is_file():
-            report_paths.append(root_pe_sieve)
-        for sr_path in report_paths:
-            sr_raw = _read(sr_path)
-            if not isinstance(sr_raw, dict) or not sr_raw:
-                continue
-            sr = sr_raw.get("scan_report") if isinstance(sr_raw.get("scan_report"), dict) else sr_raw
-            scanned_blk = sr.get("scanned") if isinstance(sr.get("scanned"), dict) else {}
-            if not scanned_blk and not isinstance(sr.get("modified"), dict):
-                continue
-            pe_sieve_summary["scan_reports_count"] += 1
-            pe_sieve_summary["scanned"] = max(
-                int(pe_sieve_summary.get("scanned") or 0),
-                int(scanned_blk.get("total") or 0),
-            )
-            mod = scanned_blk.get("modified") or {}
-            if isinstance(mod, dict):
-                pe_sieve_summary["modified"] = max(pe_sieve_summary["modified"], int(mod.get("total") or 0))
-                pe_sieve_summary["patched"] = max(pe_sieve_summary["patched"], int(mod.get("patched") or 0))
-                pe_sieve_summary["implanted_shc"] = max(pe_sieve_summary["implanted_shc"], int(mod.get("implanted_shc") or 0))
-        for dr_path in sorted(dyn_mem_root.rglob("dump_report.json")):
-            dr = _read(dr_path)
-            if not isinstance(dr, dict):
-                continue
-            for item in (dr.get("dumps") or []):
-                if not isinstance(item, dict):
-                    continue
-                fname = str(item.get("dump_file") or "").strip()
-                if not fname or "frida-agent" in fname.lower():
-                    continue
-                fpath = dr_path.parent / fname
-                if not fpath.is_file():
-                    continue
-                rel = fpath.relative_to(root).as_posix()
-                _add_dump(rel, "pe_sieve", item.get("module"))
-        for dmp_path in sorted(dyn_mem_root.rglob("*.dmp")):
-            if dmp_path.is_file():
-                _add_dump(dmp_path.relative_to(root).as_posix(), "pe_sieve", None)
-    for _unp_root in (root / "dbg", root / "dynamic", dyn):
-        if _unp_root.is_dir():
-            for _up in sorted(_unp_root.rglob("x64_sample_*_unpacked.exe")):
-                if _up.is_file():
-                    _add_dump(_up.relative_to(root).as_posix(), "x64dbg_unpack", None)
+    memory_manifest = load_memory_manifest(dyn)
+    if not isinstance(memory_manifest, dict):
+        memory_manifest = discover_artifacts(root, dyn, deep=deep)
+        if _should_persist_manifest(dyn):
+            try:
+                write_memory_manifest(dyn, memory_manifest)
+            except Exception:
+                pass
+    unpacked_pe_records = list(memory_manifest.get("unpacked_pe_dumps") or [])
+    shellcode_records = list(memory_manifest.get("shellcode_blobs") or [])
+    minidump_records = list(memory_manifest.get("memory_minidumps") or [])
+    excluded_records = list(memory_manifest.get("excluded_artifacts") or [])
+    unpacked_pe_dumps = [_revai_dump_record(r) for r in unpacked_pe_records]
+    shellcode_blobs = [_revai_dump_record(r) for r in shellcode_records]
+    memory_minidumps = [_revai_dump_record(r) for r in minidump_records]
+    excluded_artifacts = [
+        {**_revai_dump_record(r),
+         "reason": r.get("excluded_reason"),
+         "excluded_reason": r.get("excluded_reason"),
+         "dup_of": r.get("dup_of")}
+        for r in excluded_records
+    ]
+    pe_sieve_summary = dict(memory_manifest.get("pe_sieve_summary") or {})
+    pe_sieve_summary.setdefault("scanned", 0)
+    pe_sieve_summary.setdefault("modified", 0)
+    pe_sieve_summary.setdefault("patched", 0)
+    pe_sieve_summary.setdefault("iat_hooked", 0)
+    pe_sieve_summary.setdefault("implanted_pe", 0)
+    pe_sieve_summary.setdefault("implanted_shc", 0)
+    pe_sieve_summary.setdefault("scan_reports_count", 0)
+    pe_sieve_summary.setdefault("sources", [])
+    pe_sieve_summary.setdefault("frida_present", False)
 
     def _is_frida_or_os_noise_path(val: str) -> bool:
-        low = str(val or "").strip().lower()
-        return (
-            not low
-            or ("\\temp\\frida-" in low and "symsrv.dll" in low)
-            or low.endswith("\\tzres.dll")
-            or "winsock2\\parameters" in low
-            or "frida-agent" in low
-        )
+        return (not str(val or "").strip()
+                or is_os_or_frida_path(str(val))
+                or is_generic_api_or_crt_string(str(val)))
 
     decoded_strings = sorted({
         str(s).strip()
@@ -348,29 +371,22 @@ def _build_revai_leads(
         if str(s).strip() and not _is_frida_or_os_noise_path(str(s))
     })[:120]
 
-    _noise_hosts = {
-        "ecs.office.com", "ctldl.windowsupdate.com", "dns.msftncsi.com",
-        "g.live.com", "mobile.events.data.microsoft.com",
-        "clients.config.office.net", "officeclient.microsoft.com",
-        "slscr.update.microsoft.com",
-    }
-    _noise_suffixes = (
-        ".in-addr.arpa", ".ip6.arpa", ".local",
-        ".c.lencr.org", ".lencr.org", ".digicert.com",
-        ".sectigo.com", ".globalsign.com", ".verisign.com", ".letsencrypt.org",
-        ".microsoft.com", ".windowsupdate.com", ".windows.com",
-        ".msftncsi.com", ".office.com", ".office.net", ".live.com",
-    )
     def _is_noise_c2(val: str) -> bool:
         low = str(val or "").strip().lower()
         if not low:
             return True
-        host = low.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
-        if host in _noise_hosts:
+        if is_background_host(low):
+            return True
+        host = low.split("://", 1)[-1].split("/", 1)[0]
+        if host.startswith("["):
+            host = host.split("]", 1)[0].lstrip("[")
+        elif host.count(":") == 1:
+            host = host.split(":", 1)[0]
+        if host in ("", "localhost", "0.0.0.0"):
             return True
         if host.startswith(("ocsp.", "crl.", "224.", "239.", "ff02::", "127.")):
             return True
-        if host.endswith(_noise_suffixes):
+        if host.endswith((".in-addr.arpa", ".ip6.arpa", ".local", ".arpa")):
             return True
         return False
 
@@ -410,21 +426,39 @@ def _build_revai_leads(
     dropped_files = sorted({
         str(o.get("value") or "")
         for o in observations
-        if o.get("kind") == "path" and o.get("value") and not _is_frida_or_os_noise_path(str(o.get("value")))
+        if o.get("kind") == "path" and o.get("value")
+        and not _is_frida_or_os_noise_path(str(o.get("value")))
     })[:80]
     attributed_writes = sorted({
         str(e.get("path") or "")
         for e in (fr.get("file_events") or [])
         if isinstance(e, dict) and e.get("write_succeeded") and e.get("path")
+        and not _is_frida_or_os_noise_path(str(e.get("path")))
     })[:80]
 
-    sha_val = str(meta.get("sha256") or _read(root / "META.json").get("sha256") or root.parent.name if len(root.parent.name) == 64 else "")
+    raw_sha = str(meta.get("sha256")
+                  or _read(root / "META.json").get("sha256") or "").strip().lower()
+    if not raw_sha:
+        for cand in (root.parent.name, root.name):
+            if len(cand) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", cand):
+                raw_sha = cand.lower()
+                break
     return {
-        "schema": "winre-revai-leads/v1",
+        "schema": "winre-revai-leads/v2",
         "run_id": run_id or meta.get("run_id"),
-        "sha256": sha_val,
-        "unpacked_dumps": unpacked_dumps,
+        "sha256": raw_sha,
+        # Strictly equal to genuinely exported PE dumps only.
+        "unpacked_dumps": list(unpacked_pe_dumps),
+        "unpacked_pe_dumps": unpacked_pe_dumps,
+        "shellcode_blobs": shellcode_blobs,
+        "memory_minidumps": memory_minidumps,
+        "excluded_artifacts": excluded_artifacts,
+        "memory_manifest": {
+            "schema": memory_manifest.get("schema"),
+            "counts": memory_manifest.get("counts"),
+        },
         "pe_sieve_summary": pe_sieve_summary,
+        "windbg_summary": _compact_windbg_summary(dyn),
         "frida_decoded_strings": decoded_strings,
         "c2_endpoints": c2_endpoints,
         "network_callers": network_callers[:40],

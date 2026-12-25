@@ -35,12 +35,19 @@ def test_detonation_decides_when_it_saw_the_sample_run():
     assert "drop:payload.exe" in out["basis"]
 
 
-def test_a_benign_detonation_overrides_a_malicious_static_call():
-    """It executed and was clean; that is stronger than a string match."""
+def test_a_benign_detonation_cannot_clear_a_definite_malicious_static_finding():
+    """Dynamic benign is a named downgrade conflict, not silent erasure.
+
+    P1-1: a dynamic benign/unknown result must never clear a definite
+    static/agentic malicious finding; the conflict is explicit and the
+    composite stays malicious.
+    """
     out = compose.compose({"static": _f("static", MALICIOUS),
                            "dynamic": _f("dynamic", BENIGN, conf="high")})
-    assert out["level"] == BENIGN
-    assert out["deciding_mode"] == "dynamic"
+    assert out["level"] == MALICIOUS
+    assert out["deciding_mode"] == "static"
+    assert any(c.get("kind") == "downgrade" and "dynamic" in (c.get("from"), c.get("to"))
+               for c in out["conflicts"])
 
 
 def test_static_alone_is_labelled_as_such():

@@ -59,10 +59,13 @@ sample = Path(sys.argv[1])
 out = {"ghidra": {}, "ida": {}, "malcat": {}}
 py = sys.executable
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from winre.process_util import run_bounded  # noqa: E402
 
 def run(script, *args, timeout=1800):
-    p = subprocess.run([py, str(script), *args], capture_output=True, text=True,
-                       timeout=timeout, encoding="utf-8", errors="replace")
+    p = run_bounded([py, str(script), *args], timeout=timeout,
+                    max_output_bytes=32 * 1024 * 1024)
+    if getattr(p, "timed_out", False):
+        return {"ok": False, "error": f"timeout after {timeout}s"}
     try:
         return json.loads(p.stdout)
     except json.JSONDecodeError:
@@ -240,6 +243,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from winre.evidence import MODES  # the four producer modes (design section 3)
+from winre.process_util import run_bounded  # bounded tree-kill runner
 
 sha = sys.argv[1]
 sample = sys.argv[2]
@@ -308,16 +312,58 @@ if dll_entry:
     # the PE header and ignores it for an executable
     cmd += ["--dll-entry", dll_entry]
 print(f"run_id={run_id or 'none'}")
+_deadline_epoch = None
 try:
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env,
-                       cwd=str(pipeline),
-                       timeout=int(max_seconds) + 600,
-                       encoding="utf-8", errors="replace")
+    _raw_deadline = (env.get("WINRE_DEADLINE_EPOCH") or "").strip()
+    if _raw_deadline:
+        _deadline_epoch = float(_raw_deadline)
+except (TypeError, ValueError):
+    _deadline_epoch = None
+if _deadline_epoch is None:
+    import time as _time
+    _deadline_epoch = _time.time() + int(max_seconds) + 600
+    env["WINRE_DEADLINE_EPOCH"] = str(_deadline_epoch)
+    env["WINRE_DEADLINE_UTC"] = _time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", _time.gmtime(_deadline_epoch))
+
+
+def _stale_sweep():
+    """Kill the guest-side job tree and any collector left by a timeout."""
+    for _im in ("sample.exe", "frida-helper-64.exe", "frida-helper-32.exe",
+                "fakenet.exe", "Procmon64.exe", "Procmon.exe",
+                "Procdump64.exe", "hollows_hunter.exe", "pe-sieve.exe",
+                "idasql.exe", "ghidrasql.exe", "java.exe",
+                "windbg.exe", "x64dbg.exe", "x32dbg.exe"):
+        try:
+            run_bounded(["taskkill", "/F", "/IM", _im, "/T"], timeout=15)
+        except Exception:
+            pass
+    try:
+        _ps = (
+            "Get-CimInstance Win32_Process | Where-Object { "
+            "$_.CommandLine -match '_monitor_suspended|_input_jiggle|"
+            "_delayed_procdump' } | ForEach-Object { "
+            "taskkill /F /T /PID $_.ProcessId 2>$null }")
+        run_bounded(["powershell", "-NoProfile", "-Command", _ps], timeout=30)
+    except Exception:
+        pass
+
+
+try:
+    import time as _time
+    _remaining = int(_deadline_epoch - _time.time())
+    _timeout = max(30, min(int(max_seconds) + 600, _remaining))
+    r = run_bounded(cmd, timeout=_timeout, env=env,
+                    cwd=str(pipeline), raise_on_timeout=True)
     print(f"RC={r.returncode}")
     print((r.stdout or "")[-600:])
     if r.returncode != 0 and r.stderr:
         print((r.stderr or "")[-600:])
 except subprocess.TimeoutExpired:
     print("RC=-1 TIMEOUT")
+    _stale_sweep()
+except Exception as _exc:
+    print(f"RC=-1 {type(_exc).__name__}: {_exc}")
+    _stale_sweep()
 '''
 

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from ..process_util import run_bounded
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 def flare_cfg() -> dict:
     """Execution-plane connection config for direct access on the lab network."""
@@ -56,10 +59,14 @@ def _scp_base(cfg: dict) -> list[str]:
 
 def ssh_run(cfg: dict, remote_cmd: str, timeout: int = 600) -> subprocess.CompletedProcess:
     """Run a command on the FlareVM (quoted as ONE remote command string)."""
-    return subprocess.run(_ssh_base(cfg) + [remote_cmd],
-                          stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, timeout=timeout, encoding="utf-8",
-                          errors="replace")
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        # Preserve monkeypatched subprocess.run test seams.
+        return subprocess.run(_ssh_base(cfg) + [remote_cmd],
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=timeout, encoding="utf-8",
+                              errors="replace")
+    return run_bounded(_ssh_base(cfg) + [remote_cmd], timeout=timeout,
+                       raise_on_timeout=True)
 
 
 def ssh_ps(cfg: dict, script: str, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -77,8 +84,7 @@ def ssh_ps(cfg: dict, script: str, timeout: int = 120) -> subprocess.CompletedPr
 def scp_to(cfg: dict, local: Path, remote: str) -> None:
     cmd = _scp_base(cfg) + [
         str(local), f"{cfg['user']}@{cfg['host']}:{remote}"]
-    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                       text=True, timeout=600)
+    r = run_bounded(cmd, timeout=600, raise_on_timeout=True)
     if r.returncode != 0:
         raise RuntimeError(f"scp to flare failed: {r.stderr[:300]}")
 
@@ -94,8 +100,7 @@ def scp_from(cfg: dict, remote: str, local: Path,
     if recursive:
         cmd.append("-r")
     cmd += [f"{cfg['user']}@{cfg['host']}:{remote}", str(local)]
-    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                       text=True, timeout=900)
+    r = run_bounded(cmd, timeout=900, raise_on_timeout=True)
     if r.returncode != 0:
         raise RuntimeError(f"scp from flare failed: {r.stderr[:300]}")
 

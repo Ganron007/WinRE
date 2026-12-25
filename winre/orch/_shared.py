@@ -63,9 +63,9 @@ LOCK_PATH = Path(os.environ.get("WINRE_ORCH_LOCK", r"C:\WinRE\lock\orchestrator.
 
 STALE_IMAGES = (
     "sample.exe", "frida-helper-64.exe", "frida-helper-32.exe",
-    "fakenet.exe", "Procmon64.exe", "Procmon.exe",
+    "fakenet.exe", "Procmon64.exe", "Procmon.exe", "Procdump64.exe",
     "hollows_hunter.exe", "pe-sieve.exe",
-    "idasql.exe", "java.exe",
+    "idasql.exe", "ghidrasql.exe", "java.exe",
     "windbg.exe", "x64dbg.exe", "x32dbg.exe",
 )
 

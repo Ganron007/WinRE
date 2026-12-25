@@ -1,10 +1,12 @@
-"""winre.transport.stages — submodule of winre.remote_driver (v2.0.0)."""
+"""winre.transport.stages - submodule of winre.remote_driver (v2.0.0)."""
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from ..budget import BudgetExceeded, RunBudget
 
 def remote_quick(sample_name: str, pack: EvidencePack, cfg: dict, *,
-                 remote_sample: str | None = None) -> dict:
+                 remote_sample: str | None = None,
+                 budget: RunBudget | None = None) -> dict:
     """SSH: run the quick SQL wrappers on the VM via a helper script, pull JSON back.
 
     Uses a remote helper .py (scp'd) instead of nested inline quoting — the
@@ -12,6 +14,22 @@ def remote_quick(sample_name: str, pack: EvidencePack, cfg: dict, *,
     """
     t0 = time.time()
     py = _remote_py(cfg)
+    quick_ssh_timeout = 2100
+    if budget is not None:
+        try:
+            quick_ssh_timeout = budget.cap_timeout(2100, scope="remote_quick")
+        except BudgetExceeded as exc:
+            failed = stage_result("quick", False, error=str(exc),
+                                  reason_code="wall_clock_budget",
+                                  budget_exhausted=True,
+                                  budget=budget.as_dict())
+            pack.write("quick", "quick.json", {
+                "evidence": {}, "verdict": "unknown",
+                "tool_failures": [str(exc)], "budget_exhausted": True})
+            pack.write("quick", "META.json", failed)
+            return {**failed, "evidence": {}, "verdict": "unknown",
+                    "failures": [str(exc)], "warnings": [],
+                    "capability_census": None, "budget_exhausted": True}
     try:
         remote_sample = _verified_remote_sample(
             pack, sample_name, cfg, supplied_path=remote_sample)
@@ -35,7 +53,7 @@ def remote_quick(sample_name: str, pack: EvidencePack, cfg: dict, *,
     cmd = (f'powershell -NoProfile -ExecutionPolicy Bypass -Command "& {py} '
            f'{cfg["remote_pipeline"]}\\winre\\_remote_quick_helper.py '
            f'"{remote_sample}" --json 2>&1"')
-    r = ssh_run(cfg, cmd, timeout=2100)
+    r = ssh_run(cfg, cmd, timeout=quick_ssh_timeout)
     evidence: dict = {}
     parsed = False
     if r.returncode == 0:
@@ -125,7 +143,10 @@ def remote_quick(sample_name: str, pack: EvidencePack, cfg: dict, *,
         verdict=verdict, tool_failures=tool_failures,
         tool_warnings=warnings, capability_census=quick_census,
         fallback=not ok, elapsed_s=round(time.time() - t0, 1)))
-    return {"evidence": evidence, "verdict": verdict,
+    return {"ok": ok, "error": None if ok else "quick helper failed or required Ghidra census missing",
+            "reason_code": (None if ok else "quick_helper_failed"),
+            "budget_exhausted": False,
+            "evidence": evidence, "verdict": verdict,
             "failures": tool_failures, "warnings": warnings,
             "capability_census": quick_census}
 
@@ -188,6 +209,9 @@ def _requested_sources(pack, meta: dict) -> dict:
         "pe_sieve": {"requested": bool(meta.get("pe_sieve_ran") or
                                          meta.get("pe_sieve_enabled")),
                       "required": False},
+        "hollows_hunter": {"requested": bool(
+            meta.get("hollows_hunter_requested") or
+            meta.get("hollows_hunter_ran")), "required": False},
         "x64dbg": {"requested": bool((meta.get("x64dbg_dump") or {}).get("attempted")),
                    "required": False},
         "windbg": {"requested": dyn, "required": False},
@@ -274,6 +298,7 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
                    clock: dict | None = None,
                    remote_sample: str | None = None,
                    run_id: str | None = None,
+                   budget: RunBudget | None = None,
                    require_external_capture: bool = False,
                    dll_entry: str | None = None) -> dict:
     """SSH: run orchestrator --mode local on the VM via helper, scp pack back."""
@@ -450,7 +475,15 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
             _dll_entry_arg = f" '--dll-entry={_clean_entry}'"
     _capture_env = (f"$env:WINRE_NETWORK_MODE='{capture_mode}'; "
                     if capture_session else "")
+    _budget_window = int(max_seconds) + 700
+    if budget is not None:
+        _budget_window = max(30, min(_budget_window, int(budget.remaining())))
+    _deadline_epoch = int(time.time()) + _budget_window
+    _deadline_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                  time.gmtime(_deadline_epoch))
     _script = (_capture_env + f"$env:WINRE_SNAPSHOT_GATE='{_sg.mode()}'; "
+               + f"$env:WINRE_DEADLINE_EPOCH='{_deadline_epoch}'; "
+               + f"$env:WINRE_DEADLINE_UTC='{_deadline_utc}'; "
                + _marker_fwd
                + f"& '{py}' "
                f"'{cfg['remote_pipeline']}\\winre\\_remote_dynamic_helper.py' "
@@ -462,7 +495,7 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
                f' --run-id={run_id}'
                + _dll_entry_arg)
     try:
-        r = ssh_ps(cfg, _script, timeout=int(max_seconds) + 700)
+        r = ssh_ps(cfg, _script, timeout=_budget_window)
     except Exception as e:
         r = subprocess.CompletedProcess(
             args=[], returncode=-1, stdout="",
@@ -723,7 +756,7 @@ def remote_dynamic(sample_name: str, sha: str, pack: EvidencePack, cfg: dict,
     if transfer_complete and fresh:
         try:
             from .. import analysis as _analysis
-            post_analysis = _analysis.run(pack.stages["dynamic"])
+            post_analysis = _analysis.run(pack.stages["dynamic"], budget=budget)
         except Exception as e:
             post_analysis = {"error": f"{type(e).__name__}: {e}"}
 
@@ -791,7 +824,8 @@ def remote_deep(sample_name: str, pack: EvidencePack, cfg: dict, dry_llm: bool,
                 mode: str = "agentic",
                 remote_sample: str | None = None,
                 local_sample_path: str | Path | None = None,
-                run_id: str = "") -> dict:
+                run_id: str = "",
+                budget: RunBudget | None = None) -> dict:
     """Deep dive from the control plane.
 
     mode="agentic" (default): LangGraph ReAct agent over the static toolset
@@ -859,7 +893,21 @@ def remote_deep(sample_name: str, pack: EvidencePack, cfg: dict, dry_llm: bool,
                 json.dumps(debug_capture, indent=2) + "\n", encoding="utf-8")
     try:
         quick_ev = pack.read("quick", "quick.json")
-        if mode == "static":
+        if budget is not None and budget.expired():
+            def _roles_snapshot() -> dict:
+                try:
+                    return llm_client.resolved()
+                except Exception as exc:
+                    return {"error": f"role resolution failed: {str(exc)[:120]}"}
+            agent_result = {
+                "verdict": None, "source": "deterministic_fallback",
+                "history": [], "llm_analysis": "wall-clock budget exhausted",
+                "fallback_reason": "wall_clock_budget",
+                "budget_exhausted": True, "reason_code": "wall_clock_budget",
+                "budget": budget.as_dict(), "capability_census": None,
+                "tool_failures": [], "llm_roles": _roles_snapshot(),
+            }
+        elif mode == "static":
             from winre.static_deep import run_static_deep_dive
             agent_result = run_static_deep_dive(
                 sample_name, sha or sample_name,
@@ -876,7 +924,8 @@ def remote_deep(sample_name: str, pack: EvidencePack, cfg: dict, dry_llm: bool,
                                                    dynamic=dynamic,
                                                    available_tools=names,
                                                    quick=quick_ev,
-                                                   remote_sample=remote_sample)
+                                                   remote_sample=remote_sample,
+                                                   budget=budget)
         history = []
         for h in (agent_result.get("history") or [])[:80]:
             entry = {"step": h.get("step"), "tool": h.get("tool"),
@@ -913,10 +962,14 @@ def remote_deep(sample_name: str, pack: EvidencePack, cfg: dict, dry_llm: bool,
             "dbg_ensure": agent_result.get("dbg_ensure"),
             # per-role models actually used (RevAI handoff item 7)
             "llm_roles": agent_result.get("llm_roles"),
+            "budget_exhausted": bool(agent_result.get("budget_exhausted")),
+            "reason_code": agent_result.get("reason_code"),
+            "budget": agent_result.get("budget"),
         }
         # pull the unpack artifact into the pack (it lives on the VM otherwise)
         art = _pull_unpack_artifact(cfg, pack,
-                                    agent_result.get("unpack_prepass"))
+                                    agent_result.get("unpack_prepass"),
+                                    local_sample_path=local_sample_path)
         if art:
             out["unpack_artifact"] = art
         # Refresh x64dbg MCP visibility from the on-demand ensure outcome so
@@ -1019,6 +1072,8 @@ def remote_deep(sample_name: str, pack: EvidencePack, cfg: dict, dry_llm: bool,
         "capability_census": out.get("capability_census"),
         "no_verdict": no_verdict,
         "llm_roles": (out.get("agent") or {}).get("llm_roles"),
+        "budget_exhausted": bool((out.get("agent") or {}).get("budget_exhausted")),
+        "budget": (out.get("agent") or {}).get("budget"),
     })
     pack.write("deep", "deep.json", out)
     pack.write("deep", "META.json", stage_result(
@@ -1031,18 +1086,27 @@ def remote_deep(sample_name: str, pack: EvidencePack, cfg: dict, dry_llm: bool,
         engine=engine, mode=mode, fallback=fallback, tool_failures=failures,
         debug_monitor=debug_capture,
         verdict=verdict_label, no_verdict=no_verdict,
+        budget_exhausted=out.get("budget_exhausted"),
+        budget=out.get("budget"),
         elapsed_s=round(time.time() - t0, 1)))
     # surface the agent block so _report can source-tag correctly
-    return {"ok": True, "fallback": fallback, "failures": failures, "mcp": mcp,
+    return {"ok": not no_verdict, "fallback": fallback,
+            "error": (None if not no_verdict else
+                      "deep stage produced no verdict"),
+            "failures": failures, "mcp": mcp,
             "agent": out.get("agent"), "llm_analysis": out.get("llm_analysis"),
-            "x64dbg": out.get("x64dbg")}
+            "x64dbg": out.get("x64dbg"),
+            "budget_exhausted": out.get("budget_exhausted"),
+            "budget": out.get("budget")}
 
 
-def _pull_unpack_artifact(cfg: dict, pack, prepass: dict | None) -> dict | None:
+def _pull_unpack_artifact(cfg: dict, pack, prepass: dict | None,
+                          *, local_sample_path: str | Path | None = None) -> dict | None:
     """Pull the x64dbg unpack dump from the VM into the pack (deep/x64dbg/).
 
     The dump is produced on the VM (C:\\samples\\<stem>_unpacked.exe); without
-    this it would stay there and be lost to the evidence pack.
+    this it would stay there and be lost to the evidence pack. Comparison runs
+    HERE on the control plane after the pull (never a guest Malcat call).
     """
     if not isinstance(prepass, dict) or not prepass.get("ok"):
         return None
@@ -1057,8 +1121,16 @@ def _pull_unpack_artifact(cfg: dict, pack, prepass: dict | None) -> dict | None:
     dest = dest_dir / name
     try:
         scp_from(cfg, vm_path, dest)
+        try:
+            from ..debug.unpack import host_compare_pulled_artifact
+            comparison = host_compare_pulled_artifact(
+                local_sample_path, dest)
+        except Exception as exc:
+            comparison = {"performed_on": "control_plane_host",
+                          "guest_malcat_called": False,
+                          "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
         return {"vm": vm_path, "local": f"deep/x64dbg/{name}",
-                "bytes": dest.stat().st_size}
+                "bytes": dest.stat().st_size, "comparison": comparison}
     except Exception as e:
         return {"vm": vm_path, "error": f"pull: {str(e)[:150]}"}
 
@@ -1074,7 +1146,8 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
                         stop_on: str = "network,file",
                         stop_on_settle: int = 20,
                         run_id: str | None = None,
-                        dll_entry: str | None = None) -> dict:
+                        dll_entry: str | None = None,
+                        max_wall_seconds: float | None = None) -> dict:
     """Control-plane pipeline driver: SSH/HTTP to the VM + local LLM + local audit.
 
     DEFAULT = static-only (quick + deep + yara + report + audit). Dynamic is
@@ -1203,15 +1276,35 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
     from ..pipeline import _intake, _report
     from ..stage_core import STAGE_ORDER, record_stage_trace, run_stage_sequence
     _state: dict = {"abort": None, "audit": None}
+    run_budget = RunBudget(max_wall_seconds, scope="remote_pipeline")
+
+    def _r_budget_skip(stage: str, exc: Exception) -> dict:
+        results["budget_exhausted"] = True
+        err = f"wall-clock budget exhausted before {stage}: {exc}"
+        rec = stage_result(stage, False, error=err,
+                           reason_code="wall_clock_budget",
+                           budget_exhausted=True, budget=run_budget.as_dict(),
+                           elapsed_s=0)
+        pack.write(stage, "META.json", rec)
+        return {"ok": False, "error": err, "summary": "budget_exhausted"}
 
     def _r_intake() -> dict:
         intake = _intake(sample, pack)
         results["intake"] = intake
-        return {"ok": True, "summary": str(intake.get("sha256") or "")[:12]}
+        return {"ok": not bool(intake.get("error")),
+                "error": intake.get("error"),
+                "summary": str(intake.get("sha256") or "")[:12]}
 
     def _r_quick() -> dict:
+        if run_budget.expired():
+            return _r_budget_skip("quick", BudgetExceeded(
+                f"budget exhausted after {run_budget.elapsed():.1f}s",
+                scope="quick"))
         results["quick"] = remote_quick(sample.name, pack, cfg,
-                                        remote_sample=remote_sample)
+                                        remote_sample=remote_sample,
+                                        budget=run_budget)
+        if results["quick"].get("budget_exhausted"):
+            results["budget_exhausted"] = True
         if (not results["quick"].get("ok")
                 and "staging identity:" in str(results["quick"].get("error") or "")):
             aborted = _remote_staging_abort(
@@ -1229,11 +1322,17 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
     def _r_deep() -> dict:
         if _state["abort"] is not None:
             return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
+        if run_budget.expired():
+            return _r_budget_skip("deep", BudgetExceeded(
+                f"budget exhausted after {run_budget.elapsed():.1f}s",
+                scope="deep"))
         results["deep"] = remote_deep(sample.name, pack, cfg, dry_llm, sha=sha,
                                       dynamic=enable_agentic_dbg, mode=mode,
                                       remote_sample=remote_sample,
                                       local_sample_path=sample.resolve(),
-                                      run_id=run_id)
+                                      run_id=run_id, budget=run_budget)
+        if results["deep"].get("budget_exhausted"):
+            results["budget_exhausted"] = True
         if (not results["deep"].get("ok")
                 and "staging identity:" in str(results["deep"].get("error") or "")):
             aborted = _remote_staging_abort(
@@ -1253,8 +1352,10 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
             return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
         if not enable_dynamic:
             from ..evidence import mark_dynamic_not_requested
-            mark_dynamic_not_requested(pack)
-            return {"ok": True, "skipped": True, "summary": "dynamic not requested"}
+            out = mark_dynamic_not_requested(pack)
+            return {"ok": not bool(out.get("error")),
+                    "error": out.get("error"),
+                    "skipped": True, "summary": "dynamic not requested"}
         results["dynamic"] = remote_dynamic(sample.name, sha, pack, cfg,
                                             max_seconds, enable_pesieve,
                                             adaptive=adaptive,
@@ -1265,7 +1366,8 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
                                             remote_sample=remote_sample,
                                             run_id=run_id,
                                             require_external_capture=require_external_capture,
-                                            dll_entry=dll_entry)
+                                            dll_entry=dll_entry,
+                                            budget=run_budget)
         return {"ok": bool(results["dynamic"].get("ok", True)),
                 "error": results["dynamic"].get("error")}
 
@@ -1274,17 +1376,39 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
             return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
         try:
             rep = yara_gen.generate_rules(pack.root, pack.stages["yara"])
+            compile_failed = (rep.get("compiled") is False
+                              or rep.get("sigma_valid") is False)
+            yara_ok = not compile_failed
+            err = None
+            if compile_failed:
+                err = ("YARA compile failed: " + str(rep.get("compile_error"))[:200]
+                       if rep.get("compiled") is False else
+                       "Sigma YAML invalid: " + str(rep.get("sigma_error"))[:200])
+            elif rep.get("empty_rule"):
+                err = "empty rule (no evidence)"
             # mirror the local path: an evidence-free rule is a fallback, so the
             # audit can see it (the remote writer previously omitted it entirely,
             # making `condition: false` rules invisible - code audit 2026-09-28)
             pack.write("yara", "META.json", stage_result(
-                "yara", True, summary=f"rule={rep.get('rule_id')}",
+                "yara", yara_ok, summary=f"rule={rep.get('rule_id')}",
                 rule_id=rep.get("rule_id"),
                 fallback=bool(rep.get("empty_rule")),
-                error="empty rule (no evidence)" if rep.get("empty_rule") else None))
-            results["yara"] = {"ok": True, "rule_id": rep.get("rule_id"),
-                               "empty_rule": rep.get("empty_rule")}
-            return {"ok": True, "summary": f"rule={rep.get('rule_id')}"}
+                compiled=rep.get("compiled"),
+                compile_error=rep.get("compile_error"),
+                sigma_valid=rep.get("sigma_valid"),
+                sigma_error=rep.get("sigma_error"),
+                match_condition=rep.get("match_condition"),
+                rule_sha256=rep.get("rule_sha256"),
+                error=err))
+            results["yara"] = {"ok": yara_ok, "rule_id": rep.get("rule_id"),
+                               "empty_rule": rep.get("empty_rule"),
+                               "compiled": rep.get("compiled"),
+                               "compile_error": rep.get("compile_error"),
+                               "sigma_valid": rep.get("sigma_valid"),
+                               "sigma_error": rep.get("sigma_error"),
+                               "error": err}
+            return {"ok": yara_ok, "error": err,
+                    "summary": f"rule={rep.get('rule_id')}"}
         except Exception as e:
             results["yara"] = {"ok": False, "error": str(e)}
             return {"ok": False, "error": str(e)}
@@ -1331,15 +1455,30 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
         try:
             from ..reporting import generate_all
             results["reporting"] = generate_all(
-                pack.root, review_claims=not dry_llm)
+                pack.root, review_claims=not dry_llm, budget=run_budget)
         except Exception as e:
             results["reporting"] = {"error": str(e)[:200]}
-        return {"ok": True, "summary": "findings+report+manifests"}
+        report_ok = (bool(results["report"].get("ok", True))
+                     if isinstance(results.get("report"), dict) else True)
+        return {"ok": report_ok,
+                "error": (None if report_ok else
+                          "report carries no verdict (deep stage produced none)"),
+                "summary": "findings+report+manifests"}
 
     def _r_audit() -> dict:
         if _state["abort"] is not None:
             return {"ok": True, "skipped": True, "summary": "aborted on staging identity"}
         audit_res = audit_mod.audit(pack.root, require_dynamic=enable_dynamic)
+        if results.get("budget_exhausted") or run_budget.expired():
+            audit_res["budget_exhausted"] = True
+            audit_res["budget"] = run_budget.as_dict()
+            unmet = list(audit_res.get("unmet_expectations") or [])
+            unmet.append("wall-clock budget exhausted; remaining work was "
+                         "stopped and the pack is partial")
+            audit_res["unmet_expectations"] = unmet
+            audit_res["truly_green"] = False
+            audit_res["all_green"] = False
+            audit_res["quality_green"] = False
         (pack.root / "audit.json").write_text(
             json.dumps(audit_res, indent=2) + "\n", encoding="utf-8")
         results["audit"] = audit_res
@@ -1392,6 +1531,9 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
             "mode_verdict": audit_res.get("static_verdict"),
             "selected_verdict_source": (results.get("report") or {})
                                        .get("selected_verdict_source"),
+            "budget_exhausted": bool(results.get("budget_exhausted")
+                                     or run_budget.expired()),
+            "budget": run_budget.as_dict(),
             "truly_green": audit_res["truly_green"],
             "unmet_expectations": audit_res.get("unmet_expectations") or [],
             "execution_plan": plan,
@@ -1496,7 +1638,8 @@ def _final_sweep(cfg: dict, *, dynamic: bool, debug: bool) -> dict:
             # job's own Kill-Stale handles the normal path; this is the net
             images = ["sample.exe", "frida-helper-64.exe", "frida-helper-32.exe",
                       "hollows_hunter.exe", "pe-sieve.exe", "fakenet.exe",
-                      "Procmon64.exe"]
+                      "Procmon64.exe", "Procmon.exe", "Procdump64.exe",
+                      "x64dbg.exe", "x32dbg.exe"]
             cmd = " & ".join(f"taskkill /F /IM {i} /T 2>nul" for i in images)
             r = ssh_run(cfg, f"{cmd} & exit /b 0", timeout=60)
             out["process_sweep"] = r.returncode == 0
@@ -1535,6 +1678,8 @@ def main() -> int:
 # RevAI handoff item 9: 45s missed the DGA that 150s caught, so the
 # cap is 150s and the window ends early via the behaviour gate.
     ap.add_argument("--max-seconds", type=int, default=150)
+    ap.add_argument("--max-wall-seconds", type=float, default=None,
+                    help="global wall-clock budget for the run (default 3600s/env)")
     ap.add_argument("--pesieve", action="store_true")
     ap.add_argument("--dynamic", action="store_true",
                     help="enable segregated dynamic phase (opt-in)")
@@ -1581,7 +1726,8 @@ def main() -> int:
                                stop_on_settle=getattr(args, "stop_on_settle", 20),
                               run_id=args.run_id,
                               require_external_capture=args.require_external_capture,
-                              dll_entry=getattr(args, "dll_entry", None))
+                              dll_entry=getattr(args, "dll_entry", None),
+                              max_wall_seconds=args.max_wall_seconds)
     if res.get("aborted"):
         # fail fast BEFORE anything executed (execution plan over budget)
         return 2

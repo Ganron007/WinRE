@@ -31,6 +31,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .process_util import run_bounded
+
 
 def _tool(dyn_dir: Path, name: str) -> Path | None:
     """Find an analysis tool by name.
@@ -53,7 +55,7 @@ def _tool(dyn_dir: Path, name: str) -> Path | None:
     return None
 
 
-def enrich_pcap(dyn_dir: Path) -> dict:
+def enrich_pcap(dyn_dir: Path, budget=None) -> dict:
     """tshark enrichment of the pulled pcaps. Runs here, where tshark is OUR
     tshark - not the VM's, which the sample could have replaced."""
     if not any((dyn_dir / rel).is_dir() for rel in
@@ -68,9 +70,14 @@ def enrich_pcap(dyn_dir: Path) -> dict:
     if not script.is_file():
         return {"skipped": True, "reason": "enrich_pcap_tshark.py not found"}
     try:
-        r = subprocess.run([sys.executable, str(script), str(dyn_dir)],
-                           capture_output=True, text=True, timeout=300,
-                           encoding="utf-8", errors="replace")
+        from .budget import BudgetExceeded
+        timeout = budget.cap_timeout(300, scope="enrich_pcap") if budget else 300
+    except BudgetExceeded as exc:
+        return {"ok": False, "status": "budget_exhausted",
+                "reason_code": "wall_clock_budget", "error": str(exc)}
+    try:
+        r = run_bounded([sys.executable, str(script), str(dyn_dir)],
+                        timeout=timeout)
         try:
             intel = json.loads((dyn_dir / "network_intel.json").read_text(
                 encoding="utf-8"))
@@ -89,15 +96,15 @@ def enrich_pcap(dyn_dir: Path) -> dict:
         return {"error": str(e)[:200]}
 
 
-def beacon(dyn_dir: Path) -> dict:
+def beacon(dyn_dir: Path, budget=None) -> dict:
     try:
         from winre.pcap_beacon import analyze_pcaps
-        return analyze_pcaps(dyn_dir)
+        return analyze_pcaps(dyn_dir, budget=budget)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
 
 
-def procmon_catalog(dyn_dir: Path) -> dict:
+def procmon_catalog(dyn_dir: Path, budget=None) -> dict:
     """Procmon's persistence catalog. Note the counts are window-wide totals
     for the whole VM - see winre.findings, which is the consumer that keeps
     them labelled as such."""
@@ -105,7 +112,7 @@ def procmon_catalog(dyn_dir: Path) -> dict:
         return {"skipped": True, "reason": "no procmon.csv pulled"}
     try:
         from winre.procmon_post import build_procmon_report
-        return build_procmon_report(dyn_dir)
+        return build_procmon_report(dyn_dir, budget=budget)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
 
@@ -139,7 +146,7 @@ def analyst_next(dyn_dir: Path) -> dict:
 
 
 def windbg_dump(dyn_dir: Path) -> dict:
-    """Analyze a pulled dump here; never fall back to a guest debugger."""
+    """Analyze a pulled Bucket-1 MDMP dump here; never use a guest debugger."""
     try:
         from winre.windbg_post import analyze_dump
         return analyze_dump(dyn_dir)
@@ -156,27 +163,110 @@ def ntdll_integrity_check(dyn_dir: Path) -> dict:
         return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
 
 
-def run(dyn_dir: Path) -> dict:
+def ensure_host_dump_analysis(dyn_dir: Path, budget=None) -> dict:
+    """Run host cdb analysis + ntdll check when cdb exists and an MDMP dump is
+    present. Used by analysis.run AND by report rebuilds."""
+    try:
+        from winre import windbg_post
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
+    try:
+        cdb = windbg_post.local_cdb()
+        if cdb is None:
+            return {"ok": False, "skipped": "no cdb.exe on this host"}
+        dumps = windbg_post.find_dumps(dyn_dir)
+        if not dumps:
+            return {"ok": False, "skipped": "no Bucket-1 MDMP minidump found"}
+        timeout = 300
+        if budget is not None:
+            from .budget import BudgetExceeded
+            try:
+                timeout = max(30, int(min(300, budget.cap_timeout(
+                    300, scope="windbg_dump"))))
+            except BudgetExceeded as exc:
+                return {"ok": False, "status": "budget_exhausted",
+                        "reason_code": "wall_clock_budget", "error": str(exc)}
+        wb = windbg_post.analyze_dump(dyn_dir, dump=dumps[0].name,
+                                      timeout=timeout)
+        nt = windbg_post.ntdll_integrity_off_vm(dyn_dir, dump=dumps[0].name,
+                                                timeout=min(120, timeout))
+        return {"ok": bool(wb.get("ok")), "cdb": str(cdb),
+                "dump": dumps[0].name, "windbg": wb, "ntdll": nt}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def memory_manifest(dyn_dir: Path) -> dict:
+    """Build + persist the classified memory artifact manifest for this pull."""
+    try:
+        from winre.memory_classifier import (
+            discover_artifacts, write_memory_manifest)
+        dyn_dir = Path(dyn_dir)
+        if not dyn_dir.is_dir():
+            return {"skipped": "dynamic directory absent"}
+        root = dyn_dir.parent
+        deep = {}
+        try:
+            deep = json.loads((root / "deep" / "deep.json").read_text(
+                encoding="utf-8-sig")) or {}
+        except (OSError, json.JSONDecodeError):
+            deep = {}
+        manifest = discover_artifacts(root, dyn_dir, deep=deep)
+        write_memory_manifest(dyn_dir, manifest)
+        return manifest
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def run(dyn_dir: Path, budget=None) -> dict:
     """Every host-side analysis step, best-effort and individually reported.
 
     Never raises: a failed step must not lose the detonation, and it must say
     it failed rather than silently producing a partial picture claimed as
     complete.
     """
-    out: dict = {"ran_on": "control-plane", "steps": {}}
-    for name, fn in (("enrich_pcap", enrich_pcap), ("pcap_beacon", beacon),
-                     ("procmon_post", procmon_catalog),
-                     ("emu_diff", emulation_diff),
-                     ("analyst_next", analyst_next),
-                     ("windbg_dump", windbg_dump)):
+    from .budget import BudgetExceeded, RunBudget
+    r_budget = budget or RunBudget.from_env(scope="host_analysis")
+    out: dict = {"ran_on": "control-plane", "steps": {},
+                 "budget_exhausted": False,
+                 "budget": r_budget.as_dict()}
+    steps = (
+        ("enrich_pcap", enrich_pcap, True),
+        ("pcap_beacon", beacon, True),
+        ("procmon_post", procmon_catalog, True),
+        ("emu_diff", emulation_diff, False),
+        ("analyst_next", analyst_next, False),
+        ("windbg_dump", ensure_host_dump_analysis, True),
+    )
+    for name, fn, accepts_budget in steps:
         try:
-            out["steps"][name] = fn(dyn_dir)
+            r_budget.check(f"analysis.{name}")
+        except BudgetExceeded as exc:
+            out["budget_exhausted"] = True
+            out["steps"][name] = {
+                "ok": False, "status": "budget_exhausted",
+                "reason_code": "wall_clock_budget", "error": str(exc)}
+            continue
+        try:
+            out["steps"][name] = (fn(dyn_dir, budget=r_budget)
+                                  if accepts_budget else fn(dyn_dir))
         except Exception as e:                      # pragma: no cover
             out["steps"][name] = {"error": str(e)[:200]}
     try:
+        r_budget.check("analysis.ntdll_integrity")
         out["ntdll_integrity"] = ntdll_integrity_check(dyn_dir)
+    except BudgetExceeded as exc:
+        out["budget_exhausted"] = True
+        out["ntdll_integrity"] = {
+            "ok": False, "status": "budget_exhausted",
+            "reason_code": "wall_clock_budget", "error": str(exc)}
     except Exception as e:                          # pragma: no cover
         out["ntdll_integrity"] = {"error": str(e)[:200]}
+    try:
+        out["memory_manifest"] = memory_manifest(Path(dyn_dir))
+    except Exception as e:                          # pragma: no cover
+        out["memory_manifest"] = {"ok": False, "error": str(e)[:200]}
+    out["budget"] = r_budget.as_dict()
     try:
         (dyn_dir / "post_analysis.json").write_text(
             json.dumps(out, indent=2, default=str) + "\n", encoding="utf-8")

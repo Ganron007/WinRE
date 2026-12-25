@@ -687,10 +687,111 @@ def audit(evidence: Path, *, stages: tuple[str, ...] = ("intake", "quick",
                 unmet.append("current mode is absent from composite selection")
     floor = ((composition or {}).get("curated_yara_floor") or {}) \
         if isinstance(composition, dict) else {}
-    static_yara_wins = (not floor.get("applied")
+    # Independent audit of quick evidence: a curated high_signal hit must
+    # force a malicious composite even if a producer forgot the floor block.
+    independent_floor = {}
+    quick_floor_path = evidence / "quick" / "quick.json"
+    if quick_floor_path.is_file():
+        try:
+            _qrec = json.loads(quick_floor_path.read_text(encoding="utf-8"))
+            from .finding_parts._shared import curated_yara_floor_from_evidence
+            independent_floor = curated_yara_floor_from_evidence(
+                _qrec.get("evidence") or {})
+        except Exception:
+            independent_floor = {}
+    floor_applied = bool(floor.get("applied")
+                         or independent_floor.get("applied"))
+    static_yara_wins = (not floor_applied
                         or (composition or {}).get("level") == "malicious")
     if not static_yara_wins:
         unmet.append("composite verdict fell below the curated-YARA malicious floor")
+
+    # Generated YARA/Sigma validation: an inert, uncompilable, or invalid rule
+    # is not a successful yara stage even when the file exists.
+    yara_meta_path = evidence / "yara" / "META.json"
+    yara_meta: dict = {}
+    if yara_meta_path.is_file():
+        try:
+            _ym = json.loads(yara_meta_path.read_text(encoding="utf-8"))
+            yara_meta = _ym if isinstance(_ym, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            yara_meta = {"error": "yara/META.json unreadable"}
+    yara_report_path = evidence / "yara" / "rule_report.json"
+    yara_report: dict = {}
+    if yara_report_path.is_file():
+        try:
+            _yr = json.loads(yara_report_path.read_text(encoding="utf-8"))
+            yara_report = _yr if isinstance(_yr, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            yara_report = {}
+    _compiled = (yara_meta.get("compiled")
+                 if "compiled" in yara_meta else yara_report.get("compiled"))
+    _compile_error = (yara_meta.get("compile_error")
+                      if "compile_error" in yara_meta
+                      else yara_report.get("compile_error"))
+    _sigma_valid = (yara_meta.get("sigma_valid")
+                    if "sigma_valid" in yara_meta
+                    else yara_report.get("sigma_valid"))
+    _match_cond = (yara_meta.get("match_condition")
+                   if "match_condition" in yara_meta
+                   else yara_report.get("match_condition"))
+    if _compiled is False or _compile_error:
+        unmet.append(
+            "generated YARA rule failed compilation/validation"
+            + (f": {str(_compile_error)[:200]}" if _compile_error else ""))
+    if _sigma_valid is False:
+        unmet.append(
+            "generated Sigma rule failed YAML validation"
+            + (f": {str(yara_meta.get('sigma_error') or yara_report.get('sigma_error'))[:200]}"
+               if (yara_meta.get("sigma_error") or yara_report.get("sigma_error"))
+               else ""))
+    if yara_meta.get("fallback") or yara_report.get("empty_rule") or \
+            str(_match_cond or "").strip().lower() == "false":
+        unmet.append("generated YARA rule is empty/unsatisfiable")
+
+    # Classified dump-triage timeout/absence is an unmet expectation when the
+    # findings say memory triage timed out.
+    findings_path = evidence / "findings.json"
+    if findings_path.is_file():
+        try:
+            _frec = json.loads(findings_path.read_text(encoding="utf-8"))
+            _triage = (((_frec.get("findings") or {}).get("memory") or {})
+                       .get("triage") or {})
+            if isinstance(_triage, dict) and _triage.get("timed_out"):
+                unmet.append(
+                    "memory dump YARA triage timed out; unscanned dump "
+                    "contents remain unknown")
+            _mem = ((_frec.get("findings") or {}).get("memory") or {})
+            _wb = _mem.get("windbg_analysis") or {}
+            _md_count = int(_mem.get("memory_minidumps") or _mem.get("dumps") or 0)
+            if (isinstance(_wb, dict) and _wb.get("status") == "unavailable"
+                    and _md_count > 0):
+                unmet.append(
+                    f"WinDbg host analysis unavailable for {_md_count} "
+                    "memory minidump(s): " + str(_wb.get("reason") or "")[:200])
+        except (OSError, json.JSONDecodeError):
+            pass
+    # Budget exhaustion is never silent: any stage META or pack META that
+    # records wall_clock_budget consumes truly_green while preserving the pack.
+    _budget_hit = None
+    for _bp in (evidence / "META.json", evidence / "quick" / "META.json",
+                evidence / "deep" / "META.json",
+                evidence / "dynamic" / "META.json",
+                evidence / "dynamic" / "STAGE.json",
+                evidence / "yara" / "META.json",
+                evidence / "audit.json"):
+        if not _bp.is_file():
+            continue
+        try:
+            _bd = json.loads(_bp.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(_bd, dict) and (_bd.get("budget_exhausted") is True
+                                      or _bd.get("reason_code") == "wall_clock_budget"):
+            _budget_hit = _bp.relative_to(evidence).as_posix()
+            break
+    if _budget_hit:
+        unmet.append(f"wall-clock budget exhausted ({_budget_hit}); pack is partial")
     capability_census = None
     capability_failures: list[str] = []
     quick_json = evidence / "quick" / "quick.json"

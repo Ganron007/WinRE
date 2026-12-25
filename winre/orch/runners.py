@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from winre.process_util import kill_process_tree, run_bounded
 
 def _x64dbg_oep_dump(sample: Path, dyn_dir: Path, meta: dict) -> None:
-    """Best-effort x64dbg OEP detect + dump. MCP-down is non-fatal.
+    """DEPRECATED legacy post-detonation OEP dump helper (retained only for
+    historical unit contracts; never called by run_dynamic).
+
+    Best-effort x64dbg OEP detect + dump. MCP-down is non-fatal.
 
     ALWAYS writes a terminal `meta["x64dbg_dump"]` record with a reason, so
     "no dump" is never silent: {attempted, ok, reason, dump_path?, oep?,
@@ -192,20 +196,28 @@ def _x64dbg_oep_dump(sample: Path, dyn_dir: Path, meta: dict) -> None:
                 cli.exit_gui()
             except Exception:
                 pass
-            subprocess.run(["taskkill", "/F", "/IM", "x64dbg.exe", "/T"],
-                           capture_output=True, timeout=30)
+            run_bounded(["taskkill", "/F", "/IM", "x64dbg.exe", "/T"], timeout=30)
 
 
 def _kill_stale_local() -> None:
     """Local-mode orphan sweep (orchestrator RUNS ON THE VM — direct
     taskkill, no SSH). Mirrors the job's Kill-Stale so a timed-out or
-    crashed job cannot leave the sample/Frida/FakeNet/Procmon running."""
+    crashed job cannot leave the sample/Frida/FakeNet/Procmon/procdump or
+    PowerShell monitor/jiggle/late helpers running."""
     for im in STALE_IMAGES:
         try:
-            subprocess.run(["taskkill", "/F", "/IM", im, "/T"],
-                           capture_output=True, timeout=30)
+            run_bounded(["taskkill", "/F", "/IM", im, "/T"], timeout=30)
         except Exception:
             pass
+    try:
+        ps = (
+            "Get-CimInstance Win32_Process | Where-Object { "
+            "$_.CommandLine -match '_monitor_suspended|_input_jiggle|"
+            "_delayed_procdump' } | ForEach-Object { "
+            "taskkill /F /T /PID $_.ProcessId 2>$null }")
+        run_bounded(["powershell", "-NoProfile", "-Command", ps], timeout=30)
+    except Exception:
+        pass
 
 
 def _run_local_windows(sha: str, sample: Path, dyn_dir: Path,
@@ -269,24 +281,31 @@ def _run_local_windows(sha: str, sample: Path, dyn_dir: Path,
         # communicate() blocked on EOF even after the job itself logged DONE.
         # wait() observes only the job process, while taskkill /T plus the
         # stale-image sweep still handles a genuine timeout.
+        wait_timeout = int(max_seconds) + 600
+        try:
+            _deadline_epoch = float(
+                (os.environ.get("WINRE_DEADLINE_EPOCH") or "").strip())
+            if _deadline_epoch > 0:
+                meta["deadline_epoch"] = _deadline_epoch
+                meta["deadline_utc"] = os.environ.get("WINRE_DEADLINE_UTC")
+                wait_timeout = max(
+                    30, min(wait_timeout,
+                            int(_deadline_epoch - time.time())))
+        except (TypeError, ValueError):
+            pass
         with tempfile.TemporaryFile(mode="w+b") as stdout_capture, \
                 tempfile.TemporaryFile(mode="w+b") as stderr_capture:
             proc = subprocess.Popen(job_args, stdout=stdout_capture,
                                     stderr=stderr_capture)
             try:
-                proc.wait(timeout=int(max_seconds) + 300)
+                proc.wait(timeout=wait_timeout)
                 meta["job_rc"] = proc.returncode
             except subprocess.TimeoutExpired:
                 meta["job_timeout"] = True
                 meta["error"] = (f"local powershell timeout after "
-                                 f"{int(max_seconds) + 300}s")
+                                 f"{wait_timeout}s")
                 meta["ok"] = False
-                try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True, timeout=60)
-                except Exception:
-                    pass
+                kill_process_tree(proc.pid, timeout=60)
                 _kill_stale_local()
                 try:
                     proc.wait(timeout=30)
@@ -361,6 +380,14 @@ def _run_local_windows(sha: str, sample: Path, dyn_dir: Path,
             meta["pe_sieve_ran"] = bool(jm.get("pe_sieve_ran"))
             meta["pe_sieve_pid"] = jm.get("pe_sieve_pid")
             meta["pe_sieve_rc"] = jm.get("pe_sieve_rc")
+            meta["pe_sieve_report_valid"] = jm.get("pe_sieve_report_valid")
+            meta["pe_sieve_reports"] = jm.get("pe_sieve_reports")
+            meta["hollows_hunter_requested"] = bool(
+                jm.get("hollows_hunter_requested"))
+            meta["hollows_hunter_ran"] = bool(
+                jm.get("hollows_hunter_ran"))
+            meta["hollows_hunter_report_valid"] = jm.get(
+                "hollows_hunter_report_valid")
             # sample pid (captured while alive) -> post-mortem harvest +
             # ntdll integrity + DFIR-Nexus memory correlation
             meta["sample_pid"] = jm.get("sample_pid")
@@ -680,220 +707,21 @@ def run_dynamic(
         )
         return meta
 
-    # --- Windows PE / .NET: Flare ---
+    # --- Legacy SSH dynamic branch: RETIRED ------------------------------
+    # The control-plane pipeline owns remote detonation exclusively through
+    # winre.transport.stages.remote_dynamic (helper + verified pull + host
+    # analysis). This in-orchestrator SSH branch was a second, drifting owner
+    # of timeout/zip/kill semantics; keep it disabled and explicit.
     meta["platform"] = "windows"
     meta["worker"] = "flare"
-    root = str(cfg["remote_root"]).replace("\\", "/").rstrip("/")
-    tools = str(cfg["remote_tools"]).replace("\\", "/").rstrip("/")
-    remote_dir = f"{root}/{sha}"
-    remote_sample = f"{remote_dir}/sample.exe"
-    remote_zip = f"{remote_dir}/artifacts.zip"
-    remote_dir_win = remote_dir.replace("/", "\\")
-    tools_win = tools.replace("/", "\\")
-    api_list = apis or DEFAULT_APIS
-
-    try:
-        if not Path(cfg["key"]).is_file():
-            raise FileNotFoundError(f"FLARE_SSH_KEY not found: {cfg['key']}")
-
-        probe = _ssh_run(cfg, "echo FLARE_OK", timeout=30)
-        if probe.returncode != 0 or "FLARE_OK" not in (probe.stdout or ""):
-            raise RuntimeError(f"flare ssh probe failed: {probe.stderr[:300]}")
-
-        # Cleanup hung tools (same coverage as the job's Kill-Stale)
-        _kill_stale_ssh(cfg)
-
-        _ssh_run(cfg, f'cmd /c "if not exist {remote_dir_win} mkdir {remote_dir_win}"', timeout=60)
-        _ssh_run(cfg, f'cmd /c "if not exist {tools_win} mkdir {tools_win}"', timeout=60)
-
-        if deploy_tools:
-            for name in ("flare_dynamic_job.ps1", "summarize_dynamic.py", "procmon_approvelists.py"):
-                local = _local_tool(name)
-                if not local:
-                    # also check sibling deploy paths
-                    alt = Path("/opt/scripts") / name
-                    local = alt if alt.is_file() else None
-                if not local:
-                    print(f"[dynamic_run_v2] WARN missing local tool {name}", flush=True)
-                    continue
-                print(f"[dynamic_run_v2] deploy {name}", flush=True)
-                _scp_to(cfg, local, f"{tools}/{name}")
-            # (The old frida_api_trace.py deploy block was removed 2026-11-07:
-            # it scp'd RevAI-era copies to C:/Tools/flarevm-deploy/dynamic/ —
-            # a path nothing reads. The job runs C:\WinRE\tools\
-            # frida_api_trace.py, which the repo sync ships.)
-
-        print(f"[dynamic_run_v2] scp sample -> {remote_sample}", flush=True)
-        _scp_to(cfg, Path(sample), remote_sample)
-
-        # FLARE_DYNAMIC_JOB overrides the job script ONLY when explicitly
-        # set; the deployed tools copy is the default (the override used to
-        # be silently discarded by the very next assignment — 2026-11-07
-        # review; cfg["job_ps1"] carries a reveng-dynamic default that is
-        # NOT the deployed copy, so it cannot be trusted as the fallback)
-        job_win = (os.environ.get("FLARE_DYNAMIC_JOB", "").strip()
-                   or f"{tools_win}\\flare_dynamic_job.ps1")
-        pesieve_flag = " -EnablePeSieve" if enable_pesieve else ""
-        # behaviour gate (RevAI handoff item 9). Quoted: the spec is a comma
-        # list; an empty value disables the gate.
-        gate_flag = ("" if not stop_on else
-                     f' -StopOn "{stop_on}" -StopOnSettle '
-                     f'"{int(stop_on_settle)}"')
-        dll_flag = "" if not dll_entry else f' -DllEntry "{dll_entry}"'
-        ps = (
-            f'powershell -NoProfile -ExecutionPolicy Bypass -File "{job_win}" '
-            f'-Sha256 "{sha}" -SamplePath "{remote_dir_win}\\sample.exe" '
-            f'-MaxSeconds {int(max_seconds)} '
-            f'-Apis "{api_list}"'
-            f"{pesieve_flag}"
-            f"{gate_flag}"
-            f"{dll_flag}"
-        )
-        print(f"[dynamic_run_v2] job max_seconds={max_seconds}", flush=True)
-        ssh_budget = int(max_seconds) + 300  # FakeNet/Procmon/CSV export overhead
-        try:
-            jr = _ssh_run(cfg, ps, timeout=ssh_budget)
-        except subprocess.TimeoutExpired as te:
-            meta["job_timeout"] = True
-            meta["job_rc"] = -1
-            meta["job_stderr_tail"] = f"ssh timeout after {ssh_budget}s: {te}"
-            jr = subprocess.CompletedProcess(args=[], returncode=-1, stdout="", stderr=str(te))
-            _kill_stale_ssh(cfg)
-
-        meta["job_rc"] = jr.returncode
-        meta["job_stdout_tail"] = (jr.stdout or "")[-800:]
-        meta["job_stderr_tail"] = (jr.stderr or "")[-800:]
-
-        local_zip = dyn_dir / "artifacts.zip"
-        try:
-            _scp_from(cfg, remote_zip, local_zip)
-            meta["artifacts"]["artifacts.zip"] = str(local_zip)
-            with zipfile.ZipFile(local_zip, "r") as zf:
-                for info in zf.infolist():
-                    # Windows Compress-Archive may use backslash names
-                    name = info.filename.replace("\\", "/").lstrip("/")
-                    if not name or name.endswith("/"):
-                        continue
-                    target = dyn_dir / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info) as src, target.open("wb") as dst:
-                        shutil.copyfileobj(src, dst)
-            meta["unzipped"] = True
-        except Exception as e:
-            meta["zip_pull_error"] = str(e)
-            meta["unzipped"] = False
-
-        # Canonical artifact index
-        for name in (
-            "frida_trace.json",
-            "frida_summary.json",
-            "procmon.csv",
-            "procmon_summary.json",
-            "network.json",
-            "network_intel.json",
-            "process_snapshot.json",
-            "META.job.json",
-            "job.log",
-            "ANALYST-NEXT.md",
-            "analyst_next.json",
-        ):
-            p = dyn_dir / name
-            if p.exists():
-                meta["artifacts"][name] = str(p)
-
-        mem_dir = dyn_dir / "memory"
-        if mem_dir.is_dir():
-            mem_files = [p for p in mem_dir.rglob("*") if p.is_file()]
-            meta["artifacts"]["memory/"] = str(mem_dir)
-            meta["memory_file_count"] = len(mem_files)
-            meta["pe_sieve_artifacts"] = bool(mem_files)
-        else:
-            meta["memory_file_count"] = 0
-            meta["pe_sieve_artifacts"] = False
-
-        job_meta_path = dyn_dir / "META.job.json"
-        if job_meta_path.is_file():
-            try:
-                job_meta = json.loads(
-                    job_meta_path.read_text(encoding="utf-8-sig")
-                )
-                _apply_job_record(meta, job_meta)
-                meta["pe_sieve_ran"] = bool(job_meta.get("pe_sieve_ran"))
-                meta["pe_sieve_pid"] = job_meta.get("pe_sieve_pid")
-                meta["pe_sieve_rc"] = job_meta.get("pe_sieve_rc")
-                meta["sample_pid"] = job_meta.get("sample_pid")
-                # how the sample was launched: "rundll32" means a DLL was
-                # hosted with a chosen entry point (the trace header will say
-                # rundll32, so a reader needs this first)
-                meta["loader"] = job_meta.get("loader") or "direct"
-                meta["loader_entry"] = job_meta.get("loader_entry")
-                # detonation-window telemetry (behaviour gate; RevAI item 9)
-                meta["max_seconds"] = job_meta.get("max_seconds")
-                if isinstance(job_meta.get("window"), dict):
-                    w = dict(job_meta["window"])
-                    g = w.get("gate") if isinstance(w.get("gate"), dict) else {}
-                    if g:
-                        meta["window_gate"] = g
-                    meta["window_stop_reason"] = w.get("stop_reason")
-                    meta["window"] = w
-            except Exception:
-                pass
-
-        # frida event count
-        trace = dyn_dir / "frida_trace.json"
-        if not trace.is_file():
-            trace = dyn_dir / "frida_trace.jsonl"
-        if trace.is_file():
-            try:
-                meta["frida_events"] = sum(
-                    1 for ln in trace.open("r", encoding="utf-8", errors="replace") if ln.strip()
-                )
-            except Exception:
-                meta["frida_events"] = 0
-
-        _validate_behavior_summaries(meta, dyn_dir)
-        meta["verdict_policy"] = {
-            "static_yara_wins": True,
-            "high_signal_yara": yara_lock.get("high_signal") or [],
-            "note": "Dynamic corroboration only; cannot clear CADRE_*/family YARA",
-        }
-        # Success = artifacts landed (Frida and/or Procmon). SSH timeout after job
-        # finished must not fail a complete pack.
-        has_core = bool(meta.get("frida_events")) or (dyn_dir / "procmon.csv").is_file()
-        meta["ok"] = (
-            bool(meta.get("unzipped")) and has_core and
-            meta.get("job_ok") is not False and not meta.get("job_timeout")
-        )
-        if not meta["ok"] and not meta.get("error"):
-            meta["error"] = (
-                meta.get("summary_error") or
-                f"incomplete pack job_rc={jr.returncode} timeout={meta.get('job_timeout')}"
-            )
-        meta["elapsed_s"] = round(time.time() - t0, 1)
-
-        # Best-effort remote wipe of sample dir contents (keep structure)
-        _ssh_run(
-            cfg,
-            f'cmd /c "del /q {remote_dir_win}\\sample.exe 2>nul & exit /b 0"',
-            timeout=30,
-        )
-    except Exception as e:
-        meta["error"] = str(e)
-        meta["ok"] = False
-        meta["elapsed_s"] = round(time.time() - t0, 1)
-        (dyn_dir / "network.json").write_text(
-            json.dumps({"status": "not_collected", "reason": f"run_failed:{e}"}, indent=2),
-            encoding="utf-8",
-        )
-
-    meta["post_pull"] = _post_pull_enrich(dyn_dir, sha, meta.get("sample_pid"))
+    meta["error"] = (
+        "legacy orchestrator SSH dynamic branch retired; run remote "
+        "detonation through the control-plane driver (winre.transport.stages.remote_dynamic)")
+    meta["ok"] = False
+    meta["elapsed_s"] = round(time.time() - t0, 1)
     meta["finished_at"] = _utc()
     _write_meta(dyn_dir, meta)
-    print(
-        f"[dynamic_run_v2] ok={meta['ok']} events={meta.get('frida_events')} "
-        f"err={meta.get('error')} -> {dyn_dir}",
-        flush=True,
-    )
+    print(f"[dynamic_run_v2] RETIRED ssh branch -> {dyn_dir}", flush=True)
     return meta
 
 

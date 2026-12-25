@@ -38,19 +38,26 @@ import time
 import zlib
 from pathlib import Path
 
+try:
+    from winre.process_util import run_bounded
+except ImportError:  # direct script execution from tools/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from winre.process_util import run_bounded  # type: ignore
+
 PY = sys.executable or r"C:\Python313\python.exe"
 R2 = r"C:\Tools\radare2\radare2.exe"
 
 
 def _run(cmd: list[str], timeout: int) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           encoding="utf-8", errors="replace")
+        p = run_bounded(cmd, timeout)
         return p.returncode, p.stdout or "", p.stderr or ""
     except subprocess.TimeoutExpired:
         return -1, "", f"timeout after {timeout}s"
     except FileNotFoundError:
         return -1, "", f"not found: {cmd[0]}"
+    except Exception as e:
+        return -1, "", f"run failed: {e}"
 
 
 def _skipped(tool: str, detail: str = "") -> dict:
@@ -339,6 +346,7 @@ def string_decode_emulate(sample: str, timeout: int = 300) -> dict:
     blob selection + key search + known-plaintext scoring.
     """
     t0 = time.time()
+    deadline = time.monotonic() + max(0.05, float(timeout or 0))
     try:
         data = Path(sample).read_bytes()
     except OSError as e:
@@ -373,9 +381,14 @@ def string_decode_emulate(sample: str, timeout: int = 300) -> dict:
                 "decoded": [], "note": "no high-entropy windows found"}
 
     decoded: list[dict] = []
+    timed_out = False
     for blob_n in candidates:
         best: dict | None = None
-        for mode, key in _candidate_keys(blob_n, sample):
+        candidate_keys = _candidate_keys(blob_n, sample)
+        for idx, (mode, key) in enumerate(candidate_keys):
+            if (idx & 0x1F) == 0 and time.monotonic() >= deadline:
+                timed_out = True
+                break
             dec = _decode_with(blob_n, key, mode)
             ratio = _printable_ratio(dec)
             strs = _find_strings(dec, min_len=6)
@@ -388,6 +401,14 @@ def string_decode_emulate(sample: str, timeout: int = 300) -> dict:
                     best = cand
         if best:
             decoded.append(best)
+        if timed_out:
+            break
+    if timed_out:
+        return {"ok": False, "status": "budget_exhausted",
+                "reason_code": "tool_timeout", "timed_out": True,
+                "tool": "string_decode_emulate",
+                "error": f"timeout after {timeout}s",
+                "decoded": decoded[:10], "decoded_blobs": len(decoded)}
     decoded.sort(key=lambda d: -d["score"])
     return {
         "ok": True, "tool": "string_decode_emulate",
@@ -417,16 +438,21 @@ def rolling_xor(sample: str, timeout: int = 300) -> dict:
     fixes the key prefix; date-seeded keys from compile time are tried.
     """
     t0 = time.time()
+    deadline = time.monotonic() + max(0.05, float(timeout or 0))
     try:
         data = Path(sample).read_bytes()
     except OSError as e:
         return {"ok": False, "error": f"rolling_xor: {e}"}
     found: list[dict] = []
+    timed_out = False
     # 1) PE-in-PE: for each position, derive key bytes that would map the
     #    bytes to 'MZ\x90\x00' plaintext, then VALIDATE byte 4 (0x03 = COFF
     #    Machine field little-endian start) and that further decrypted bytes
     #    look like a PE header (printable-ish + zero runs).
     for pos in range(64, min(len(data) - 8, 8 * 1024 * 1024)):
+        if (pos & 0xFFFF) == 0 and time.monotonic() >= deadline:
+            timed_out = True
+            break
         k1 = data[pos] ^ 0x4D  # 'M'
         k2 = data[pos + 1] ^ 0x5A  # 'Z'
         # accept single-byte keys (k1==k2) or 2-byte keys; validate 0x90 and 0x00
@@ -455,15 +481,49 @@ def rolling_xor(sample: str, timeout: int = 300) -> dict:
     keys: list[tuple[str, bytes]] = []
     import datetime
     now = datetime.datetime.utcnow()
-    keys.append(("xor", now.strftime("%Y%m%d").encode()))
-    keys.append(("xor", now.strftime("%y%m%d").encode()))
+    compile_ts = None
+    try:
+        import pefile
+        pe = pefile.PE(sample, fast_load=True)
+        compile_ts = int(pe.FILE_HEADER.TimeDateStamp)
+        pe.close()
+    except Exception:
+        compile_ts = None
+    dates: list[tuple[str, str]] = []
+    if compile_ts and compile_ts > 0:
+        try:
+            dt = datetime.datetime.utcfromtimestamp(compile_ts)
+            dates.append(("compile", dt.strftime("%Y%m%d")))
+            dates.append(("compile-short", dt.strftime("%y%m%d")))
+        except (OverflowError, OSError, ValueError):
+            pass
+    dates.append(("current", now.strftime("%Y%m%d")))
+    dates.append(("current-short", now.strftime("%y%m%d")))
+    for prefix, seed in dict.fromkeys(dates):
+        keys.append((f"xor-{prefix}-{seed}", seed.encode()))
     for blob_n in (data[-max(4, len(data) // 4):], data[:max(4, len(data) // 4)]):
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
         for name, key in keys:
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
             dec = bytes(b ^ key[i % len(key)] for i, b in enumerate(blob_n))
             if _PE_MAGIC in dec[:512] or b"http" in dec[:4096]:
                 found.append({"kind": "date-seeded", "key_name": name,
                               "key": key.hex(),
                               "plaintext_head": dec[:128].hex()})
+        if timed_out:
+            break
+    if timed_out:
+        return {
+            "ok": False, "tool": "rolling_xor",
+            "status": "budget_exhausted", "reason_code": "tool_timeout",
+            "timed_out": True, "error": f"timeout after {timeout}s",
+            "duration_s": round(time.time() - t0, 2),
+            "results": found[:8],
+        }
     return {
         "ok": True, "tool": "rolling_xor",
         "duration_s": round(time.time() - t0, 2),

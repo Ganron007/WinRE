@@ -17,6 +17,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    from winre.process_util import kill_process_tree, run_bounded
+except ImportError:  # direct script execution from tools/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from winre.process_util import kill_process_tree, run_bounded  # type: ignore
+
 # IDA Pro 9.3 install path on Flare-VM
 IDASQL = os.environ.get("IDASQL") or os.environ.get("WINRE_IDASQL") or \
     r"C:\Program Files\IDA Professional 9.3\idasql.exe"
@@ -125,20 +131,46 @@ def _ensure_i64(db_path: str, timeout: int = 900) -> tuple[bool, str]:
                        "IDA Professional (activate the Pro license in the "
                        "GUI, or set IDASQL/WINRE_IDA_DIR to a Pro install). "
                        "Ghidra remains the canonical static engine.")
+    tmp_i64 = i64.with_name(i64.name + ".tmp.i64")
     try:
-        r = subprocess.run(
-            [ida, "-A", "-c", f"-o{i64}", str(p)],
-            capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="replace",
-        )
+        if tmp_i64.exists():
+            tmp_i64.unlink()
+    except OSError:
+        pass
+    try:
+        r = run_bounded(
+            [ida, "-A", "-c", f"-o{tmp_i64}", str(p)],
+            timeout=timeout)
+        if getattr(r, "timed_out", False):
+            try:
+                if tmp_i64.exists():
+                    tmp_i64.unlink()
+            except OSError:
+                pass
+            return False, f"idat -A analysis timeout after {timeout}s"
     except subprocess.TimeoutExpired:
+        try:
+            if tmp_i64.exists():
+                tmp_i64.unlink()
+        except OSError:
+            pass
         return False, f"idat -A analysis timeout after {timeout}s"
     except FileNotFoundError:
         return False, f"idat not found at {ida}"
     if r.returncode != 0:
+        try:
+            if tmp_i64.exists():
+                tmp_i64.unlink()
+        except OSError:
+            pass
         return False, (r.stderr or r.stdout)[-400:]
-    if not i64.exists():
-        return False, f"idat completed but {i64} missing"
+    try:
+        if tmp_i64.exists():
+            os.replace(tmp_i64, i64)
+        elif not i64.exists():
+            return False, f"idat completed but {i64} missing"
+    except OSError as exc:
+        return False, f"idat atomic rename failed: {exc}"
     return True, str(i64)
 
 
@@ -169,9 +201,9 @@ def query_oneshot(db_path: str, sql: str, write: bool = False) -> dict:
         cmd.append("-w")
 
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=600,
-        )
+        result = run_bounded(cmd, timeout=600)
+        if getattr(result, "timed_out", False):
+            return {"ok": False, "error": "timeout after 600s"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout after 600s"}
     except FileNotFoundError:
@@ -231,7 +263,8 @@ def query_http(db_path: str, sql: str, port: int = 19300, write: bool = False) -
                           "canonical static engine.")}
     proc = subprocess.Popen(
         [IDASQL, "-s", db_path, "--http", str(port), "--bind", "127.0.0.1"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
     # Wait for /status
@@ -243,7 +276,11 @@ def query_http(db_path: str, sql: str, port: int = 19300, write: bool = False) -
         except Exception:
             time.sleep(1)
     else:
-        proc.kill()
+        kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         return {"ok": False, "error": "idasql HTTP server did not start in 30s"}
 
     # Query
@@ -257,10 +294,18 @@ def query_http(db_path: str, sql: str, port: int = 19300, write: bool = False) -
         with urllib.request.urlopen(req, timeout=30) as resp:
             payload = json.loads(resp.read().decode())
     except Exception as e:
-        proc.kill()
+        kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         return {"ok": False, "error": str(e)}
     finally:
-        proc.kill()
+        kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
 
     if not payload.get("success"):
         return {

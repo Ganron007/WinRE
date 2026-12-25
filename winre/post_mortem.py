@@ -26,13 +26,16 @@ import sys
 import time
 from pathlib import Path
 
+from winre.process_util import run_bounded
+
 PROCDUMP = r"C:\Tools\sysinternals\Procdump64.exe"
 
 
 def _run(cmd: list[str], timeout: int) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           encoding="utf-8", errors="replace")
+        p = run_bounded(cmd, timeout=timeout)
+        if getattr(p, "timed_out", False):
+            return -1, p.stdout or "", (p.stderr or f"timeout after {timeout}s")
         return p.returncode, p.stdout or "", p.stderr or ""
     except subprocess.TimeoutExpired:
         return -1, "", f"timeout after {timeout}s"
@@ -258,9 +261,13 @@ def process_snapshot(dyn_dir: Path) -> dict:
             except Exception:
                 continue
         rows.sort(key=lambda r: r["pid"])
-        (dyn_dir / "process_snapshot.json").write_text(
-            json.dumps(rows, indent=2), encoding="utf-8")
+        # Distinct filename: the job owns process_snapshot.json (pre/post
+        # diff). Overwriting it here destroyed the job snapshot and made the
+        # post-mortem psutil rows masquerade as the detonation snapshot.
+        out_path = dyn_dir / "process_snapshot_post_mortem.json"
+        out_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         return {"ok": True, "process_count": len(rows),
+                "path": out_path.name,
                 "note": ("PPID/cmdline snapshot for spoof-correlation with "
                          "procmon_summary.json spoofing_suspects")}
     except Exception as e:

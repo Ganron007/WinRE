@@ -154,16 +154,29 @@ def test_snapshot_restore_is_not_a_product_capability(monkeypatch):
 
 
 def test_no_product_code_can_revert_a_vm():
-    """Belt and braces: no shipped module may invoke a hypervisor CLI."""
+    """Belt and braces: no shipped module may invoke a hypervisor CLI.
+
+    Scans every shipped .py/.ps1 under winre/, tools/, ops/ and install/ so
+    a future script cannot bypass a short fixed list.
+    """
     import pathlib as _p
     repo = _p.Path(__file__).resolve().parents[1]
-    for rel in ("winre/snapshot_gate.py", "winre/orchestrator.py",
-                "winre/remote_driver.py", "winre/pipeline.py",
-                "winre/ui/app.py", "ops/reapply_after_revert.ps1"):
-        src = (repo / rel).read_text(encoding="utf-8")
-        for banned in ("vmrun", "VBoxManage", "revertToSnapshot"):
-            assert banned not in src, (
-                f"{rel} references {banned}: WinRE must not revert the VM")
+    shipped = []
+    for base in ("winre", "tools", "ops", "install"):
+        d = repo / base
+        if not d.is_dir():
+            continue
+        shipped.extend(p for p in d.rglob("*")
+                       if p.is_file() and p.suffix.lower() in (".py", ".ps1"))
+    shipped.append(repo / "ops" / "reapply_after_revert.ps1")
+    assert shipped, "no shipped code files found to scan"
+    banned = ("vmrun", "VBoxManage", "revertToSnapshot", "Restore-Snapshot")
+    for path in sorted(set(shipped)):
+        src = path.read_text(encoding="utf-8-sig", errors="replace")
+        for token in banned:
+            assert token not in src, (
+                f"{path.relative_to(repo)} references {token}: "
+                "WinRE must not revert/restore the VM")
 
 
 def test_a_detonation_asks_for_a_manual_restore(monkeypatch):

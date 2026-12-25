@@ -80,7 +80,12 @@ def run_ida(sql: str, file: str | None, write: bool, http: bool, json_out: bool)
         cmd.append("--write")
     if http:
         cmd.append("--http")
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    try:
+        from winre.process_util import run_bounded
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from winre.process_util import run_bounded  # type: ignore
+    r = run_bounded(cmd, timeout=300)
     sys.stderr.write(r.stderr)
     if r.returncode != 0:
         print(f"ERROR: idasql query failed rc={r.returncode}", file=sys.stderr)

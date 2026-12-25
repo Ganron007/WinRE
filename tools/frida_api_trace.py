@@ -413,6 +413,30 @@ def _spawn_with_attach(device, argv, *, attempts: int = 3,
     raise last_exc if last_exc else RuntimeError("frida attach failed")
 
 
+def _kill_process_set(device, pids) -> list[int]:
+    """Terminate every tracked PID (root + all observed/instrumented children).
+
+    Best-effort: a PID that already exited is ignored. Returns the PIDs that
+    accepted the kill call so .run.json can prove what was cleaned up.
+    """
+    killed: list[int] = []
+    targets: set[int] = set()
+    for pid in pids or []:
+        try:
+            value = int(pid)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            targets.add(value)
+    for pid in sorted(targets):
+        try:
+            device.kill(pid)
+            killed.append(pid)
+        except Exception:
+            pass
+    return killed
+
+
 def _wait_for_resume_gate(path: str | None, *, timeout: float = 90.0,
                           sleep=time.sleep) -> float:
     """Block until the dynamic job finishes scanning the SUSPENDED process.
@@ -1062,6 +1086,7 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
     child_scripts = []
     child_sessions = []
     instrumented_pids = {int(spawned_pid or args.pid)}
+    observed_child_pids: set[int] = set()
     coverage_by_pid = {}
     coverage_flush_acks = set()
     child_state = {"requested": max(0, int(args.max_children)) > 0,
@@ -1187,6 +1212,8 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
     def _on_child_added(_device, child):
         pid = int(getattr(child, "pid", 0) or 0)
         with child_lock:
+            if pid > 0:
+                observed_child_pids.add(pid)
             if pid in instrumented_pids:
                 return
             child_state["attempted"] += 1
@@ -1211,7 +1238,23 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
             child_state["inflight"] += 1
         threading.Thread(target=_instrument_child, args=(child,), daemon=True).start()
 
-    def _hard_exit(code: int = 0) -> None:
+    def _kill_targets() -> list[int]:
+        targets: set[int] = set()
+        if spawned_pid is not None:
+            targets.add(int(spawned_pid))
+        else:
+            try:
+                targets.add(int(args.pid))
+            except (TypeError, ValueError):
+                pass
+        with child_lock:
+            targets.update(int(p) for p in observed_child_pids if p)
+            targets.update(int(p) for p in instrumented_pids if p)
+            targets.update(int(p) for p in child_state["instrumented"] if p)
+        return sorted(p for p in targets if p > 0)
+
+    def _hard_exit(code: int = 0, *, reason: str = "normal",
+                   forced: bool = False) -> None:
         closed["done"] = True
         try:
             with write_lock:
@@ -1219,9 +1262,19 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
                 out_fh.close()
         except Exception:
             pass
-        if spawned_pid is not None:
+        killed = _kill_process_set(device, _kill_targets())
+        if forced:
             try:
-                device.kill(spawned_pid)
+                with open(str(out_path) + ".run.json", "w",
+                          encoding="utf-8") as fh:
+                    json.dump({
+                        "stop_reason": reason,
+                        "forced_exit": True,
+                        "exit_code": int(code),
+                        "killed_pids": killed,
+                        "elapsed_s": round(time.time() - t0["t"], 1),
+                        "max_seconds": args.max_seconds,
+                    }, fh)
             except Exception:
                 pass
         sys.stdout.flush()
@@ -1231,7 +1284,7 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
     def _watchdog() -> None:
         time.sleep(max(5, int(args.max_seconds) + 8))
         print("watchdog: forcing exit", file=sys.stderr)
-        _hard_exit(0)
+        _hard_exit(1, reason="watchdog_forced_exit", forced=True)
 
     threading.Thread(target=_watchdog, daemon=True).start()
 
@@ -1382,6 +1435,8 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
     try:
         with open(str(out_path) + ".run.json", "w", encoding="utf-8") as fh:
             json.dump({"stop_reason": stop_reason,
+                       "exit_reason": "normal",
+                       "exit_code": 0,
                        "elapsed_s": round(time.time() - t_start, 1),
                        "max_seconds": args.max_seconds,
                        "idle_stop_s": idle_stop,
@@ -1395,16 +1450,23 @@ send({{type: 'log', level: 'info', msg: 'hooks installed'}});
                        "gate_arg0": gate["arg0"],
                        "gate_invocation_id": gate["invocation_id"],
                        "gate_at_s": gate["at_s"],
+                       "kill_targets": _kill_targets(),
                        "process_tree": process_tree}, fh)
     except Exception:
         pass
 
     closed["done"] = True
-    if spawned_pid is not None:
-        try:
-            device.kill(spawned_pid)
-        except Exception:
-            pass
+    killed_pids = _kill_process_set(device, _kill_targets())
+    try:
+        run_json = str(out_path) + ".run.json"
+        if os.path.isfile(run_json):
+            with open(run_json, "r", encoding="utf-8") as fh:
+                _rj = json.load(fh)
+            _rj["killed_pids"] = killed_pids
+            with open(run_json, "w", encoding="utf-8") as fh:
+                json.dump(_rj, fh)
+    except Exception:
+        pass
     for active_script in scripts_to_flush:
         try:
             active_script.unload()

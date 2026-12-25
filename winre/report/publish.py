@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from ..noise import (is_background_host, is_generic_api_or_crt_string,
+                     is_os_or_frida_path)
 
 def _behavior_context(ev: dict) -> dict:
     """Kill-switch / CLI-behavior / artifact-catalog from static evidence
@@ -20,7 +22,8 @@ def _behavior_context(ev: dict) -> dict:
     import re as _re
     domains = {d for d in _re.findall(
         r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-        r"(?:com|net|org|onion|cc|top|ru|xyz)\b", joined)}
+        r"(?:com|net|org|onion|cc|top|ru|xyz)\b", joined)
+        if not is_background_host(d)}
     caps = {str(c.get("name") or "").lower() for c in
             ((ev.get("capa") or {}).get("capabilities") or [])
             if isinstance(c, dict)}
@@ -34,7 +37,8 @@ def _behavior_context(ev: dict) -> dict:
                 and not t.lower().startswith(("https://", "http://", "hxxp"))
                 and not t.startswith("---")
                 and "%08x" not in t.lower()
-                and not _re.search(r"^[/-]{3,}", t)):
+                and not _re.search(r"^[/-]{3,}", t)
+                and not is_generic_api_or_crt_string(t)):
             cli.append(t)
     cli = list(dict.fromkeys(cli))[:10]
 
@@ -47,7 +51,8 @@ def _behavior_context(ev: dict) -> dict:
            or "schtasks" in str(s).lower()]
     paths = [s for s in text_pool
              if ("\\appdata" in str(s).lower() or "\\programdata" in str(s).lower()
-                 or "%temp%" in str(s).lower() or "\\windows\\" in str(s).lower())]
+                 or "%temp%" in str(s).lower() or "\\windows\\" in str(s).lower())
+             and not is_os_or_frida_path(str(s))]
     return {
         "kill_switch": kill_switch[:8],
         "domains": sorted(domains)[:10],
@@ -208,7 +213,8 @@ def publish_case(pack_root: Path, dest_root: Path | None = None,
     return {"ok": True, "mode": mode, "dest": str(dest), "files": copied}
 
 
-def generate_all(pack_root: Path, *, review_claims: bool = True) -> dict:
+def generate_all(pack_root: Path, *, review_claims: bool = True,
+                 budget=None) -> dict:
     """Full reporting chain for one pack (static now; dynamic appends later)."""
     results = {}
     quick = _load(pack_root / "quick" / "quick.json") or {}
@@ -230,7 +236,7 @@ def generate_all(pack_root: Path, *, review_claims: bool = True) -> dict:
                        "ips": len(iocs["ips"]), "mutexes": len(iocs["mutexes"])}
 
     results["report_v3"] = build_report_v3(
-        pack_root, review_claims=review_claims)
+        pack_root, review_claims=review_claims, budget=budget)
     results["audit_report"] = build_audit_report(pack_root)
     results["evidence_bundle"] = build_evidence_bundle(pack_root)
     return results

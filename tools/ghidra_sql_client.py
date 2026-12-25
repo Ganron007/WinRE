@@ -32,6 +32,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:
+    from winre.process_util import kill_process_tree, run_bounded
+except ImportError:  # direct script execution from tools/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from winre.process_util import kill_process_tree, run_bounded  # type: ignore
+
 # ---------------------------------------------------------------------------
 # Paths / config (env-overridable)
 # ---------------------------------------------------------------------------
@@ -151,9 +157,9 @@ def ensure_project(sample: Path, timeout: int = PROJECT_TIMEOUT) -> dict:
     cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless.bat"),
            str(proj_dir), proj_name, "-import", str(sample), "-overwrite"]
     try:
-        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=timeout,
-                           encoding="utf-8", errors="replace")
+        p = run_bounded(cmd, timeout, env=env)
+        if getattr(p, "timed_out", False):
+            return {"ok": False, "error": f"analyzeHeadless timeout {timeout}s"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"analyzeHeadless timeout {timeout}s"}
     if not gpr.exists():
@@ -266,8 +272,11 @@ class GhidraSqlClient:
             return
         proc = entry.get("proc")
         if proc is not None and proc.poll() is None:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                           stdin=subprocess.DEVNULL, capture_output=True)
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         _registry_del(session_id)
 
     def close_all(self, force: bool = False) -> None:
@@ -331,6 +340,10 @@ class GhidraSqlClient:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=log_fh,
             stderr=subprocess.STDOUT, env=env, cwd=str(AUDIT_LOG.parent))
+        try:
+            log_fh.close()
+        except Exception:
+            pass
         base_url = f"http://{self.host}:{port}"
         deadline = time.time() + STARTUP_TIMEOUT
         while time.time() < deadline:
@@ -343,8 +356,9 @@ class GhidraSqlClient:
                 if _retry:
                     # transient startup deaths (stale project lock, port race)
                     # self-heal once before surfacing the error
+                    kill_process_tree(proc.pid)
                     try:
-                        self.close(sid)
+                        proc.wait(timeout=5)
                     except Exception:
                         pass
                     time.sleep(2)
@@ -358,7 +372,13 @@ class GhidraSqlClient:
                 _registry_put(sid, port, proc.pid, proj["project_dir"])
                 return base_url
             time.sleep(0.5)
-        self.close(sid)
+        # Startup timeout: the process was never registered in _servers, so
+        # close(sid) is a no-op. Kill the spawned tree directly.
+        kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         raise RuntimeError(
             f"ghidrasql server did not become healthy within {STARTUP_TIMEOUT}s")
 
@@ -399,8 +419,10 @@ def _registry_del(sid: str) -> None:
 def _kill_all_servers() -> None:
     """Single-tenant cleanup: stop any leftover ghidrasql.exe (hard kill is
     safe because sessions run read-only)."""
-    subprocess.run(["taskkill", "/F", "/IM", "ghidrasql.exe"],
-                   stdin=subprocess.DEVNULL, capture_output=True)
+    try:
+        run_bounded(["taskkill", "/F", "/T", "/IM", "ghidrasql.exe"], 15)
+    except Exception:
+        pass
 
 
 def _port_in_use(port: int, host: str) -> bool:

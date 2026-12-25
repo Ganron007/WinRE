@@ -260,12 +260,14 @@ def _claim_review_response_digest(content: str, tool_calls: list[dict]) -> str:
 
 
 def review_report(pack_root: Path, *, report_path: Path | None = None,
-                  enabled: bool = True) -> dict:
+                  enabled: bool = True, budget=None) -> dict:
     """Review every substantive report line against its source-bound locators."""
+    from .budget import BudgetExceeded, RunBudget
     root = Path(pack_root)
     report_path = report_path or root / "report" / "REPORT-TECHNICAL-v3.md"
     locator_path = root / "report" / "evidence-locators.json"
     result_path = root / "report" / "claim-review.json"
+    r_budget = budget or RunBudget.from_env(scope="report_quality")
 
     def finish(result: dict) -> dict:
         temporary_path = result_path.with_name(result_path.name + ".tmp")
@@ -497,6 +499,8 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
     )
     attempts: list[dict] = []
     review_failures: list[dict] = []
+    budget_exhausted = False
+    budget_error = None
     if review_error:
         for item in prepared:
             results.append({"claim_id": item["id"], "claim": item["claim"],
@@ -533,6 +537,21 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                 "review_failures": review_failures,
             })
 
+        def _mark_budget_stop(batch: list[dict], why: str) -> None:
+            nonlocal review_error, budget_exhausted, budget_error
+            budget_exhausted = True
+            budget_error = why
+            if not review_error:
+                review_error = why
+            done = {str(row.get("claim_id") or "") for row in results}
+            for item in batch:
+                if item["id"] in done:
+                    continue
+                results.append({
+                    "claim_id": item["id"], "claim": item["claim"],
+                    "status": "not-reviewed",
+                    "reason": f"wall-clock budget exhausted before claim review: {why}"})
+
         def _review_batch(batch: list[dict]) -> None:
             """Review one batch; on failure retry as two smaller batches.
 
@@ -544,7 +563,12 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
             single claim that still fails is recorded as verification-error,
             which the audit gate refuses - fail-closed, just narrowly.
             """
-            nonlocal review_error
+            nonlocal review_error, budget_exhausted, budget_error
+            try:
+                r_budget.check("report_quality")
+            except BudgetExceeded as exc:
+                _mark_budget_stop(batch, str(exc))
+                return
             call_seq["n"] += 1
             call_no = call_seq["n"]
             batch_index = call_no
@@ -608,6 +632,13 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
             response_meta: dict = {}
             messages = [{"role": "user", "content": prompt}]
             request_timeout = llm_client.request_timeout()
+            try:
+                r_budget.check("report_quality")
+            except BudgetExceeded as exc:
+                _mark_budget_stop(batch, str(exc))
+                return
+            request_timeout = max(1, min(request_timeout,
+                                         int(max(1.0, r_budget.remaining()))))
             review_max_tokens = llm_client.max_output_tokens(
                 os.environ.get("WINRE_LLM_MAX_OUTPUT_TOKENS") or 8192)
             request_payload = llm_client.chat_request_payload(
@@ -804,8 +835,25 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                   f"completed in {elapsed:.1f}s", flush=True)
 
         for offset in range(0, len(prepared), 12):
+            if r_budget.expired():
+                _mark_budget_stop(prepared[offset:],
+                                  f"wall-clock budget exhausted before batch {offset // 12 + 1}")
+                break
             _review_batch(prepared[offset:offset + 12])
+            if budget_exhausted:
+                _mark_budget_stop(prepared[offset + 12:], budget_error or "wall-clock budget exhausted")
+                break
 
+    # Any claim never reviewed (e.g. budget exhausted inside a split batch)
+    # gets an explicit not-reviewed row, never silently dropped.
+    done_ids = {str(row.get("claim_id") or "") for row in results}
+    for item in prepared:
+        if item["id"] not in done_ids:
+            results.append({
+                "claim_id": item["id"], "claim": item["claim"],
+                "status": "not-reviewed",
+                "reason": "wall-clock budget exhausted before claim review"
+                          if budget_exhausted else "semantic review batch not completed"})
     results.sort(key=lambda row: str(row.get("claim_id") or ""))
     by_status: dict[str, int] = {}
     for row in results:
@@ -816,7 +864,12 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
     return finish({
         "schema": "winre-report-claim-review/v4",
         "ok": ok,
-        "status": "complete" if ok else ("verification-error" if review_error else "failed"),
+        "status": ("budget_exhausted" if budget_exhausted else
+                   "complete" if ok else
+                   ("verification-error" if review_error else "failed")),
+        "budget_exhausted": bool(budget_exhausted),
+        "budget_error": budget_error,
+        "budget": r_budget.as_dict(),
         "sha256": sha,
         "run_id": run_id,
         "report_sha256": report_digest,

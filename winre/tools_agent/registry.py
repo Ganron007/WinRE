@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from winre.process_util import kill_process_tree, run_bounded
 
 def _ps_py(py: str, code: str) -> str:
     """Build a `powershell -EncodedCommand` command that runs a python
@@ -47,12 +48,22 @@ class ToolRegistry:
         self._dbg_ensure_info: dict | None = None
         self._dbg_sample_path: str | None = None
         self.packed_signal: dict | None = None
+        # Set by the deep loop once deterministic execution starts: guest-side
+        # static tools are no longer trustworthy after the sample ran.
+        self.dirty_guest = False
 
     def call(self, name: str, args: dict) -> dict:
         fn = getattr(self, name, None)
         if fn is None:
             return {"status": "failed", "reason_code": "unknown_tool",
                     "error": f"unknown tool {name}"}
+        if self.dirty_guest and name in TOOL_NAMES:
+            return {"ok": False, "status": "blocked",
+                    "reason_code": "dirty_guest_after_execution",
+                    "dirty_plane": True,
+                    "evidence_plane": "dirty_guest_post_execution",
+                    "error": (f"{name} refused: guest-side static tools cannot "
+                              "run after sample execution; use host-pulled evidence")}
         import time as _time
         t0 = _time.time()
         print(f"[agentic] tool={name} started", flush=True)
@@ -64,6 +75,9 @@ class ToolRegistry:
         except Exception as e:
             result = {"status": "failed", "reason_code": "tool_exception",
                       "error": f"{name} failed: {e}"}
+        if isinstance(result, dict) and self.dirty_guest:
+            result.setdefault("dirty_plane", True)
+            result.setdefault("evidence_plane", "dirty_guest_post_execution")
         from ..capabilities import decorate_result
         result = decorate_result(name, result)
         _st = (result.get("status") if isinstance(result, dict) else None) or "ok"
@@ -115,12 +129,10 @@ class ToolRegistry:
     def ghidra_query(self, sql: str, max_rows: int = 25) -> dict:
         """SQL against the Ghidra tables on the VM (funcs/strings/imports)."""
         if self.mode == "local":
-            import subprocess as _sp
             tools = Path(r"C:\WinRE\tools")
-            p = _sp.run([sys.executable, str(tools / "flare_ghidra_sql.py"),
-                         "query", sql, "--file", self.remote_sample, "--json"],
-                        capture_output=True, text=True, timeout=900,
-                        encoding="utf-8", errors="replace")
+            p = run_bounded([sys.executable, str(tools / "flare_ghidra_sql.py"),
+                             "query", sql, "--file", self.remote_sample, "--json"],
+                            timeout=900)
             try:
                 out = json.loads(p.stdout)
             except json.JSONDecodeError:
@@ -159,14 +171,15 @@ class ToolRegistry:
         mode="remote": SSH-exec to the VM.
         Both produce the same JSON — transport differs only.
         """
-        import subprocess as _sp
         tools_dir = r"C:\WinRE\tools"
         if self.mode == "local":
             try:
-                p = _sp.run([sys.executable, tools_dir + r"\flare_static_tools.py",
-                             tool, self.remote_sample],
-                            capture_output=True, text=True, timeout=timeout,
-                            encoding="utf-8", errors="replace")
+                p = run_bounded([sys.executable, tools_dir + r"\flare_static_tools.py",
+                                 tool, self.remote_sample], timeout=timeout)
+                if getattr(p, "timed_out", False):
+                    return {"ok": False, "status": "budget_exhausted",
+                            "reason_code": "tool_timeout",
+                            "error": f"{tool} timeout after {timeout}s"}
                 if p.returncode != 0:
                     return {"error": (p.stderr or p.stdout)[-250:]}
                 out = json.loads(p.stdout)
@@ -292,16 +305,14 @@ class ToolRegistry:
         b64 = base64.b64encode(payload.encode()).decode()
         if self.mode == "local":
             # VM-side: run the tool via subprocess (no ssh hop)
-            import subprocess as _sp
             import sys as _sys
             tools_dir = r"C:\WinRE\tools"
             try:
-                p = _sp.run(
+                p = run_bounded(
                     [_sys.executable, tools_dir + r"\flare_static_tools.py",
                      "signature_match", self.remote_sample,
                      "--json-args", b64],
-                    capture_output=True, text=True, timeout=300,
-                    encoding="utf-8", errors="replace")
+                    timeout=300)
                 if p.returncode != 0:
                     return {"error": (p.stderr or p.stdout)[-250:]}
                 return json.loads(p.stdout).get("signature_match") or {}
@@ -415,7 +426,6 @@ class ToolRegistry:
                     "reason_code": "invalid_function_selector",
                     "error": "function_addr must be a short address or function name"}
         if self.mode == "local":
-            import subprocess as _sp
             tools = Path(r"C:\WinRE\tools")
             code = (
                 "import sys, json\n"
@@ -426,9 +436,11 @@ class ToolRegistry:
             )
             helper = REPO / "winre" / "_local_ghdec_helper.py"
             helper.write_text(code, encoding="utf-8")
-            p = _sp.run([sys.executable, str(helper)], capture_output=True,
-                        text=True, timeout=2400,
-                        encoding="utf-8", errors="replace")
+            p = run_bounded([sys.executable, str(helper)], timeout=2400)
+            if getattr(p, "timed_out", False):
+                return {"ok": False, "status": "failed",
+                        "reason_code": "ghidra_timeout",
+                        "error": f"ghidra_decompile timeout after 2400s"}
             if p.returncode != 0:
                 return {"error": (p.stderr or p.stdout)[-250:]}
             try:
@@ -447,7 +459,6 @@ class ToolRegistry:
         Skips honestly when no .i64 exists yet (idat analysis is a deep-stage
         pre-step; running it here burns the agent's budget)."""
         if self.mode == "local":
-            import subprocess as _sp
             i64 = Path(self.remote_sample).with_suffix(
                 Path(self.remote_sample).suffix + ".i64")
             if not i64.is_file():
@@ -459,10 +470,9 @@ class ToolRegistry:
             # checklist. IDA is commercial-OPTIONAL: if the HTTP server can't
             # start fast, degrade to an honest skip (Ghidra is primary).
             tools = Path(r"C:\WinRE\tools")
-            p = _sp.run([sys.executable, str(tools / "flarevm_ida_query.py"),
-                         self.remote_sample, sql, "--http", "--json"],
-                        capture_output=True, text=True, timeout=120,
-                        encoding="utf-8", errors="replace")
+            p = run_bounded([sys.executable, str(tools / "flarevm_ida_query.py"),
+                             self.remote_sample, sql, "--http", "--json"],
+                            timeout=120)
             try:
                 res = json.loads(p.stdout)
             except json.JSONDecodeError:
@@ -648,6 +658,49 @@ class ToolRegistry:
                     "reason_code": "debug_window_exception",
                     "error": f"{type(e).__name__}: {str(e)[:200]}"}
 
+    def _dbg_buffer_dir(self) -> Path:
+        import os as _os
+        import tempfile as _tempfile
+        configured = (_os.environ.get("WINRE_DBGBUFFER_DIR") or "").strip()
+        if configured:
+            root = Path(configured)
+        else:
+            root = (Path(_tempfile.gettempdir()) / "winre-x64dbg-buffers"
+                    / (self.sha or "run")[:16])
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _classify_dbg_hits(self, hits: list, *, source_tool: str) -> dict:
+        """Persist-classify dumped buffers through the shared 4-bucket rules."""
+        import json as _json
+        artifacts: list[dict] = []
+        try:
+            from winre.memory_classifier import classify_artifact
+        except Exception:
+            classify_artifact = None  # type: ignore
+        for hit in hits or []:
+            if not isinstance(hit, dict):
+                continue
+            dumped = str(hit.get("dumped") or "")
+            if not dumped or not Path(dumped).is_file():
+                continue
+            if classify_artifact is not None:
+                try:
+                    rec = classify_artifact(
+                        dumped, display_path=dumped,
+                        producer=source_tool, source_tool=source_tool,
+                        explicit_pe_claim=False)
+                    hit["artifact_class"] = rec.get("artifact_class")
+                    hit["sha256"] = rec.get("sha256")
+                    hit["is_pe"] = rec.get("is_pe")
+                    hit["pe_valid"] = rec.get("pe_valid")
+                    hit["size_bytes"] = rec.get("size_bytes")
+                    hit["excluded_reason"] = rec.get("excluded_reason")
+                    artifacts.append(rec)
+                except Exception as exc:
+                    hit["classify_error"] = str(exc)[:160]
+        return {"artifacts": artifacts}
+
     def x64dbg_wpm_dump(self, max_hits: int = 3) -> dict:
         """BP WriteProcessMemory, dump written buffers (bounded hits)."""
         gate = self._dbg_gate()
@@ -655,10 +708,16 @@ class ToolRegistry:
             return gate
         try:
             from winre import debug_loops
+            buf_dir = self._dbg_buffer_dir()
             r = debug_loops.wpm_dump(self._dbg_sample(),
                                      xc=self._dbg_client(),
-                                     max_hits=max(1, min(int(max_hits), 5)))
-            return {"ok": r.get("ok"), "hits": r.get("hits"),
+                                     max_hits=max(1, min(int(max_hits), 5)),
+                                     dump_dir=str(buf_dir))
+            hits = r.get("hits") or []
+            classified = self._classify_dbg_hits(hits, source_tool="x64dbg_wpm_dump")
+            return {"ok": r.get("ok"), "hits": hits,
+                    "buffer_dir": str(buf_dir),
+                    "artifacts": classified["artifacts"],
                     "error": r.get("error")}
         except Exception as e:
             return {"error": str(e)}
@@ -670,10 +729,16 @@ class ToolRegistry:
             return gate
         try:
             from winre import debug_loops
+            buf_dir = self._dbg_buffer_dir()
             r = debug_loops.crypt_dump(self._dbg_sample(),
                                        xc=self._dbg_client(),
-                                       max_hits=max(1, min(int(max_hits), 3)))
-            return {"ok": r.get("ok"), "hits": r.get("hits"),
+                                       max_hits=max(1, min(int(max_hits), 3)),
+                                       dump_dir=str(buf_dir))
+            hits = r.get("hits") or []
+            classified = self._classify_dbg_hits(hits, source_tool="x64dbg_crypt_dump")
+            return {"ok": r.get("ok"), "hits": hits,
+                    "buffer_dir": str(buf_dir),
+                    "artifacts": classified["artifacts"],
                     "error": r.get("error")}
         except Exception as e:
             return {"error": str(e)}
@@ -732,8 +797,9 @@ class ToolRegistry:
         step owns that work and records missing local cdb as unavailable.
         """
         return {"status": "not_applicable",
-                "reason_code": "deferred_to_control_plane",
-                "skipped": "WinDbg analysis runs after the dynamic pack is pulled",
+                "reason_code": "no_current_run_minidump",
+                "skipped": "WinDbg analysis runs on the control-plane host "
+                           "after the dynamic pack is pulled",
                 "requested_dump": Path(str(dump)).name if dump else None}
 
 

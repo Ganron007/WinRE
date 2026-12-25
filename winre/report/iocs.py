@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from ..noise import (is_background_host, is_generic_api_or_crt_string,
+                     is_os_or_frida_path)
 
 def _load(path: Path):
     try:
@@ -76,6 +78,13 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
         value = str(value).strip()
         if not value:
             return
+        if category in ("urls", "domains"):
+            if is_background_host(value):
+                return
+        if category == "file_paths" and is_os_or_frida_path(value):
+            return
+        if category == "hashes" and is_generic_api_or_crt_string(value):
+            return
         categories[category].add(value)
         provenance.setdefault((category, value), set()).add(source_ref)
 
@@ -86,22 +95,31 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
         for value in SHA_RE.findall(text):
             add("hashes", value.lower(), source_ref)
         for value in URL_RE.findall(text):
-            add("urls", value.rstrip(".,;)"), source_ref)
+            url = value.rstrip(".,;)")
+            if not is_background_host(url):
+                add("urls", url, source_ref)
         for value in IP_RE.findall(text):
             if not value.startswith(("0.", "127.", "255.")):
                 add("ips", value, source_ref)
         for value in EMAIL_RE.findall(text):
             email = value.lower()
+            domain = email.split("@")[-1]
+            if is_background_host(domain):
+                continue
             add("emails", email, source_ref)
-            add("domains", email.split("@")[-1], source_ref)
+            add("domains", domain, source_ref)
         for value in PATH_RE.findall(text):
-            add("file_paths", value.rstrip("\\/"), source_ref)
+            value = value.rstrip("\\/")
+            if not is_os_or_frida_path(value):
+                add("file_paths", value, source_ref)
         for value in MUTEX_RE.findall(text):
             add("mutexes", value, source_ref)
         for value in REGISTRY_RE.findall(text):
             add("registry_keys", value.rstrip("\\/"), source_ref)
         for value in DOMAIN_RE.findall(text):
-            add("domains", value.lower(), source_ref)
+            domain = value.lower()
+            if not is_background_host(domain):
+                add("domains", domain, source_ref)
 
     q = (quick or {}).get("evidence") or {}
     mal = q.get("malcat") or {}

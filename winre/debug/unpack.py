@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from pathlib import Path
+from winre.process_util import kill_process_tree, run_bounded
 
 def api_loop(sample: str, api: str, xc: X64DbgClient | None = None,
              max_hits: int = 5, max_wait_s: int = 60) -> dict:
@@ -191,11 +193,12 @@ def _restart_debugger(xc: X64DbgClient,
     except Exception as e:
         info["remote_error"] = str(e)[:150]
     try:
-        import subprocess
         from winre.mcp import x64dbg_manager as mgr
         for proc in ("x32dbg.exe", "x64dbg.exe"):   # both flavours (P1-F1)
-            subprocess.run(["taskkill", "/F", "/IM", proc, "/T"],
-                           capture_output=True, timeout=30)
+            try:
+                run_bounded(["taskkill", "/F", "/IM", proc, "/T"], 15)
+            except Exception:
+                pass
         ok, meta = mgr.ensure_mcp_local(wait_s=60, sample=sample)
         info.update({"ok": bool(ok), "method": "local", **(meta or {})})
     except Exception as e:
@@ -270,14 +273,16 @@ def _pesieve_imp_dump(xc: X64DbgClient, stem: str, pid, copy_to: str,
     stdout = ""
     if not remote:
         import shutil
-        import subprocess
         try:
             shutil.rmtree(out_dir, ignore_errors=True)
             os.makedirs(out_dir, exist_ok=True)
-            p = subprocess.run(
+            p = run_bounded(
                 [exe, "/pid", str(pid), "/imp", str(imp_mode), "/dmode", "3",
                  "/report", "7", "/dir", out_dir, "/quiet", "/json"],
-                capture_output=True, text=True, timeout=300)
+                timeout=300)
+            if getattr(p, "timed_out", False):
+                return {"ok": False,
+                        "error": "pe-sieve local: timeout after 300s"}
             stdout = p.stdout or ""
         except Exception as e:
             return {"ok": False, "error": f"pe-sieve local: {str(e)[:150]}"}
@@ -346,6 +351,73 @@ def _pesieve_imp_dump(xc: X64DbgClient, stem: str, pid, copy_to: str,
             "imp_rec_result": pick.get("imp_rec_result"),
             "dump_mode": pick.get("dump_mode"),
             "module_file": pick.get("module_file")}
+
+
+def host_compare_pulled_artifact(original_local, dump_local) -> dict:
+    """Host-side (control-plane) comparison of the pulled unpack dump.
+
+    No guest Malcat/SSH call is made here: the dump and the original sample
+    are local files on the trusted analysis plane. Local Malcat MCP is used
+    only when it is reachable on THIS host (mockable in tests); otherwise the
+    result records an honest PE-structure comparison.
+    """
+    orig_p = Path(str(original_local)) if original_local else None
+    dump_p = Path(str(dump_local)) if dump_local else None
+    dump_parse = (_dump_parse_check(str(dump_p))
+                  if dump_p is not None and dump_p.is_file() else {
+                      "checked": False, "parses": None, "imports": None,
+                      "machine": None, "where": "local", "error": "dump absent"})
+    orig_parse = (_dump_parse_check(str(orig_p))
+                  if orig_p is not None and orig_p.is_file() else {
+                      "checked": False, "parses": None, "imports": None,
+                      "machine": None, "where": "local", "error": "sample absent"})
+    orig_v = new_v = "unknown"
+    orig_an = new_an = 0
+    host_malcat_called = False
+    malcat_error = None
+
+    def _verdict(a: dict) -> str:
+        v = a.get("verdict") or a.get("summary") or {}
+        if isinstance(v, dict):
+            return str(v.get("verdict") or v.get("label") or "unknown")
+        return str(v or "unknown")
+
+    try:
+        from winre.mcp import MalcatClient
+        mc = MalcatClient(default_timeout=60)
+        if mc.is_up():
+            host_malcat_called = True
+            ro = mc.analyse_file(str(orig_p)) if orig_p and orig_p.is_file() else {"ok": False, "error": "sample absent"}
+            rn = mc.analyse_file(str(dump_p)) if dump_p and dump_p.is_file() else {"ok": False, "error": "dump absent"}
+            if ro.get("ok") and rn.get("ok"):
+                orig = ro.get("result") or {}
+                new = rn.get("result") or {}
+                orig_v, new_v = _verdict(orig), _verdict(new)
+                orig_an = len(orig.get("anomalies") or [])
+                new_an = len(new.get("anomalies") or [])
+            else:
+                malcat_error = f"orig={ro.get('error')} new={rn.get('error')}"[:200]
+    except Exception as exc:
+        malcat_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+    known = {"malicious", "benign", "suspicious"}
+    conclusive = (orig_v in known or new_v in known or new_an > orig_an)
+    return {
+        "performed_on": "control_plane_host",
+        "guest_malcat_called": False,
+        "host_malcat_called": host_malcat_called,
+        "malcat_error": malcat_error,
+        "dump_parse": dump_parse,
+        "original_parse": orig_parse,
+        "original_verdict": orig_v,
+        "unpacked_verdict": new_v,
+        "verdicts_match": (orig_v == new_v) and (orig_v in known),
+        "vacuous_compare": (orig_v == "unknown" and new_v == "unknown"),
+        "comparison_inconclusive": not conclusive,
+        "original_anomalies": orig_an,
+        "unpacked_anomalies": new_an,
+        "anomaly_delta": new_an - orig_an,
+    }
 
 
 def agentic_unpack(sample: str, xc: X64DbgClient | None = None,
@@ -540,62 +612,40 @@ def agentic_unpack(sample: str, xc: X64DbgClient | None = None,
     evidence.append({"label": "dump_parse", **dump_parse,
                      "rebuild_hint": rebuild_hint})
 
-    # 3+4. static re-analysis of BOTH images + compare (Malcat MCP).
-    # Malcat MCP binds localhost on the VM — the SSH-exec bridge is the
-    # only control-plane-safe transport. FAIL CLOSED: a vacuous compare of
-    # two empty results previously passed as ok (fixed 2026-09-03).
-    try:
-        from winre.remote_driver import malcat_remote_call
-        ro = malcat_remote_call("analyse_file", {"path": sample})
-        rn = malcat_remote_call("analyse_file", {"path": dump_path})
-        if not ro.get("ok") or not rn.get("ok"):
-            return {"ok": False,
-                    "error": f"malcat re-analysis failed: "
-                             f"orig={ro.get('error')} new={rn.get('error')}",
-                    "oep": hex(oep), "dump_path": dump_path,
-                    "dump_kind": dump_kind, "dump_parse": dump_parse,
-                    "rebuild_hint": rebuild_hint,
-                    "method": oep_res.get("method", "oep_by_section"),
-                    "attempts": oep_res.get("attempts"),
-                    "oep_target": oep_res.get("target"),
-                    "evidence": evidence}
-        orig = ro.get("result") or {}
-        new = rn.get("result") or {}
-    except Exception as e:
-        return {"ok": False, "error": f"malcat re-analysis failed: {e}",
-                "oep": hex(oep), "dump_path": dump_path,
-                "dump_kind": dump_kind, "dump_parse": dump_parse,
-                "rebuild_hint": rebuild_hint,
-                "method": oep_res.get("method", "oep_by_section"),
-                "attempts": oep_res.get("attempts"),
-                "oep_target": oep_res.get("target"),
-                "evidence": evidence}
-
-    def _verdict(a: dict) -> str:
-        v = a.get("verdict") or a.get("summary") or {}
-        if isinstance(v, dict):
-            return str(v.get("verdict") or v.get("label") or "unknown")
-        return str(v or "unknown")
-
-    orig_v, new_v = _verdict(orig), _verdict(new)
-    # Conclusive only with a known verdict or a positive anomaly delta; two
-    # "unknown" sides (or no new anomalies) is an inconclusive compare and
-    # must not be presented as a validated artifact.
-    known = {"malicious", "benign", "suspicious"}
-    orig_an = len(orig.get("anomalies") or [])
-    new_an = len(new.get("anomalies") or [])
-    conclusive = (orig_v in known or new_v in known
-                  or new_an > orig_an)
+    # 3+4. Comparison is deferred to the CONTROL-PLANE HOST over the pulled
+    # artifact. The old implementation called Malcat over the SSH bridge
+    # against the dirty guest after execution; that is now a dirty-plane
+    # analysis and is refused here. The host merge step
+    # (`host_compare_pulled_artifact`) performs the optional comparison.
     comparison = {
-        "original_verdict": orig_v,
-        "unpacked_verdict": new_v,
-        "verdicts_match": (orig_v == new_v) and (orig_v in known),
-        "vacuous_compare": (orig_v == "unknown" and new_v == "unknown"),
-        "comparison_inconclusive": not conclusive,
-        "original_anomalies": orig_an,
-        "unpacked_anomalies": new_an,
-        "anomaly_delta": new_an - orig_an,
+        "performed_on": "control_plane_host",
+        "deferred_to_host": True,
+        "guest_malcat_called": False,
+        "dirty_plane": False,
+        "original_verdict": "unknown",
+        "unpacked_verdict": "unknown",
+        "verdicts_match": False,
+        "vacuous_compare": True,
+        "comparison_inconclusive": True,
+        "original_anomalies": 0,
+        "unpacked_anomalies": 0,
+        "anomaly_delta": 0,
+        "reason": ("Malcat comparison runs on the control-plane host over the "
+                   "pulled dump; guest-side post-execution analysis is dirty-plane"),
     }
+    # When both paths are locally readable on the control plane, run the
+    # host-side comparison now (never against the dirty guest). In the normal
+    # remote dbg flow the dump path is guest-local and untransferred at this
+    # point, so the comparison stays deferred until _pull_unpack_artifact.
+    try:
+        from winre.vm_gate import on_vm_repo_root
+        if (on_vm_repo_root() is None
+                and Path(str(sample)).is_file()
+                and Path(str(dump_path)).is_file()):
+            comparison = host_compare_pulled_artifact(sample, dump_path)
+    except Exception as exc:
+        comparison["host_compare_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+    conclusive = comparison.get("comparison_inconclusive") is False
     evidence.append({"label": "compare", **comparison})
     common = {"ok": True, "oep": hex(oep), "dump_path": dump_path,
               "entrypoint": oep_res.get("entrypoint"),

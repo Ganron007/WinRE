@@ -185,25 +185,22 @@ def _backfill_provenance(dyn_dir: Path, max_lines: int = 200_000) -> list[dict]:
     return out
 
 
-def _triage_dumps(dyn_dir: Path, dumps: list[Path]) -> dict:
-    """YARA-triage the pulled memory dumps, HERE, with the host's yara.
+_TRIAGE_CACHE: dict[tuple, dict] = {}
 
-    W2/host-provisioning: the findings plane has reported
-    `memory: {dumps, bytes}` since the beginning and then said only that triage
-    "runs on the analysis host, not the VM". Nothing ran it. The limitation that
-    used to excuse this - "yara is not installed on the analysis host" - was
-    true, and it was true because the control plane was never provisioned:
-    the FlareVM has yara-x and 57 curated rules, the box that does the analysis
-    had neither, and no installer covered it.
 
-    Now that `ops/provision_host.ps1` provisions this box, the triage runs here.
+def _triage_dumps(dyn_dir: Path, dumps: list[Path], *,
+                  memory_manifest: dict | None = None,
+                  run_id: str | None = None,
+                  sha: str = "") -> dict:
+    """Bounded YARA triage of classified memory artifacts on the host.
 
-    Bounded on purpose: a dump is 60-300 MB, rule sets are large, and yara is
-    slow. A per-dump wall-clock cap and a total hit cap keep a pathological
-    dump from hanging the whole derivation - and a timeout is reported as a
-    timeout, never as "no hits", because a silent cap would be the same
-    dishonesty the rest of this module is built to avoid.
+    Uses ``memory_classifier``: unpacked_pe + small shellcode_blob first, then
+    at most ONE capped full minidump (<=150 MB), with a cancellable
+    ``timeout=`` passed to yara-python's ``rules.match``. Results cached by
+    ``(run_id, sha256, dump_manifest_sig)`` so report rebuilds never rescan.
     """
+    import hashlib
+    import json
     import os
     import time
     rules_dir = _yara_rules_dir()
@@ -215,6 +212,73 @@ def _triage_dumps(dyn_dir: Path, dumps: list[Path]) -> dict:
         import yara
     except Exception as e:
         return {"ran": False, "reason": f"yara-python not importable: {e}"}
+
+    # Build ordered bounded candidates from the classifier manifest (or
+    # classify legacy direct ``dumps`` arguments).
+    candidates: list[dict] = []
+    root_mode = Path(dyn_dir).parent
+    try:
+        from ..memory_classifier import (classify_artifact,
+                                         iter_triage_candidates)
+    except Exception:
+        classify_artifact = None  # type: ignore
+        iter_triage_candidates = None  # type: ignore
+    manifest = memory_manifest if isinstance(memory_manifest, dict) else {}
+    if manifest and iter_triage_candidates is not None:
+        for rec in iter_triage_candidates(manifest):
+            path_text = str(rec.get("path") or "")
+            if not path_text:
+                continue
+            cand_path = Path(path_text)
+            if not cand_path.is_absolute():
+                cand_path = root_mode / path_text
+            if cand_path.is_file():
+                candidates.append({
+                    "path": cand_path,
+                    "triage_kind": rec.get("triage_kind") or rec.get("artifact_class"),
+                    "artifact_class": rec.get("artifact_class"),
+                    "size_bytes": cand_path.stat().st_size,
+                    "sha256": rec.get("sha256") or "",
+                })
+    else:
+        seen_minidump = False
+        ordered: list[dict] = []
+        for d in dumps or []:
+            p = Path(d)
+            if not p.is_file():
+                continue
+            rec = (classify_artifact(p, display_path=str(p))
+                   if classify_artifact is not None else
+                   {"artifact_class": "shellcode_blob", "size_bytes": p.stat().st_size})
+            klass = rec.get("artifact_class")
+            if klass == "memory_minidump":
+                if seen_minidump or int(p.stat().st_size) > 150 * 1024 * 1024:
+                    continue
+                seen_minidump = True
+                ordered.append({"path": p, "triage_kind": "memory_minidump",
+                                "artifact_class": klass,
+                                "size_bytes": p.stat().st_size})
+            elif klass in ("unpacked_pe", "shellcode_blob"):
+                if klass == "shellcode_blob" and int(p.stat().st_size) > 32 * 1024 * 1024:
+                    continue
+                ordered.append({"path": p, "triage_kind": klass,
+                                "artifact_class": klass,
+                                "size_bytes": p.stat().st_size})
+        # priority: unpacked_pe, shellcode_blob, one minidump
+        rank = {"unpacked_pe": 0, "shellcode_blob": 1, "memory_minidump": 2}
+        ordered.sort(key=lambda r: rank.get(r["triage_kind"], 3))
+        candidates = ordered
+
+    manifest_sig = hashlib.sha256(json.dumps([
+        (str(c["path"]), c.get("size_bytes"),
+         c["path"].stat().st_mtime_ns if c["path"].is_file() else 0)
+        for c in candidates], sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    cache_key = (str(Path(dyn_dir).resolve()), str(run_id or ""),
+                 str(sha or ""), manifest_sig)
+    if cache_key in _TRIAGE_CACHE:
+        cached = dict(_TRIAGE_CACHE[cache_key])
+        cached["cached"] = True
+        return cached
 
     # one compiled ruleset over the whole directory, rather than per file
     paths = sorted(rules_dir.rglob("*.yar")) + sorted(rules_dir.rglob("*.yara"))
@@ -228,37 +292,77 @@ def _triage_dumps(dyn_dir: Path, dumps: list[Path]) -> dict:
                 "reason": f"could not compile {len(paths)} rule file(s): "
                           f"{type(e).__name__}: {str(e)[:120]}"}
 
-    cap_s = float(os.environ.get("WINRE_DUMP_TRIAGE_S", "90"))
+    per_dump_s = max(1.0, float(os.environ.get("WINRE_DUMP_TRIAGE_S", "90")))
+    total_cap = max(per_dump_s, float(os.environ.get(
+        "WINRE_DUMP_TRIAGE_TOTAL_S", str(per_dump_s * 2))))
+    deadline = time.monotonic() + total_cap
     hits: list[dict] = []
-    scanned, timed_out = 0, False
-    for d in dumps:
-        if not d.is_file():
-            continue
+    scanned, timed_out, hit_cap = 0, False, False
+    for cand in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        d = cand["path"]
+        per_timeout = max(1, int(min(per_dump_s, remaining)))
         t0 = time.monotonic()
         try:
-            for m in rules.match(str(d)):
+            for m in rules.match(str(d), timeout=per_timeout):
                 hits.append({"dump": d.name, "rule": m.rule,
-                             "meta": (m.meta or {}).get("description")})
+                             "meta": (m.meta or {}).get("description"),
+                             "triage_kind": cand.get("triage_kind")})
                 if len(hits) >= 40:
+                    hit_cap = True
                     break
-        except Exception:
+        except Exception as exc:
+            msg = str(exc)
+            if isinstance(exc, TimeoutError) or "timeout" in msg.lower():
+                timed_out = True
+                break
             # a dump that yara cannot read is reported, not swallowed
             hits.append({"dump": d.name, "rule": None,
                          "error": "yara could not read this dump"})
             continue
         scanned += 1
-        if time.monotonic() - t0 > cap_s:
+        if hit_cap or len(hits) >= 40 or time.monotonic() - t0 > per_dump_s:
+            if len(hits) >= 40:
+                hit_cap = True
+            else:
+                timed_out = True
+            break
+        if time.monotonic() >= deadline:
             timed_out = True
             break
 
-    return {"ran": True, "rules_files": len(paths),
-            "rules_dir": str(rules_dir), "dumps_scanned": scanned,
-            "hits": hits[:40],
-            "hit_count": len(hits),
-            "timed_out": timed_out,
-            "note": ("a timeout is a timeout, not 'no hits': a dump left "
-                     "unscanned means its contents are unknown, not clean"
-                     if timed_out else None)}
+    result = {
+        "ran": True, "rules_files": len(paths),
+        "rules_dir": str(rules_dir), "dumps_scanned": scanned,
+        "candidates_total": len(candidates),
+        "candidate_kinds": [c.get("triage_kind") for c in candidates],
+        "hits": hits[:40],
+        "hit_count": len(hits),
+        "hit_cap_reached": hit_cap,
+        "timed_out": timed_out,
+        "per_dump_timeout_s": per_dump_s,
+        "total_budget_s": total_cap,
+        "note": ("a timeout is a timeout, not 'no hits': a dump left "
+                 "unscanned means its contents are unknown, not clean"
+                 if timed_out else None),
+    }
+    _TRIAGE_CACHE[cache_key] = dict(result)
+    # Persist cache for cross-process rebuilds on real runs (not test trees).
+    try:
+        parts = {p.lower() for p in Path(dyn_dir).parts}
+        if run_id and "tests" not in parts and Path(dyn_dir).is_dir():
+            cache_path = Path(dyn_dir) / "memory_triage.json"
+            cache_path.write_text(json.dumps({
+                "schema": "winre-dump-triage-cache/v1",
+                "run_id": run_id, "sha256": sha,
+                "manifest_sig": manifest_sig, "result": result,
+            }, indent=2, default=str) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    return result
 
 
 def dbg_findings(mode_root: Path, *, sha: str = "",
@@ -537,26 +641,9 @@ def static_findings(mode_root: Path, *, sha: str = "") -> dict:
         used.append("deep.json")
     ev = (quick.get("evidence") or {}) if isinstance(quick, dict) else {}
 
-    yara_scan = ev.get("yarascan") or {}
-    if not isinstance(yara_scan, dict):
-        yara_scan = {}
-    curated_hits = [str(x) for x in (yara_scan.get("high_signal") or [])
-                    if str(x).strip()]
-    auto_names = {str(x).split()[0].lower()
-                  for x in (yara_scan.get("auto_generated") or [])
-                  if str(x).strip()}
-    packer_markers = ("nspack", "upack", "aspack", "mpress", "fsg",
-                      "pecompact", "petite", "upx", "themida", "enigm",
-                      "vmprotect", "packman", "kkrunchy", "mew", "packed",
-                      "packer", "compressor")
-    curated_hits = [name for name in curated_hits
-                    if name.split()[0].lower() not in auto_names
-                    and not any(marker in name.lower() for marker in packer_markers)]
-    findings["curated_yara_floor"] = {
-        "applied": bool(curated_hits), "level": "malicious" if curated_hits else None,
-        "rules": curated_hits[:10],
-        "policy": "family-distinctive curated YARA cannot be cleared by dynamic evidence",
-    }
+    floor = curated_yara_floor_from_evidence(ev)
+    curated_hits = [str(x) for x in (floor.get("rules") or [])]
+    findings["curated_yara_floor"] = floor
 
     # --- capa, with ATTACK mapping ----------------------------------------
     capa = (ev.get("capa") or {})
@@ -578,13 +665,48 @@ def static_findings(mode_root: Path, *, sha: str = "") -> dict:
     # --- yara, weighted by reliability ------------------------------------
     yara = (ev.get("yarascan") or ev.get("yara") or {})
     hits = []
+
+    def _rule_name(value) -> str:
+        if isinstance(value, dict):
+            value = value.get("rule") or value.get("id") or value.get("name") or ""
+        return str(value or "").strip().split()[0] if str(value or "").strip() else ""
+
     if isinstance(yara, dict):
-        for h in yara.get("hits") or []:
-            if not isinstance(h, dict):
-                continue
-            hits.append({"id": h.get("id"), "reliability": h.get("reliability"),
-                         "type": h.get("type"),
-                         "category": h.get("category")})
+        raw_hits = yara.get("hits") or []
+        if isinstance(raw_hits, dict):
+            raw_hits = (raw_hits.get("matches") or raw_hits.get("rules")
+                        or raw_hits.get("hits") or [])
+        high_names = {_rule_name(x) for x in (yara.get("high_signal") or [])
+                      if _rule_name(x)}
+        auto_names = {_rule_name(x) for x in (yara.get("auto_generated") or [])
+                      if _rule_name(x)}
+        packer_names = {_rule_name(x) for x in (yara.get("packer_signal") or [])
+                        if _rule_name(x)}
+        generic_names = {_rule_name(x) for x in (yara.get("generic") or [])
+                         if _rule_name(x)}
+        for h in raw_hits if isinstance(raw_hits, (list, tuple)) else []:
+            if isinstance(h, dict):
+                rid = h.get("id") or h.get("rule") or h.get("name")
+                rel = h.get("reliability")
+                if rel is None and rid:
+                    token = str(rid).strip().split()[0]
+                    rel = (80 if token in high_names else
+                           35 if token in auto_names else
+                           20 if token in packer_names or token in generic_names
+                           else 50)
+                hits.append({"id": rid, "reliability": rel,
+                             "type": h.get("type"),
+                             "category": h.get("category")})
+            elif isinstance(h, str) and h.strip():
+                # Current flare_static_tools.yarascan emits "Rule /path" strings.
+                token = h.strip().split()[0]
+                rel = (80 if token in high_names else
+                       35 if token in auto_names else
+                       20 if token in packer_names or token in generic_names
+                       else 50)
+                hits.append({"id": token, "reliability": rel,
+                             "type": None, "category": None,
+                             "raw": h.strip()[:200]})
     findings["yara"] = hits
     for h in hits:
         if isinstance(h.get("reliability"), int) and h["reliability"] >= 60:

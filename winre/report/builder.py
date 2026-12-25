@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
 
-def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
+def build_report_v3(pack_root: Path, *, review_claims: bool = True,
+                    budget=None) -> dict:
     """Build and claim-review REPORT-TECHNICAL-v3.md from this pack's evidence."""
     sha = sha_of(pack_root)
     intake = _load(pack_root / "intake" / "intake.json") or {}
@@ -1264,12 +1265,20 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
                 A(f"  - window: {w.get('effective_s')}s observed{requested_text}, "
                   f"stop={w.get('stop_reason')}, {gate}")
             mem = fd.get("memory") or {}
-            if mem.get("dumps"):
-                set_evidence("findings.json#$.findings.memory",
-                             "artifact-manifest.json#$.coverage.memory")
+            _mini = int(mem.get("memory_minidumps", mem.get("dumps") or 0))
+            _pes = int(mem.get("unpacked_pe_dumps") or 0)
+            _shc = int(mem.get("shellcode_blobs") or 0)
+            if _mini or _pes or _shc:
+                set_evidence(
+                    "findings.json#$.findings.memory.memory_minidumps",
+                    "findings.json#$.findings.memory.unpacked_pe_dumps",
+                    "findings.json#$.findings.memory.shellcode_blobs",
+                    "findings.json#$.findings.memory",
+                    "artifact-manifest.json#$.coverage.memory")
                 raw_bytes = int(mem.get("bytes") or 0)
-                A(f"  - memory: {mem['dumps']} dumps, {raw_bytes} bytes "
-                  f"({raw_bytes / 1e6:.1f} MB / {raw_bytes / 1048576:.1f} MiB)")
+                A(f"  - memory: {_mini} full minidump(s), {raw_bytes} bytes "
+                  f"({raw_bytes / 1e6:.1f} MB / {raw_bytes / 1048576:.1f} MiB); "
+                  f"{_pes} unpacked PE(s), {_shc} shellcode blob(s)")
             psf = mem.get("pe_sieve_findings") if isinstance(mem, dict) else None
             if isinstance(psf, dict):
                 set_evidence("findings.json#$.findings.memory.pe_sieve_findings")
@@ -1542,7 +1551,7 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True) -> dict:
         encoding="utf-8")
     from ..report_quality import review_report
     claim_review = review_report(pack_root, report_path=out,
-                                 enabled=review_claims)
+                                 enabled=review_claims, budget=budget)
     return {"ok": True, "path": str(out), "sections": 9,
             "length": len(md), "claim_review": claim_review,
             "over_broad_refs": list(over_broad_refs)}

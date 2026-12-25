@@ -24,6 +24,22 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 
+try:
+    from winre.process_util import run_bounded
+except ImportError:  # direct script execution from tools/deobfuscation/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from winre.process_util import run_bounded  # type: ignore
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_tool(cmd: list[str], timeout: int):
+    """run_bounded in production; preserve subprocess.run monkeypatch tests."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout)
+    return run_bounded(cmd, timeout=timeout)
+
 # v2 baseline: this wrapper is a no-op unless explicitly enabled.
 ENABLE_DEOBFUSCATION_PASS_DEFAULT = False
 DEFAULT_TIMEOUT_S = 60
@@ -201,10 +217,11 @@ else:
     print(json.dumps({{"result": "no_path", "active": len(sm.active)}}))
 '''
     try:
-        proc = subprocess.run(
-            [ANGR_PYTHON, "-c", inline],
-            capture_output=True, text=True, timeout=timeout + 30,
-        )
+        proc = _run_tool([ANGR_PYTHON, "-c", inline], timeout + 30)
+        if getattr(proc, "timed_out", False):
+            r.result = "timeout"
+            r.evidence = f"angr timed out after {timeout}s"
+            return r
         last_line = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
         try:
             j = json.loads(last_line)
@@ -250,10 +267,13 @@ def invoke_cff_deflatten(sample_path: str, *, timeout: int = DEFAULT_TIMEOUT_S) 
             sample_path = raw_path
             r.evidence = f"resolved .i64 -> {raw_path}; "
     try:
-        proc = subprocess.run(
+        proc = _run_tool(
             [sys.executable, CFF_DEFLATTEN_PY, "--input", sample_path, "--json"],
-            capture_output=True, text=True, timeout=timeout,
-        )
+            timeout)
+        if getattr(proc, "timed_out", False):
+            r.result = "timeout"
+            r.evidence += f"cff_deflatten timed out after {timeout}s"
+            return r
         if proc.returncode == 0:
             raw_out = proc.stdout.strip()
             j = None

@@ -19,6 +19,10 @@ import re
 import time
 from pathlib import Path
 
+from .noise import (is_background_host as _noise_background_host,
+                    is_generic_api_or_crt_string,
+                    is_os_or_frida_path)
+
 # High-signal imports that commonly appear in YARA rules.
 # Universal benign imports (LoadLibraryW, GetProcAddress, WriteFile) are
 # intentionally excluded to prevent mass false positives against goodware.
@@ -186,7 +190,11 @@ _CRT_EXACT = {
 
 
 def _is_crt_or_noise_string(s: str) -> bool:
-    low = s.strip().lower()
+    if is_generic_api_or_crt_string(s):
+        return True
+    if is_os_or_frida_path(s):
+        return True
+    low = str(s or "").strip().lower()
     if not low or low in _CRT_EXACT or low in _NOISE_WORDS:
         return True
     if any(tok in low for tok in _CRT_SUBSTRINGS):
@@ -197,16 +205,7 @@ def _is_crt_or_noise_string(s: str) -> bool:
 
 
 def _is_background_host(s: str) -> bool:
-    low = s.strip().lower().rstrip(".")
-    dotted = "." + low if not low.startswith(".") else low
-    return dotted.endswith((
-        ".in-addr.arpa", ".ip6.arpa", ".local",
-        ".lencr.org", ".windowsupdate.com", ".digicert.com",
-        ".windows.com", ".msftconnecttest.com", ".msftncsi.com",
-        ".sectigo.com", ".verisign.com", ".globalsign.com", ".letsencrypt.org",
-        ".office.com", ".office.net", ".live.com", ".update.microsoft.com",
-        ".microsoft.com", ".msn.com", ".bing.com",
-    )) or low.startswith(("ocsp.", "crl."))
+    return _noise_background_host(s)
 
 
 def _resolve_pack_sha(evidence: Path) -> str:
@@ -243,6 +242,8 @@ def _strings_from_evidence(quick: dict, dynamic: dict | None,
             return
         low = val.lower()
         if low in seen_lower or _is_crt_or_noise_string(val):
+            return
+        if is_os_or_frida_path(val):
             return
         # Never emit OS telemetry / update hosts as rule strings, regardless
         # of which evidence bucket they came from.
@@ -344,21 +345,28 @@ def _yara_body(rule_id: str, strings: list[str], imports: list[str],
     lines = [f'rule {rule_id} {{', "    meta:", "        author = \"WinRE pipeline\"",
              f"        description = \"{desc}\"",
              "        source = \"evidence-pack\"",
-             f"        severity = \"{severity}\"",
-             "    strings:"]
-    for i, imp in enumerate(imports):
-        lines.append(f"        $imp{i} = \"{_sanitize_hex(imp)}\"")
-    for i, s in enumerate(strings):
-        lines.append(f"        $s{i} = \"{_sanitize_hex(s)}\"")
-    cond = []
-    if imports:
+             f"        severity = \"{severity}\""]
+    cond: list[str] = []
+    use_strings = len(strings) >= 2
+    if imports and use_strings:
+        # Both collections present: require one import AND two distinct strings.
+        cond.append("any of ($imp*) and 2 of ($s*)")
+    elif imports:
         cond.append("any of ($imp*)")
-    if strings:
+    elif use_strings:
         cond.append("2 of ($s*)")
-    if not cond:
+    else:
+        # 0 or 1 string with no imports can never satisfy "2 of ($s*)".
         cond.append("false")
+    if imports or use_strings:
+        lines.append("    strings:")
+        for i, imp in enumerate(imports):
+            lines.append(f"        $imp{i} = \"{_sanitize_hex(imp)}\"")
+        if use_strings:
+            for i, s in enumerate(strings):
+                lines.append(f"        $s{i} = \"{_sanitize_hex(s)}\"")
     lines.append("    condition:")
-    lines.append("        " + " and ".join(cond) if len(cond) > 1 else "        " + cond[0])
+    lines.append("        " + cond[0])
     lines.append("}")
     return "\n".join(lines)
 
@@ -404,7 +412,9 @@ def _sigma_body(rule_id: str, dynamic: dict | None) -> str:
         for item in src_list:
             val = (item.get("path") if isinstance(item, dict) else item) or ""
             val = str(val).strip()
-            if val and val not in file_targets:
+            if not val or is_os_or_frida_path(val) or _is_background_host(val):
+                continue
+            if val not in file_targets:
                 file_targets.append(val)
 
     rid_hex = hashlib.sha256(rule_id.encode()).hexdigest()[:16]
@@ -535,7 +545,43 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
     sigma_selections = sigma_body.count("\n  selection")
 
     # honesty: a rule with no evidence can never match - say so loudly
-    empty_rule = "condition: false" in yara_body
+    match_condition = ""
+    for _ln in yara_body.splitlines():
+        _stripped = _ln.strip()
+        if _stripped.startswith(("any of", "2 of", "false")):
+            match_condition = _stripped
+            break
+    empty_rule = (match_condition.strip().lower() == "false") or \
+        ("condition: false" in yara_body)
+
+    # Validate generated YARA (when yara-python is installed) and Sigma YAML.
+    compiled = None
+    compile_error = None
+    compile_backend = None
+    try:
+        import yara as _yara_mod  # type: ignore
+        compile_backend = "yara-python"
+        try:
+            _yara_mod.compile(filepath=str(yara_path))
+            compiled = True
+        except Exception as exc:
+            compiled = False
+            compile_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+    except ImportError:
+        compile_backend = "unavailable"
+    sigma_valid = None
+    sigma_error = None
+    try:
+        import yaml as _yaml  # type: ignore
+        try:
+            _yaml.safe_load(sigma_body)
+            sigma_valid = True
+        except Exception as exc:
+            sigma_valid = False
+            sigma_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+    except ImportError:
+        pass
+    rule_sha256 = hashlib.sha256(yara_path.read_bytes()).hexdigest()
 
     # curation lint (Z2A 8_) — warnings land in the rule report for review
     curation = _curate(strings, imports)
@@ -552,6 +598,13 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
             "network_used": sorted({s for s in strings if _is_url_or_host(s)}),
         },
         "empty_rule": empty_rule,
+        "match_condition": match_condition,
+        "compiled": compiled,
+        "compile_error": compile_error,
+        "compile_backend": compile_backend,
+        "rule_sha256": rule_sha256,
+        "sigma_valid": sigma_valid,
+        "sigma_error": sigma_error,
         "sigma_status": "empty" if sigma_empty else "populated",
         "sigma_selection_count": sigma_selections,
         "severity": _rule_severity_for_verdict(verdict_label),

@@ -41,6 +41,12 @@ if (-not $SamplePath) { $SamplePath = Join-Path $WorkRoot "sample.exe" }
 $OutDir = Join-Path $WorkRoot "out"
 $LogFile = Join-Path $WorkRoot "job.log"
 $ZipPath = Join-Path $WorkRoot "artifacts.zip"
+$deadlineEpoch = 0
+$deadlineUtc = $null
+try {
+  if ($env:WINRE_DEADLINE_EPOCH) { $deadlineEpoch = [double]$env:WINRE_DEADLINE_EPOCH }
+  if ($env:WINRE_DEADLINE_UTC) { $deadlineUtc = [string]$env:WINRE_DEADLINE_UTC }
+} catch { }
 
 function Log {
   param([string]$Message)
@@ -97,16 +103,133 @@ function Kill-Image {
   Start-Process -FilePath "taskkill.exe" -ArgumentList "/F","/IM",$Image,"/T" -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
 }
 
+function Stop-ProcessTree {
+  param([int]$ProcessId, [string]$Reason = "")
+  if (-not $ProcessId -or $ProcessId -le 0) { return }
+  if ($Reason) { Log ("terminating process tree pid={0} reason={1}" -f $ProcessId, $Reason) }
+  try { & taskkill.exe /F /T /PID $ProcessId 2>$null | Out-Null } catch { }
+  try { Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+}
+
+function Wait-BoundedProcess {
+  param([System.Diagnostics.Process]$Process, [int]$TimeoutSeconds, [string]$Reason = "")
+  if (-not $Process) { return $true }
+  try {
+    if ($Process.HasExited) { return $true }
+  } catch { }
+  $exited = $false
+  try { $exited = $Process.WaitForExit([Math]::Max(1, $TimeoutSeconds) * 1000) } catch { $exited = $false }
+  if (-not $exited) {
+    Log ("WARN: pid={0} exceeded {1}s wait ({2}); killing tree" -f $Process.Id, $TimeoutSeconds, $Reason)
+    Stop-ProcessTree -ProcessId $Process.Id -Reason $Reason
+    try { $null = $Process.WaitForExit(10000) } catch { }
+    return $false
+  }
+  return $true
+}
+
+# Job object owned for the sample tree. Every process spawned by Frida
+# inherits membership; closing/terminating the job kills any survivor even
+# when a watchdog/interrupt path exits without running per-PID cleanup.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WinREJob {
+  [StructLayout(LayoutKind.Sequential)]
+  struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit;
+    public long PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize;
+    public UIntPtr MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass;
+    public uint SchedulingClass;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct IO_COUNTERS {
+    public ulong ReadOperationCount;
+    public ulong WriteOperationCount;
+    public ulong OtherOperationCount;
+    public ulong ReadTransferCount;
+    public ulong WriteTransferCount;
+    public ulong OtherTransferCount;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit;
+    public UIntPtr JobMemoryLimit;
+    public UIntPtr PeakProcessMemoryUsed;
+    public UIntPtr PeakJobMemoryUsed;
+  }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfo);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool CloseHandle(IntPtr hObject);
+  public static IntPtr Create() {
+    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    if (job == IntPtr.Zero) return job;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+    info.BasicLimitInformation.LimitFlags = 0x2000; // KILL_ON_JOB_CLOSE
+    int len = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+    IntPtr ptr = Marshal.AllocHGlobal(len);
+    try {
+      Marshal.StructureToPtr(info, ptr, false);
+      if (!SetInformationJobObject(job, 9, ptr, (uint)len)) {
+        CloseHandle(job);
+        return IntPtr.Zero;
+      }
+    } finally {
+      Marshal.FreeHGlobal(ptr);
+    }
+    return job;
+  }
+  public static bool Assign(IntPtr job, IntPtr processHandle) {
+    if (job == IntPtr.Zero || processHandle == IntPtr.Zero) return false;
+    return AssignProcessToJobObject(job, processHandle);
+  }
+  public static void Terminate(IntPtr job) {
+    if (job != IntPtr.Zero) { TerminateJobObject(job, 1); }
+  }
+  public static void Close(IntPtr job) {
+    if (job != IntPtr.Zero) { CloseHandle(job); }
+  }
+}
+'@ -ErrorAction SilentlyContinue | Out-Null
+$script:SampleJob = [IntPtr]::Zero
+try { $script:SampleJob = [WinREJob]::Create() } catch { Log ("WARN: job object unavailable: {0}" -f $_.Exception.Message) }
+function Close-SampleJob {
+  if ($script:SampleJob -ne [IntPtr]::Zero) {
+    try { [WinREJob]::Terminate($script:SampleJob) } catch { }
+    try { [WinREJob]::Close($script:SampleJob) } catch { }
+    $script:SampleJob = [IntPtr]::Zero
+  }
+}
+
 function Kill-Stale {
   # Full leftover coverage: detonation workers + stale MCP/debug hosts.
   # Deliberately NOT ida64.exe (static engine — dynamic runs after static).
   foreach ($im in @("sample.exe","frida-helper-64.exe","frida-helper-32.exe",
-                    "fakenet.exe","Procmon64.exe","Procmon.exe",
+                    "fakenet.exe","Procmon64.exe","Procmon.exe","Procdump64.exe",
                     "hollows_hunter.exe","pe-sieve.exe",
-                    "idasql.exe","java.exe",
+                    "idasql.exe","ghidrasql.exe","java.exe",
                     "windbg.exe","x64dbg.exe","x32dbg.exe")) {
     Kill-Image $im
   }
+  try {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+      Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match '_monitor_suspended|_input_jiggle|_delayed_procdump' } |
+      ForEach-Object { Stop-ProcessTree -ProcessId $_.ProcessId -Reason "stale job helper" }
+  } catch { }
   Start-Sleep -Seconds 1
 }
 
@@ -139,6 +262,7 @@ if (Test-Path $LogFile) { Remove-Item $LogFile -Force }
 Log "START sha=$Sha256 max_seconds=$MaxSeconds"
 Log "network_mode=$NetworkMode"
 Log "sample=$SamplePath"
+if ($deadlineEpoch -gt 0) { Log ("deadline_epoch={0} deadline_utc={1}" -f $deadlineEpoch, $deadlineUtc) }
 
 if (-not (Test-Path $SamplePath)) {
   Log "FATAL: sample missing"
@@ -211,6 +335,13 @@ $peSieveRan = $false
 $peSievePid = $null
 $peSieveRc = $null
 $psReportValid = $false
+$psReportValidEarly = $false
+$psReportValidRetry = $false
+$psReportValidLate = $false
+$psReports = @{}
+$hollowsRequested = [bool]($EnablePeSieve -and (Test-Path $HollowsHunterExe))
+$hollowsRan = $false
+$hollowsReportValid = $false
 $samplePid = $null
 Log ("Frida start EnablePeSieve={0} Adaptive={1}" -f [bool]$EnablePeSieve, [bool]$Adaptive)
 $fridaExit = -1
@@ -250,6 +381,13 @@ try {
   $fridaProc = Start-Process -FilePath $Python -ArgumentList $fridaArgs -PassThru -NoNewWindow `
     -RedirectStandardError (Join-Path $OutDir "frida.stderr.txt") `
     -RedirectStandardOutput (Join-Path $OutDir "frida.stdout.txt")
+  if ($script:SampleJob -ne [IntPtr]::Zero) {
+    try {
+      if (-not [WinREJob]::Assign($script:SampleJob, $fridaProc.Handle)) {
+        Log ("WARN: could not assign Frida pid={0} to job object" -f $fridaProc.Id)
+      }
+    } catch { Log ("WARN: job object assign failed: {0}" -f $_.Exception.Message) }
+  }
 
   # Capture the SAMPLE pid while it is ALIVE. (Previously the pid was only
   # resolved at META-write time - after Kill-Image - so sample_pid was always
@@ -372,7 +510,12 @@ while ((Get-Date) -lt `$deadline) {
     `$isRoot = (`$SkipPid -ne "") -and (`$procId -eq [int]`$SkipPid)
     if ((-not `$isRoot) -and (-not `$seen.ContainsKey(`$procId))) {
       `$seen[`$procId] = `$true
-      & `$PeSieveExe /pid `$procId /dir `$MemDir /quiet /minidmp /shellc A /dnet 4 /data 3 2>`$null | Out-Null
+      `$psm = Start-Process -FilePath `$PeSieveExe -ArgumentList @("/pid", "`$procId", "/dir", `$MemDir, "/quiet", "/minidmp", "/shellc", "A", "/dnet", "4", "/data", "3") -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+      if (`$psm) {
+        `$psmDone = `$false
+        try { `$psmDone = `$psm.WaitForExit(60000) } catch { }
+        if (-not `$psmDone) { & taskkill.exe /F /T /PID `$psm.Id 2>`$null | Out-Null }
+      }
     }
   }
   Start-Sleep -Seconds 3
@@ -424,12 +567,13 @@ while ((Get-Date) -lt `$deadline) {
     }
     if ($peSievePid -and (Test-Path $PeSieveExe)) {
       Log ("pe-sieve /pid {0} /dir {1}" -f $peSievePid, $memDir)
-      # Redirect each stream to a distinct file: with /json the report goes
-      # to STDOUT; keeping them separate stops the CLI log from clobbering
-      # the JSON report.
+      # Each pass gets its own stdout/stderr/report files; a later pass can
+      # never truncate or overwrite an earlier valid report. $psReport is a
+      # compatibility copy of the first pass that validated.
       $psReport = Join-Path $memDir "pe_sieve_report.json"
-      $psLog = Join-Path $memDir "pe_sieve.stdout.txt"
-      $psErr = Join-Path $memDir "pe_sieve.stderr.txt"
+      $psEarlyReport = Join-Path $memDir "pe_sieve.early.json"
+      $psLog = Join-Path $memDir "pe_sieve.early.stdout.txt"
+      $psErr = Join-Path $memDir "pe_sieve.early.stderr.txt"
       $psProc = Start-Process -FilePath $PeSieveExe -ArgumentList @(
         "/pid", "$peSievePid",
         "/dir", $memDir,
@@ -446,39 +590,59 @@ while ((Get-Date) -lt `$deadline) {
         -RedirectStandardOutput $psLog `
         -RedirectStandardError $psErr
       # bounded wait: a hung pe-sieve must not stall the whole job
-      if (-not ($psProc | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue)) { Stop-Process -Id $psProc.Id -Force -ErrorAction SilentlyContinue }
+      $null = Wait-BoundedProcess -Process $psProc -TimeoutSeconds 60 -Reason "pe-sieve early"
       $peSieveRc = $psProc.ExitCode
       # A fast-exiting target can make pe-sieve return -1 (no report) in its
       # first attempt even while the pid still exists; retry once immediately.
       if (($peSieveRc -eq -1) -and (Get-Process -Id $peSievePid -ErrorAction SilentlyContinue)) {
         Log ("pe-sieve retry after exit=-1 while pid={0} still alive" -f $peSievePid)
         Start-Sleep -Milliseconds 100
+        $psRetryReport = Join-Path $memDir "pe_sieve.retry.json"
+        $psRetryLog = Join-Path $memDir "pe_sieve.retry.stdout.txt"
+        $psRetryErr = Join-Path $memDir "pe_sieve.retry.stderr.txt"
         $psProc2 = Start-Process -FilePath $PeSieveExe -ArgumentList @(
           "/pid", "$peSievePid", "/dir", $memDir, "/quiet", "/json", "/jlvl", "1",
           "/minidmp", "/refl", "/ofilter", "0", "/shellc", "A", "/data", "3", "/dnet", "4"
         ) -PassThru -WindowStyle Hidden `
-          -RedirectStandardOutput $psLog `
-          -RedirectStandardError $psErr
-        if ($psProc2 -and -not ($psProc2 | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue)) { Stop-Process -Id $psProc2.Id -Force -ErrorAction SilentlyContinue }
-        if ($psProc2) { $peSieveRc = $psProc2.ExitCode }
-      }
-      $peSieveRan = $true
-      # When /json is active pe-sieve writes the report to STDOUT, so make
-      # pe_sieve_report.json the real JSON artifact — and PROVE it parses.
-      # A non-JSON stdout (CLI banner, error text) is kept as .invalid.txt
-      # so downstream never mistakes prose for a report.
-      $psReportValid = $false
-      if ((Test-Path $psLog) -and ((Get-Item $psLog).Length -gt 0)) {
-        Copy-Item $psLog $psReport -Force -ErrorAction SilentlyContinue
-        try {
-          $null = Get-Content $psReport -Raw | ConvertFrom-Json
-          $psReportValid = $true
-        } catch {
-          Move-Item $psReport (Join-Path $memDir "pe_sieve_report.invalid.txt") -Force -ErrorAction SilentlyContinue
-          Log ("WARN: pe-sieve report not valid JSON: {0}" -f $_.Exception.Message)
+          -RedirectStandardOutput $psRetryLog `
+          -RedirectStandardError $psRetryErr
+        if ($psProc2) {
+          $null = Wait-BoundedProcess -Process $psProc2 -TimeoutSeconds 60 -Reason "pe-sieve retry"
+          $peSieveRc = $psProc2.ExitCode
         }
       }
-      Log ("pe-sieve exit={0} report={1} valid={2} log={3}" -f $peSieveRc, (Test-Path $psReport), $psReportValid, (Test-Path $psLog))
+      $peSieveRan = $true
+      # Validate each pass independently. Non-JSON stdout is quarantined as
+      # .invalid.txt and never copied into a valid report path.
+      $psReportValidEarly = $false
+      if ((Test-Path $psLog) -and ((Get-Item $psLog).Length -gt 0)) {
+        Copy-Item $psLog $psEarlyReport -Force -ErrorAction SilentlyContinue
+        try {
+          $null = Get-Content $psEarlyReport -Raw | ConvertFrom-Json
+          $psReportValidEarly = $true
+        } catch {
+          Move-Item $psEarlyReport (Join-Path $memDir "pe_sieve.early.invalid.txt") -Force -ErrorAction SilentlyContinue
+          Log ("WARN: pe-sieve early report not valid JSON: {0}" -f $_.Exception.Message)
+        }
+      }
+      $psReportValidRetry = $false
+      if ((Test-Path variable:psRetryLog) -and (Test-Path $psRetryLog) -and ((Get-Item $psRetryLog).Length -gt 0)) {
+        Copy-Item $psRetryLog $psRetryReport -Force -ErrorAction SilentlyContinue
+        try {
+          $null = Get-Content $psRetryReport -Raw | ConvertFrom-Json
+          $psReportValidRetry = $true
+        } catch {
+          Move-Item $psRetryReport (Join-Path $memDir "pe_sieve.retry.invalid.txt") -Force -ErrorAction SilentlyContinue
+          Log ("WARN: pe-sieve retry report not valid JSON: {0}" -f $_.Exception.Message)
+        }
+      }
+      $psReportValid = $psReportValidEarly -or $psReportValidRetry
+      if ($psReportValidEarly) {
+        Copy-Item $psEarlyReport $psReport -Force -ErrorAction SilentlyContinue
+      } elseif ($psReportValidRetry) {
+        Copy-Item $psRetryReport $psReport -Force -ErrorAction SilentlyContinue
+      }
+      Log ("pe-sieve early exit={0} report={1} valid={2} retry_valid={3} log={4}" -f $peSieveRc, (Test-Path $psEarlyReport), $psReportValidEarly, $psReportValidRetry, (Test-Path $psLog))
       # Release the tracer: the suspended-process scan is done, so Frida may
       # resume the sample now (see $resumeGate above).
       New-Item -ItemType File -Path $resumeGate -Force -ErrorAction SilentlyContinue | Out-Null
@@ -487,30 +651,70 @@ while ((Get-Date) -lt `$deadline) {
       Start-Sleep -Seconds 5
       if (Get-Process -Id $peSievePid -ErrorAction SilentlyContinue) {
         Log ("pe-sieve[late] /pid {0} /dir {1}" -f $peSievePid, $memDir)
-        $psLateLog = Join-Path $memDir "pe_sieve_late.stdout.txt"
-        $psLateErr = Join-Path $memDir "pe_sieve_late.stderr.txt"
+        $psLateReport = Join-Path $memDir "pe_sieve.late.json"
+        $psLateLog = Join-Path $memDir "pe_sieve.late.stdout.txt"
+        $psLateErr = Join-Path $memDir "pe_sieve.late.stderr.txt"
         $psLateProc = Start-Process -FilePath $PeSieveExe -ArgumentList @(
           "/pid", "$peSievePid", "/dir", $memDir, "/quiet", "/json", "/jlvl", "1",
           "/minidmp", "/refl", "/ofilter", "0", "/shellc", "A", "/data", "3", "/dnet", "4"
         ) -PassThru -WindowStyle Hidden `
           -RedirectStandardOutput $psLateLog `
           -RedirectStandardError $psLateErr
-        if ($psLateProc -and -not ($psLateProc | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue)) { Stop-Process -Id $psLateProc.Id -Force -ErrorAction SilentlyContinue }
-        if ((Test-Path $psLateLog) -and ((Get-Item $psLateLog).Length -gt 0)) {
-          Copy-Item $psLateLog $psReport -Force -ErrorAction SilentlyContinue
+        if ($psLateProc) {
+          $null = Wait-BoundedProcess -Process $psLateProc -TimeoutSeconds 60 -Reason "pe-sieve late"
         }
+        $psReportValidLate = $false
+        if ((Test-Path $psLateLog) -and ((Get-Item $psLateLog).Length -gt 0)) {
+          Copy-Item $psLateLog $psLateReport -Force -ErrorAction SilentlyContinue
+          try {
+            $null = Get-Content $psLateReport -Raw | ConvertFrom-Json
+            $psReportValidLate = $true
+          } catch {
+            Move-Item $psLateReport (Join-Path $memDir "pe_sieve.late.invalid.txt") -Force -ErrorAction SilentlyContinue
+            Log ("WARN: pe-sieve late report not valid JSON: {0}" -f $_.Exception.Message)
+          }
+        }
+        if ($psReportValidLate) {
+          $psReportValid = $true
+          if (-not (Test-Path $psReport)) { Copy-Item $psLateReport $psReport -Force -ErrorAction SilentlyContinue }
+        }
+        Log ("pe-sieve late report={0} valid={1}" -f (Test-Path $psLateReport), $psReportValidLate)
       }
-      # Optional hollows_hunter on same PID (best-effort, bounded)
-      if (Test-Path $HollowsHunterExe) {
+      $psReports = @{
+        early = @{ report = "pe_sieve.early.json"; valid = $psReportValidEarly; rc = $peSieveRc }
+        retry = @{ report = "pe_sieve.retry.json"; valid = $psReportValidRetry }
+        late = @{ report = "pe_sieve.late.json"; valid = $psReportValidLate }
+      }
+      # Optional hollows_hunter on same PID (best-effort, bounded, separate report)
+      if ((Test-Path $HollowsHunterExe) -and $peSievePid) {
         $hhOut = Join-Path $memDir "hollows_hunter"
         New-Item -ItemType Directory -Force -Path $hhOut | Out-Null
         Log ("hollows_hunter /pid {0}" -f $peSievePid)
+        $hhLog = Join-Path $memDir "hollows_hunter.stdout.txt"
+        $hhErr = Join-Path $memDir "hollows_hunter.stderr.txt"
         $hhProc = Start-Process -FilePath $HollowsHunterExe -ArgumentList @(
           "/pid", "$peSievePid",
           "/dir", $hhOut,
-          "/quiet"
-        ) -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
-        if ($hhProc -and -not ($hhProc | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue)) { Stop-Process -Id $hhProc.Id -Force -ErrorAction SilentlyContinue }
+          "/quiet",
+          "/json"
+        ) -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue `
+          -RedirectStandardOutput $hhLog `
+          -RedirectStandardError $hhErr
+        if ($hhProc) {
+          $null = Wait-BoundedProcess -Process $hhProc -TimeoutSeconds 60 -Reason "hollows_hunter"
+          $hollowsRan = $true
+          $hhReport = Join-Path $memDir "hollows_hunter_report.json"
+          if ((Test-Path $hhLog) -and ((Get-Item $hhLog).Length -gt 0)) {
+            Copy-Item $hhLog $hhReport -Force -ErrorAction SilentlyContinue
+            try {
+              $null = Get-Content $hhReport -Raw | ConvertFrom-Json
+              $hollowsReportValid = $true
+            } catch {
+              Move-Item $hhReport (Join-Path $memDir "hollows_hunter_report.invalid.txt") -Force -ErrorAction SilentlyContinue
+              Log ("WARN: hollows_hunter report not valid JSON: {0}" -f $_.Exception.Message)
+            }
+          }
+        }
       }
     } else {
       Log ("WARN: pe-sieve skipped (pid={0} exe={1})" -f $peSievePid, (Test-Path $PeSieveExe))
@@ -519,13 +723,14 @@ while ((Get-Date) -lt `$deadline) {
   }
 
   # bounded Frida wait: the script has its own watchdog; this backstop
-  # stops a hung Frida from stalling the job until the orchestrator timeout
-  Wait-Process -Id $fridaProc.Id -Timeout ($MaxSeconds + 90) -ErrorAction SilentlyContinue
+  # stops a hung Frida (and its whole process tree) from stalling the job
+  $null = Wait-BoundedProcess -Process $fridaProc -TimeoutSeconds ($MaxSeconds + 90) -Reason "frida backstop"
+  try { $fridaProc.Refresh() } catch { }
   if (-not $fridaProc.HasExited) {
-    Log "WARN: Frida still running past backstop - killing"
-    Stop-Process -Id $fridaProc.Id -Force -ErrorAction SilentlyContinue
+    Log "WARN: Frida still running past backstop - killing tree"
+    Stop-ProcessTree -ProcessId $fridaProc.Id -Reason "frida backstop"
   }
-  $fridaExit = $fridaProc.ExitCode
+  try { $fridaExit = $fridaProc.ExitCode } catch { $fridaExit = 1 }
   if ($null -eq $fridaExit) { $fridaExit = 0 }
 } catch {
   Log "Frida launch error: $_"
@@ -582,9 +787,8 @@ if ($delayLate -gt 0 -and $windowEffective -ne $null) {
 }
 $pdWaitTimeout = [int][Math]::Max(90, [Math]::Ceiling($lateRemaining + 60))
 foreach ($d in $pdProcs) {
-  if (-not ($d | Wait-Process -Timeout $pdWaitTimeout -ErrorAction SilentlyContinue)) {
-    Log ("WARN: procdump collector pid={0} exceeded {1}s wait; terminating" -f $d.Id, $pdWaitTimeout)
-    Stop-Process -Id $d.Id -Force -ErrorAction SilentlyContinue
+  if (-not (Wait-BoundedProcess -Process $d -TimeoutSeconds $pdWaitTimeout -Reason "procdump collector")) {
+    Log ("WARN: procdump collector pid={0} exceeded {1}s wait; terminated tree" -f $d.Id, $pdWaitTimeout)
   }
 }
 foreach ($collector in @(
@@ -609,13 +813,22 @@ Log ("procdump total ({0} dmp)" -f (Get-ChildItem $memDir -Filter "sample_*.dmp"
 
 Kill-Image "$SampleProcName.exe"
 Kill-Image "frida-helper-64.exe"
+Close-SampleJob
+
+function Invoke-BoundedProcmon {
+  param([string[]]$ProcmonArgs, [int]$TimeoutSeconds, [string]$Reason)
+  $p = Start-Process -FilePath $ProcmonExe -ArgumentList $ProcmonArgs -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+  if ($p) {
+    $null = Wait-BoundedProcess -Process $p -TimeoutSeconds $TimeoutSeconds -Reason $Reason
+  }
+}
 
 Log "stopping Procmon"
-Start-Process -FilePath $ProcmonExe -ArgumentList "/AcceptEula","/Terminate" -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+Invoke-BoundedProcmon -ProcmonArgs @("/AcceptEula","/Terminate") -TimeoutSeconds 20 -Reason "procmon terminate"
 Start-Sleep -Seconds 3
 if (Test-Path $pml) {
   Log "exporting PML to CSV"
-  Start-Process -FilePath $ProcmonExe -ArgumentList "/AcceptEula","/OpenLog",$pml,"/SaveAs",$csv,"/SaveApplyFilter" -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+  Invoke-BoundedProcmon -ProcmonArgs @("/AcceptEula","/OpenLog",$pml,"/SaveAs",$csv,"/SaveApplyFilter") -TimeoutSeconds 120 -Reason "procmon csv export"
   $deadline = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $deadline) {
     if ((Test-Path $csv) -and ((Get-Item $csv).Length -gt 0)) { break }
@@ -627,19 +840,22 @@ if (Test-Path $pml) {
 } else {
   Log "WARN: PML missing"
 }
-Start-Process -FilePath $ProcmonExe -ArgumentList "/AcceptEula","/Terminate" -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+Invoke-BoundedProcmon -ProcmonArgs @("/AcceptEula","/Terminate") -TimeoutSeconds 20 -Reason "procmon terminate final"
+if ($pmProc -and -not $pmProc.HasExited) {
+  Stop-ProcessTree -ProcessId $pmProc.Id -Reason "procmon main"
+}
 
 # Stop the auxiliary monitors/jiggle within a bounded wait.
 foreach ($aux in @($monProc, $jigProc)) {
   if ($aux) {
-    Stop-Process -Id $aux.Id -Force -ErrorAction SilentlyContinue
+    Stop-ProcessTree -ProcessId $aux.Id -Reason "aux monitor"
   }
 }
 Remove-Item $monitor, $jiggle -Force -ErrorAction SilentlyContinue
 
 if ($fnProc -and -not $fnProc.HasExited) {
   Log "stopping FakeNet"
-  try { Stop-Process -Id $fnProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+  Stop-ProcessTree -ProcessId $fnProc.Id -Reason "fakenet"
   Start-Sleep -Seconds 2
 }
 Kill-Image "fakenet.exe"
@@ -686,9 +902,22 @@ if (Test-Path $summaryPy) {
   if ($SamplePid) {
     $summaryArgs += @("--sample-pids", "$SamplePid")
   }
-  & $Python $summaryPy @summaryArgs 2>&1 | ForEach-Object { Log "$_" }
-  if ($LASTEXITCODE -ne 0) {
-    $summaryErrors += "summarize_dynamic.py exited $LASTEXITCODE"
+  # bounded invocation replaces the historical direct call:
+  # & $Python $summaryPy @summaryArgs
+  $sumOut = Join-Path $OutDir "summarize_dynamic.stdout.txt"
+  $sumErr = Join-Path $OutDir "summarize_dynamic.stderr.txt"
+  $sumProc = Start-Process -FilePath $Python -ArgumentList (@($summaryPy) + $summaryArgs) -PassThru -WindowStyle Hidden -RedirectStandardOutput $sumOut -RedirectStandardError $sumErr -ErrorAction SilentlyContinue
+  $sumRc = -1
+  if ($sumProc) {
+    if (Wait-BoundedProcess -Process $sumProc -TimeoutSeconds 300 -Reason "summarize_dynamic") {
+      $sumRc = $sumProc.ExitCode
+    }
+  }
+  foreach ($sf in @($sumOut, $sumErr)) {
+    if (Test-Path $sf) { Get-Content $sf -ErrorAction SilentlyContinue | ForEach-Object { Log "$_" } }
+  }
+  if ($sumRc -ne 0) {
+    $summaryErrors += "summarize_dynamic.py exited $sumRc"
   }
 } else {
   Log "WARN: summarize_dynamic.py missing"
@@ -813,6 +1042,16 @@ if (Test-Path $trace) {
   pe_sieve_pid = $peSievePid
   pe_sieve_rc = $peSieveRc
   pe_sieve_report_valid = $psReportValid
+  pe_sieve_report_valid_early = $psReportValidEarly
+  pe_sieve_report_valid_retry = $psReportValidRetry
+  pe_sieve_report_valid_late = $psReportValidLate
+  pe_sieve_reports = $psReports
+  hollows_hunter_requested = [bool]$hollowsRequested
+  hollows_hunter_ran = [bool]$hollowsRan
+  hollows_hunter_report_valid = [bool]$hollowsReportValid
+  hollows_hunter_report = $(if (Test-Path (Join-Path $memDir "hollows_hunter_report.json")) { "hollows_hunter_report.json" } else { $null })
+  deadline_epoch = $(if ($deadlineEpoch -gt 0) { $deadlineEpoch } else { $null })
+  deadline_utc = $deadlineUtc
   sample_pid = if ($samplePid) { $samplePid } elseif ($peSievePid) { $peSievePid } else { $null }
   memory_dir = if (Test-Path $memDir) { $memDir } else { $null }
   snapshot_restore_required = $true
@@ -841,25 +1080,45 @@ if ($SkipZip) {
   Add-Type -AssemblyName System.IO.Compression
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
-  $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, 'Create')
-  try {
-    Get-ChildItem $OutDir -Recurse -File | ForEach-Object {
-      # procmon.pml: huge binary, CSV suffices (PML stays on disk).
-      # frida_trace.json: byte-duplicate of frida_trace.jsonl — zip the
-      # canonical .jsonl only, skip the compat copy.
-      if ($_.Name -ieq "procmon.pml") { return }
-      if ($_.Name -ieq "frida_trace.json") { return }
-      $rel = $_.FullName.Substring($OutDir.Length).TrimStart('\', '/').Replace('\', '/')
-      [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-        $zip, $_.FullName, $rel,
-        [System.IO.Compression.CompressionLevel]::Fastest) | Out-Null
+  # Compression runs in a bounded background job so a huge/stalled archive
+  # cannot outlive the job deadline.
+  $zipJob = Start-Job -ScriptBlock {
+    param($OutDir, $ZipPath)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+    $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, 'Create')
+    try {
+      Get-ChildItem $OutDir -Recurse -File | ForEach-Object {
+        # procmon.pml: huge binary, CSV suffices (PML stays on disk).
+        # frida_trace.json: byte-duplicate of frida_trace.jsonl — zip the
+        # canonical .jsonl only, skip the compat copy.
+        if ($_.Name -ieq "procmon.pml") { return }
+        if ($_.Name -ieq "frida_trace.json") { return }
+        $rel = $_.FullName.Substring($OutDir.Length).TrimStart('\', '/').Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+          $zip, $_.FullName, $rel,
+          [System.IO.Compression.CompressionLevel]::Fastest) | Out-Null
+      }
+    } finally {
+      $zip.Dispose()
     }
-  } finally {
-    $zip.Dispose()
+  } -ArgumentList $OutDir, $ZipPath
+  $zipDone = $false
+  if ($zipJob) {
+    try { $null = Wait-Job -Job $zipJob -Timeout 300; if ($zipJob.State -eq "Completed") { $zipDone = $true } } catch { }
+    if (-not $zipDone) {
+      Log "WARN: zip job exceeded 300s; terminating"
+      Stop-Job -Job $zipJob -ErrorAction SilentlyContinue
+      Remove-Item $ZipPath -Force -ErrorAction SilentlyContinue
+    }
+    try { Receive-Job -Job $zipJob -ErrorAction SilentlyContinue | ForEach-Object { Log "$_" } } catch { }
+    Remove-Job -Job $zipJob -Force -ErrorAction SilentlyContinue
   }
-  $zipSize = (Get-Item $ZipPath).Length
+  $zipSize = if (Test-Path $ZipPath) { (Get-Item $ZipPath).Length } else { 0 }
   Log ("DONE ok={0} zip_size={1}" -f $jobOk, $zipSize)
 }
 # Keep the local caller's copied log current through the terminal record.
 Copy-Item $LogFile (Join-Path $OutDir "job.log") -Force -ErrorAction SilentlyContinue
+Close-SampleJob
 exit 0

@@ -84,8 +84,12 @@ def test_b2_correlation_harvests_pe_sieve_dumps_and_filters_arpa_noise(tmp_path)
     assert leads["pe_sieve_summary"]["modified"] == 9
     assert leads["pe_sieve_summary"]["implanted_shc"] == 7
     dump_paths = [d["path"] for d in leads["unpacked_dumps"]]
-    assert any(p.endswith("3500000.shc") for p in dump_paths)
-    assert all("frida-agent" not in p for p in dump_paths)
+    shellcode_paths = [d["path"] for d in leads["shellcode_blobs"]]
+    # v2: .shc is a raw shellcode blob, never an unpacked PE dump.
+    assert all(not p.endswith("3500000.shc") for p in dump_paths)
+    assert any(p.endswith("3500000.shc") for p in shellcode_paths)
+    assert all("frida-agent" not in p for p in dump_paths + shellcode_paths)
+    assert leads["unpacked_dumps"] == leads["unpacked_pe_dumps"]
     assert "wecan.hasthe.technology" in leads["c2_endpoints"]
     assert "192.0.2.123:80" in leads["c2_endpoints"]
     assert all(".in-addr.arpa" not in e and ".local" not in e for e in leads["c2_endpoints"])

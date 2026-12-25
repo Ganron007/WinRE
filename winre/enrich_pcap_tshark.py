@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .process_util import run_bounded
+
 
 def tshark_available() -> str | None:
     return shutil.which("tshark")
@@ -27,7 +29,10 @@ def run_fields(pcap: Path, display_filter: str,
     for f in fields:
         argv.extend(["-e", f])
     try:
-        cp = subprocess.run(argv, capture_output=True, text=True, timeout=120, errors="replace")
+        cp = run_bounded(argv, timeout=120)
+        if getattr(cp, "timed_out", False):
+            return {"ok": False, "values": [], "returncode": None,
+                    "error": "timeout after 120s"}
     except subprocess.TimeoutExpired as e:
         return {"ok": False, "values": [], "returncode": None,
                 "error": f"timeout after {e.timeout}s"}

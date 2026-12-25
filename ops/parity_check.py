@@ -36,11 +36,13 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from winre.process_util import run_bounded  # noqa: E402
 
 
 def _tracked() -> list[str]:
-    r = subprocess.run(["git", "ls-files"], cwd=str(REPO),
-                       capture_output=True, text=True)
+    r = run_bounded(["git", "ls-files"], timeout=60, cwd=str(REPO))
     if r.returncode != 0:
         print(f"FATAL: git ls-files failed: {r.stderr[:200]}", file=sys.stderr)
         raise SystemExit(2)
@@ -83,7 +85,7 @@ def _remote_hashes(root: str, ssh_key: str, host: str, user: str,
            "-o", "ConnectTimeout=15", "-o", "BatchMode=yes",
            "-p", str(port), f"{user}@{host}",
            f"powershell -NoProfile -EncodedCommand {enc}"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    r = run_bounded(cmd, timeout=1800)
     raw = (r.stdout or "").strip()
     if r.returncode != 0 or not raw:
         print(f"FATAL: remote hash probe failed rc={r.returncode}: "

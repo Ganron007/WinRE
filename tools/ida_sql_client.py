@@ -29,6 +29,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:
+    from winre.process_util import kill_process_tree, run_bounded
+except ImportError:  # direct script execution from tools/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from winre.process_util import kill_process_tree, run_bounded  # type: ignore
+
 # ---------------------------------------------------------------------------
 # Paths / config (env-overridable)
 # ---------------------------------------------------------------------------
@@ -121,16 +127,58 @@ def ensure_i64(sample: Path, timeout: int = I64_TIMEOUT) -> dict:
     i64 = sample.with_suffix(sample.suffix + ".i64")
     if i64.is_file():
         return {"ok": True, "created": False, "i64": str(i64)}
+    tmp_i64 = i64.with_name(i64.name + ".tmp.i64")
     try:
-        p = subprocess.run([str(IDAT_BIN), "-A", "-c", f"-o{i64}", str(sample)],
-                           stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, timeout=timeout,
-                           encoding="utf-8", errors="replace")
+        if tmp_i64.exists():
+            tmp_i64.unlink()
+    except OSError:
+        pass
+    try:
+        p = run_bounded(
+            [str(IDAT_BIN), "-A", "-c", f"-o{tmp_i64}", str(sample)],
+            timeout=timeout)
+        if getattr(p, "timed_out", False):
+            try:
+                if tmp_i64.exists():
+                    tmp_i64.unlink()
+            except OSError:
+                pass
+            return {"ok": False, "error": f"idat analysis timeout {timeout}s"}
     except subprocess.TimeoutExpired:
+        try:
+            if tmp_i64.exists():
+                tmp_i64.unlink()
+        except OSError:
+            pass
         return {"ok": False, "error": f"idat analysis timeout {timeout}s"}
-    if not i64.is_file():
+    except FileNotFoundError:
+        return {"ok": False, "error": f"idat not found at {IDAT_BIN}"}
+    if p.returncode != 0:
+        # Never promote a partial/failed .tmp.i64 into the canonical database.
+        try:
+            if tmp_i64.exists():
+                tmp_i64.unlink()
+        except OSError:
+            pass
         tail = ((p.stdout or "") + "\n" + (p.stderr or ""))[-800:]
-        return {"ok": False, "error": f"idat did not create .i64 (rc={p.returncode}): {tail}"}
+        return {"ok": False,
+                "error": f"idat analysis failed rc={p.returncode}: {tail}"}
+    try:
+        if tmp_i64.is_file():
+            os.replace(tmp_i64, i64)
+        elif i64.is_file():
+            pass
+        else:
+            tail = ((p.stdout or "") + "\n" + (p.stderr or ""))[-800:]
+            try:
+                if tmp_i64.exists():
+                    tmp_i64.unlink()
+            except OSError:
+                pass
+            return {"ok": False,
+                    "error": f"idat did not create .i64 (rc={p.returncode}): {tail}"}
+    except OSError as exc:
+        return {"ok": False, "error": f"idat atomic rename failed: {exc}"}
     return {"ok": True, "created": True, "i64": str(i64)}
 
 
@@ -215,10 +263,11 @@ class IdaSqlClient:
         if not i64.get("ok"):
             raise RuntimeError(i64.get("error"))
         try:
-            p = subprocess.run(
+            p = run_bounded(
                 [str(IDASQL_BIN), "-s", i64["i64"], "-w", "-q", sql],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                timeout=QUERY_TIMEOUT, encoding="utf-8", errors="replace")
+                timeout=QUERY_TIMEOUT)
+            if getattr(p, "timed_out", False):
+                raise RuntimeError(f"idasql write timeout {QUERY_TIMEOUT}s")
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"idasql write timeout {QUERY_TIMEOUT}s")
         out = (p.stdout or "") + (p.stderr or "")
@@ -230,9 +279,13 @@ class IdaSqlClient:
         entry = self._servers.pop(session_id, None)
         if not entry:
             return
-        subprocess.run(["taskkill", "/F", "/T", "/PID",
-                        str(entry["proc"].pid)],
-                       stdin=subprocess.DEVNULL, capture_output=True)
+        proc = entry.get("proc")
+        if proc is not None:
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
 
     def close_all(self) -> None:
         for sid in list(self._servers):
@@ -247,8 +300,10 @@ class IdaSqlClient:
                 return entry["base_url"]
             self.close(sid)
 
-        subprocess.run(["taskkill", "/F", "/IM", "idasql.exe"],
-                       stdin=subprocess.DEVNULL, capture_output=True)
+        try:
+            run_bounded(["taskkill", "/F", "/T", "/IM", "idasql.exe"], 15)
+        except Exception:
+            pass
         port = self.port
         while _port_in_use(port, self.host):
             port += 1
@@ -262,6 +317,10 @@ class IdaSqlClient:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=log_fh,
             stderr=subprocess.STDOUT, cwd=str(AUDIT_LOG.parent))
+        try:
+            log_fh.close()
+        except Exception:
+            pass
         base_url = f"http://{self.host}:{port}"
         deadline = time.time() + STARTUP_TIMEOUT
         while time.time() < deadline:
@@ -271,6 +330,11 @@ class IdaSqlClient:
                     tail = log_path.read_text(errors="replace")[-1000:]
                 except OSError:
                     pass
+                kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
                 raise RuntimeError(
                     f"idasql server died during startup (rc={proc.returncode}); "
                     f"log tail:\n{tail}")
@@ -278,7 +342,13 @@ class IdaSqlClient:
                 self._servers[sid] = {"proc": proc, "base_url": base_url}
                 return base_url
             time.sleep(0.5)
-        self.close(sid)
+        # Startup timeout before _servers registration: close(sid) would be a
+        # no-op, so kill the spawned process tree directly.
+        kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         raise RuntimeError(
             f"idasql server did not become healthy within {STARTUP_TIMEOUT}s")
 

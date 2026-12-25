@@ -45,7 +45,8 @@ def test_local_job_wait_does_not_depend_on_descendant_pipe_eof(tmp_path, monkeyp
             self.stderr = stderr
 
         def wait(self, timeout):
-            assert timeout == 301
+            # Local job floor now matches the remote helper window: max+600.
+            assert timeout == 601
             self.stdout.write(b"job completed")
             self.stderr.write(b"diagnostic warning")
             self.returncode = 0

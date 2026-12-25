@@ -85,6 +85,7 @@ _PATH_MAP: dict[str, tuple[str, str, str]] = {
     "process_snapshot.json":        ("process_snapshot", IN_GUEST, "raw_observation"),
     "process_snapshot_pre.json":    ("process_snapshot", IN_GUEST, "raw_observation"),
     "process_snapshot_post.json":   ("process_snapshot", IN_GUEST, "raw_observation"),
+    "process_snapshot_post_mortem.json": ("process_snapshot", IN_GUEST, "raw_observation"),
     # ---- malcat: commercial triage, in-guest -------------------------------
     "malcat-triage.json":           ("malcat", IN_GUEST, "raw_observation"),
     # ---- analyst next: a checklist, not a verdict --------------------------
@@ -166,6 +167,7 @@ _PRODUCER_BY_FILE = {
     "META.job.json": ("winre.flare_dynamic_job", None),
     "process_snapshot_pre.json": ("winre.flare_dynamic_job", None),
     "process_snapshot_post.json": ("winre.flare_dynamic_job", None),
+    "process_snapshot_post_mortem.json": ("winre.post_mortem", None),
     "malcat-triage.json": ("Malcat", "malcat_version"),
     "windbg_analysis.json": ("WinRE host-side cdb analysis", None),
 }
@@ -188,6 +190,12 @@ _DERIVED_FROM = {
 # looks like a hash.
 HASH_CAP_BYTES = int(os.environ.get("WINRE_MANIFEST_HASH_CAP",
                                     str(2 * 1024 ** 3)))
+
+# Per-process hash cache keyed by (resolved path, size, mtime_ns). Report
+# builds and the final manifest refresh hash the same files repeatedly; a
+# large memory dump must be read once per run, not once per manifest.
+_HASH_CACHE: dict[tuple[str, int, int], tuple[str | None, str | None]] = {}
+_HASH_CACHE_LIMIT = 20_000
 
 
 def classify(rel: str, stage_name: str | None = None) -> tuple[str, str, str]:
@@ -226,12 +234,20 @@ def classify(rel: str, stage_name: str | None = None) -> tuple[str, str, str]:
 def _hash(path: Path) -> tuple[str | None, str | None]:
     """sha256 of a file, or (None, reason) when it was not hashed."""
     try:
-        size = path.stat().st_size
+        st = path.stat()
+        size = st.st_size
     except OSError as e:
         return None, f"stat failed: {e}"
     if size > HASH_CAP_BYTES:
         return None, (f"not hashed: {size} B exceeds the "
                       f"{HASH_CAP_BYTES} B cap (WINRE_MANIFEST_HASH_CAP)")
+    try:
+        cache_key = (str(path.resolve()), int(size), int(st.st_mtime_ns))
+    except OSError:
+        cache_key = (str(path), int(size), 0)
+    cached = _HASH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     h = hashlib.sha256()
     try:
         with path.open("rb") as fh:
@@ -239,7 +255,10 @@ def _hash(path: Path) -> tuple[str | None, str | None]:
                 h.update(chunk)
     except OSError as e:
         return None, f"read failed: {e}"
-    return h.hexdigest(), None
+    result = (h.hexdigest(), None)
+    if len(_HASH_CACHE) < _HASH_CACHE_LIMIT:
+        _HASH_CACHE[cache_key] = result
+    return result
 
 
 def _artifact_id(source: str, rel: str, n: int) -> str:
@@ -670,6 +689,18 @@ def _terminal(source: str, stage_dir: Path, meta: dict, job: dict,
             return {"status": "completed", "reason": "pe-sieve report validated"}
         if job.get("pe_sieve_ran"):
             return {"status": "failed", "reason": "no valid pe-sieve JSON report"}
+    if source == "hollows_hunter":
+        requested = bool(job.get("hollows_hunter_requested")
+                         or meta.get("hollows_hunter_requested"))
+        if not requested:
+            return {"status": "not_requested", "reason": "hollows_hunter not requested"}
+        if job.get("hollows_hunter_report_valid") or job.get("hollows_hunter_ran"):
+            return {"status": "completed" if job.get("hollows_hunter_report_valid")
+                    else "failed",
+                    "reason": ("hollows_hunter report validated"
+                               if job.get("hollows_hunter_report_valid")
+                               else "hollows_hunter ran without a valid JSON report")}
+        return {"status": "failed", "reason": "hollows_hunter requested but no terminal record"}
     if source == "x64dbg":
         dump = meta.get("x64dbg_dump") or {}
         if dump.get("status") in {"not_applicable", "skipped"}:
@@ -808,8 +839,9 @@ def write_pack_manifests(pack_root: Path, *, run_id: str, sha256: str,
         "pe_sieve": {"requested": bool(dynamic_requested and
                           (job_meta.get("pe_sieve_enabled") or dynamic_meta.get("pe_sieve_ran"))),
                       "required": False},
-        "hollows_hunter": {"requested": bool(dynamic_requested and
-                               dynamic_meta.get("hollows_hunter_requested")),
+        "hollows_hunter": {"requested": bool(dynamic_requested and (
+                               dynamic_meta.get("hollows_hunter_requested")
+                               or job_meta.get("hollows_hunter_requested"))),
                            "required": False},
         "x64dbg": {"requested": bool(dynamic_requested and
                          (mode == "agentic-dbg" or dynamic_meta.get("x64dbg_dump", {}).get("attempted"))),

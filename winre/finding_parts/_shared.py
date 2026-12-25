@@ -66,5 +66,54 @@ _WRITE_BITS = 0x40000000 | 0x00000002 | 0x00000004 | 0x00000100
 
 _READ_BITS = 0x80000000 | 0x00000001 | 0x00000008 | 0x00000080
 
+_CURATED_PACKER_MARKERS = (
+    "nspack", "upack", "aspack", "mpress", "fsg", "pecompact", "petite",
+    "upx", "themida", "enigm", "vmprotect", "packman", "kkrunchy", "mew",
+    "packed", "packer", "compressor",
+)
+
+
+def curated_yara_floor_from_evidence(evidence: dict | None) -> dict:
+    """Curated family-distinctive high_signal rules -> malicious floor.
+
+    Accepts both the current string hit shape (``"Rule path"``) and older
+    dict hit shapes, and excludes auto-generated/packer rules.
+    """
+    ev = evidence if isinstance(evidence, dict) else {}
+    yara_scan = ev.get("yarascan") or {}
+    if not isinstance(yara_scan, dict):
+        yara_scan = {}
+    raw_high = yara_scan.get("high_signal") or []
+    if isinstance(raw_high, dict):
+        raw_high = (raw_high.get("matches") or raw_high.get("hits")
+                    or raw_high.get("rules") or [])
+    auto_names = {str(x).split()[0].lower()
+                  for x in (yara_scan.get("auto_generated") or [])
+                  if str(x).strip()}
+    curated_hits: list[str] = []
+    for item in raw_high if isinstance(raw_high, (list, tuple)) else []:
+        if isinstance(item, dict):
+            name = str(item.get("rule") or item.get("id")
+                       or item.get("name") or "").strip()
+        else:
+            name = str(item or "").strip()
+        if not name:
+            continue
+        rule = name.split()[0]
+        low = rule.lower()
+        if low in auto_names or low.startswith("cadre_v2_"):
+            continue
+        if any(marker in low for marker in _CURATED_PACKER_MARKERS):
+            continue
+        if name not in curated_hits:
+            curated_hits.append(name)
+    return {
+        "applied": bool(curated_hits),
+        "level": "malicious" if curated_hits else None,
+        "rules": curated_hits[:10],
+        "policy": ("family-distinctive curated YARA cannot be cleared by "
+                   "dynamic evidence"),
+    }
+
 
 

@@ -20,6 +20,9 @@ import sys
 import time
 from pathlib import Path
 
+from .budget import BudgetExceeded, RunBudget
+from .process_util import run_bounded
+
 TSHARK = None
 
 
@@ -40,19 +43,33 @@ def _tshark() -> str | None:
     return TSHARK
 
 
-def _run_tshark(args: list[str], timeout: int = 300) -> str:
+def _run_tshark(args: list[str], timeout: int = 300,
+                budget: RunBudget | None = None) -> tuple[str, bool, str | None]:
     exe = _tshark()
     if not exe:
-        return ""
+        return "", False, "tshark not installed"
     try:
-        p = subprocess.run([exe, *args], capture_output=True, text=True,
-                           timeout=timeout, encoding="utf-8", errors="replace")
-        return p.stdout or ""
-    except Exception:
-        return ""
+        eff_timeout = budget.cap_timeout(timeout, scope="pcap_beacon") \
+            if budget is not None else timeout
+    except BudgetExceeded as exc:
+        return "", False, str(exc)
+    try:
+        p = run_bounded([exe, *args], timeout=eff_timeout)
+    except subprocess.TimeoutExpired:
+        return "", False, f"tshark timeout after {eff_timeout}s"
+    except Exception as exc:
+        return "", False, f"tshark failed: {exc}"
+    if getattr(p, "timed_out", False):
+        return "", False, f"tshark timeout after {eff_timeout}s"
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout or "tshark failed")[-240:]
+        return p.stdout or "", False, f"tshark rc={p.returncode}: {detail}"
+    return p.stdout or "", True, None
 
 
-def analyze_pcaps(dyn_dir: Path) -> dict:
+def analyze_pcaps(dyn_dir: Path, *, budget: RunBudget | None = None) -> dict:
+    dyn_dir = Path(dyn_dir)
+    budget = budget or RunBudget.from_env(scope="pcap_beacon")
     raw_dirs = [dyn_dir / "network_raw", dyn_dir / "off_box" / "network_raw"]
     pcaps = sorted({p for raw in raw_dirs if raw.is_dir()
                     for p in raw.rglob("*")
@@ -67,14 +84,28 @@ def analyze_pcaps(dyn_dir: Path) -> dict:
     beacons: list[dict] = []
     http: dict = {"uris": [], "uas": []}
     dns: list[str] = []
+    failures: list[str] = []
+    timed_out = False
 
     for pcap in pcaps[:8]:
+        try:
+            budget.check("pcap_beacon")
+        except BudgetExceeded as exc:
+            timed_out = True
+            failures.append(str(exc))
+            break
         # per-flow packet timing: ip.src, ip.dst, tcp.dstport, frame.time_epoch
-        out = _run_tshark(
+        out, ok, err = _run_tshark(
             ["-r", str(pcap), "-T", "fields",
              "-e", "frame.time_epoch", "-e", "ip.src", "-e", "ip.dst",
              "-e", "tcp.dstport", "-e", "tcp.len",
-             "-Y", "tcp.len > 0", "-E", "occurrence=f"])
+             "-Y", "tcp.len > 0", "-E", "occurrence=f"],
+            budget=budget)
+        if not ok:
+            failures.append(f"{pcap.name}:beacons:{err or 'tshark failed'}")
+            if "budget" in str(err or "").lower():
+                timed_out = True
+                break
         flows: dict[tuple, list[float]] = {}
         for line in (out or "").splitlines():
             parts = line.split("\t")
@@ -105,25 +136,46 @@ def analyze_pcaps(dyn_dir: Path) -> dict:
                     "note": "regular cadence — C2 beacon pattern candidate",
                 })
         # HTTP: full URI + UA
-        http_out = _run_tshark(
+        http_out, ok, err = _run_tshark(
             ["-r", str(pcap), "-T", "fields",
              "-e", "http.request.full_uri", "-e", "http.user_agent",
-             "-Y", "http.request", "-E", "occurrence=f"])
+             "-Y", "http.request", "-E", "occurrence=f"],
+            budget=budget)
+        if not ok:
+            failures.append(f"{pcap.name}:http:{err or 'tshark failed'}")
+            if "budget" in str(err or "").lower():
+                timed_out = True
+                break
         for line in (http_out or "").splitlines():
             parts = line.split("\t")
             if len(parts) >= 1 and parts[0] and parts[0] not in http["uris"]:
                 http["uris"].append(parts[0][:300])
             if len(parts) >= 2 and parts[1] and parts[1] not in http["uas"]:
                 http["uas"].append(parts[1][:200])
-        dns_out = _run_tshark(
+        dns_out, ok, err = _run_tshark(
             ["-r", str(pcap), "-T", "fields", "-e", "dns.qry.name",
-             "-Y", "dns.qry.name", "-E", "occurrence=f"])
+             "-Y", "dns.qry.name", "-E", "occurrence=f"],
+            budget=budget)
+        if not ok:
+            failures.append(f"{pcap.name}:dns:{err or 'tshark failed'}")
+            if "budget" in str(err or "").lower():
+                timed_out = True
+                break
         for name in (dns_out or "").splitlines():
             if name.strip() and name.strip() not in dns:
                 dns.append(name.strip()[:200])
+        if budget.expired():
+            timed_out = True
+            failures.append("pcap_beacon wall-clock budget exhausted")
+            break
 
     result = {
-        "ok": True,
+        "ok": not failures and not timed_out,
+        "status": "budget_exhausted" if timed_out else (
+            "completed" if not failures else "failed"),
+        "timed_out": bool(timed_out),
+        "error": "; ".join(failures[:8])[:1000] if failures else None,
+        "filter_failures": failures[:20],
         "beacons": beacons[:10],
         "beacon_count": len(beacons),
         "http": {

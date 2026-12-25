@@ -282,10 +282,10 @@ def build_case(pack_root: Path, sha: str, mode: str | None = None,
             encoding="utf-8")
 
         if sevenzip:
+            from winre.process_util import run_bounded
             cmd = [sevenzip, "a", "-t7z", "-mx=5", str(out_path), "."]
-            r = subprocess.run(cmd, cwd=staging, capture_output=True, text=True,
-                               timeout=1200)
-            if r.returncode != 0:
+            r = run_bounded(cmd, timeout=1200, cwd=staging)
+            if getattr(r, "timed_out", False) or r.returncode != 0:
                 return {"ok": False,
                         "error": f"7z failed rc={r.returncode}: "
                                  f"{(r.stderr or r.stdout)[-200:]}"}

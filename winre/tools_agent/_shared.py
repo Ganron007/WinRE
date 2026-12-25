@@ -46,30 +46,29 @@ sample = Path(base64.b64decode(sys.argv[2]).decode())
 sql = base64.b64decode(sys.argv[3]).decode()
 py = sys.executable
 tools = Path(__file__).resolve().parents[1] / "tools"
+try:
+    from winre.process_util import run_bounded
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from winre.process_util import run_bounded  # type: ignore
 
 if engine == "ghidra":
-    p = subprocess.run([py, str(tools / "flare_ghidra_sql.py"), "query", sql,
-                        "--file", str(sample), "--json"],
-                       capture_output=True, text=True, timeout=900,
-                       encoding="utf-8", errors="replace")
+    p = run_bounded([py, str(tools / "flare_ghidra_sql.py"), "query", sql,
+                     "--file", str(sample), "--json"], timeout=900)
 else:  # ida
     # HTTP transport FIRST (idasql --http): the one-shot `idasql -q` spawn
     # hangs on this idasql build (P-B5). Only fall back to one-shot when the
     # HTTP wrapper fails to produce valid JSON.
     out = None
-    p = subprocess.run([py, str(tools / "flarevm_ida_query.py"), "--http",
-                        str(sample), sql, "--json"],
-                       capture_output=True, text=True, timeout=180,
-                       encoding="utf-8", errors="replace")
+    p = run_bounded([py, str(tools / "flarevm_ida_query.py"), "--http",
+                     str(sample), sql, "--json"], timeout=180)
     try:
         out = json.loads(p.stdout)
     except json.JSONDecodeError:
         out = None
     if not (isinstance(out, dict) and out.get("ok")):
-        p = subprocess.run([py, str(tools / "flarevm_ida_query.py"),
-                            str(sample), sql, "--json"],
-                           capture_output=True, text=True, timeout=120,
-                           encoding="utf-8", errors="replace")
+        p = run_bounded([py, str(tools / "flarevm_ida_query.py"),
+                         str(sample), sql, "--json"], timeout=120)
         try:
             out = json.loads(p.stdout)
         except json.JSONDecodeError:

@@ -153,55 +153,131 @@ def _seed_sample_pids(dyn_dir: Path, spawns: list[dict]) -> set[str]:
     return pids
 
 
-def build_procmon_report(dyn_dir: Path) -> dict:
+def _row_from_csv(row: dict) -> dict:
+    return {
+        "time": (row.get("Time of Day") or row.get("Time") or "").strip(),
+        "process": (row.get("Process Name") or "").strip(),
+        "pid": (row.get("PID") or "").strip(),
+        "operation": (row.get("Operation") or "").strip(),
+        "path": (row.get("Path") or "").strip(),
+        "detail": (row.get("Detail") or "").strip(),
+        "result": (row.get("Result") or "").strip(),
+    }
+
+
+def build_procmon_report(dyn_dir: Path, *, budget=None) -> dict:
+    from .budget import BudgetExceeded
     csv_path = dyn_dir / "procmon.csv"
     if not csv_path.is_file():
         return {"status": "missing", "ok": False, "error": "no procmon.csv"}
-    rows = _parse_csv(csv_path)
-    if not rows:
+
+    # Pass 1: stream spawn rows only (small) to seed the PID tree.
+    spawns: list[dict] = []
+    rows_total = 0
+    budget_exhausted = False
+    budget_error = None
+    try:
+        for index, raw in enumerate(iter_procmon_csv(csv_path)):
+            if budget is not None and (index & 0x3FFF) == 0:
+                try:
+                    budget.check("procmon_post")
+                except BudgetExceeded as exc:
+                    budget_exhausted = True
+                    budget_error = str(exc)
+                    break
+            rows_total += 1
+            r = _row_from_csv(raw)
+            if r["operation"] == "Process Create":
+                spawns.append(r)
+    except Exception as e:
+        return {"status": "error", "ok": False,
+                "error": f"procmon.csv unreadable: {e}"}
+    if rows_total == 0 and not budget_exhausted:
         return {"status": "error", "ok": False, "error": "procmon.csv empty"}
 
-    spawns: list[dict] = [r for r in rows if r["operation"] == "Process Create"]
     sample_pids = _seed_sample_pids(dyn_dir, spawns)
     persistence: dict[str, dict] = {}
     sample_persistence: dict[str, dict] = {}
     drops: list[str] = []
     cmdlines: dict[str, str] = {}
     sample_creates: list[dict] = []
-    for r in rows:
-        path = r["path"]
-        is_sample_pid = str(r.get("pid") or "") in sample_pids
-        for fam, (label, fn) in PERSISTENCE_FAMILIES.items():
-            try:
-                if fn(r["operation"], path):
-                    p = persistence.setdefault(fam, {"label": label, "count": 0,
-                                                     "samples": []})
-                    p["count"] += 1
-                    if len(p["samples"]) < 6 and path:
-                        p["samples"].append(path[:160])
-                    if is_sample_pid:
-                        sp = sample_persistence.setdefault(
+    timeline: list[dict] = []
+    timeline_total = 0
+
+    # Pass 2: stream every row once; no list[dict] of 3M rows in memory.
+    try:
+        for index, raw in enumerate(iter_procmon_csv(csv_path)):
+            if budget is not None and (index & 0x3FFF) == 0:
+                try:
+                    budget.check("procmon_post")
+                except BudgetExceeded as exc:
+                    budget_exhausted = True
+                    budget_error = str(exc)
+                    break
+            r = _row_from_csv(raw)
+            path = r["path"]
+            op = r["operation"]
+            pname = r["process"]
+            detail = r["detail"]
+            is_sample_pid = str(r.get("pid") or "") in sample_pids
+            for fam, (label, fn) in PERSISTENCE_FAMILIES.items():
+                try:
+                    if fn(op, path):
+                        p = persistence.setdefault(
                             fam, {"label": label, "count": 0, "samples": []})
-                        sp["count"] += 1
-                        if len(sp["samples"]) < 6 and path:
-                            sp["samples"].append(path[:160])
-            except Exception:
-                continue
-        if r["operation"] == "Process Create":
-            if r["detail"]:
-                # Procmon Detail column carries the command line
-                cmdlines.setdefault(r["pid"], r["detail"][:300])
-            if is_sample_pid:
-                sample_creates.append({
-                    "pid": r["pid"],
-                    "process": r["process"],
-                    "detail": (r["detail"] or "")[:160],
-                })
-        if (r["operation"] in ("WriteFile", "CreateFile")
-                and _APPDATA_RE.search(path or "")
-                and not is_file_noise(path or "")):
-            if path not in drops:
-                drops.append(path[:160])
+                        p["count"] += 1
+                        if len(p["samples"]) < 6 and path:
+                            p["samples"].append(path[:160])
+                        if is_sample_pid:
+                            sp = sample_persistence.setdefault(
+                                fam, {"label": label, "count": 0, "samples": []})
+                            sp["count"] += 1
+                            if len(sp["samples"]) < 6 and path:
+                                sp["samples"].append(path[:160])
+                except Exception:
+                    continue
+            if op == "Process Create":
+                if detail:
+                    cmdlines.setdefault(r["pid"], detail[:300])
+                if is_sample_pid:
+                    sample_creates.append({
+                        "pid": r["pid"], "process": pname,
+                        "detail": (detail or "")[:160],
+                    })
+            if (op in ("WriteFile", "CreateFile")
+                    and _APPDATA_RE.search(path or "")
+                    and not is_file_noise(path or "")):
+                if path not in drops:
+                    drops.append(path[:160])
+
+            # behavior timeline: high-signal operations (bounded storage)
+            if not is_global_noise(pname):
+                skip = False
+                if op.lower().startswith("reg") and is_reg_noise(path, op, pname):
+                    skip = True
+                elif op == "Load Image" and is_dll_noise(path, pname):
+                    skip = True
+                elif op in ("WriteFile", "CreateFile") and is_file_noise(
+                        path, op, detail, pname):
+                    skip = True
+                elif op == "Process Create" and is_cmd_noise(detail, pname):
+                    skip = True
+                if (not skip and op in (
+                        "Process Create", "RegSetValue", "CreateService",
+                        "StartService", "Load Image", "WriteFile", "CreateFile",
+                        "NetworkConnect", "TCP Connect", "UDP Send",
+                        "UDP Receive")
+                        and pname and r["result"] not in ("NAME NOT FOUND",)):
+                    timeline_total += 1
+                    if len(timeline) < 100_000:
+                        timeline.append({
+                            "time": r["time"], "process": pname,
+                            "pid": r["pid"], "operation": op,
+                            "path": (path or detail or "")[:160],
+                        })
+    except Exception as e:
+        return {"status": "error", "ok": False,
+                "error": f"procmon.csv stream failed: {e}"}
 
     # argument-spoofing suspects: processes created with a cmdline that
     # contains the sample or is empty/odd vs the parent chain — exclude
@@ -227,31 +303,6 @@ def build_procmon_report(dyn_dir: Path) -> dict:
                 "why": "suspicious spawn pattern (PS -enc / temp / rundll32)",
             })
 
-    # behavior timeline: high-signal operations ordered by time
-    timeline = []
-    for r in rows:
-        op = r["operation"]
-        pname = r["process"]
-        path = r["path"]
-        detail = r["detail"]
-        if is_global_noise(pname):
-            continue
-        if op.lower().startswith("reg") and is_reg_noise(path, op, pname):
-            continue
-        if op == "Load Image" and is_dll_noise(path, pname):
-            continue
-        if op in ("WriteFile", "CreateFile") and is_file_noise(path, op, detail, pname):
-            continue
-        if op == "Process Create" and is_cmd_noise(detail, pname):
-            continue
-        if (op in ("Process Create", "RegSetValue", "CreateService",
-                   "StartService", "Load Image", "WriteFile", "CreateFile",
-                   "NetworkConnect", "TCP Connect", "UDP Send", "UDP Receive")
-                and r["process"] and r["result"] not in ("NAME NOT FOUND",)):
-            timeline.append({
-                "time": r["time"], "process": r["process"], "pid": r["pid"],
-                "operation": op, "path": (r["path"] or r["detail"] or "")[:160],
-            })
     timeline.sort(key=lambda e: e["time"])
     tl_path = dyn_dir / "behavior_timeline.csv"
     with tl_path.open("w", encoding="utf-8", newline="") as f:
@@ -277,9 +328,12 @@ def build_procmon_report(dyn_dir: Path) -> dict:
         **existing_summary,
         # Keep the shared summary contract intact: the guest summary uses
         # `status=ok`, and UI/manifest consumers gate on this field.
-        "status": "ok",
-        "ok": True,
-        "rows_scanned": len(rows),
+        "status": "budget_exhausted" if budget_exhausted else "ok",
+        "ok": not budget_exhausted,
+        **({"error": budget_error or "wall-clock budget exhausted during procmon_post",
+            "reason_code": "wall_clock_budget",
+            "budget_exhausted": True} if budget_exhausted else {"budget_exhausted": False}),
+        "rows_scanned": rows_total,
         "sample_pids": sorted(sample_pids),
         "persistence": persistence,
         "sample_persistence": sample_persistence,
@@ -289,7 +343,7 @@ def build_procmon_report(dyn_dir: Path) -> dict:
         "sample_process_creates": sample_creates[:20],
         "spoofing_suspects": spoof_suspects[:10],
         "behavior_timeline_csv": tl_path.name,
-        "behavior_timeline_events": len(timeline),
+        "behavior_timeline_events": timeline_total,
         "note": ("Per-family persistence catalog (Maldev/Mandiant cheat sheet); "
                  "spoof suspects need memory-cmdline confirmation (post_mortem)"),
     }

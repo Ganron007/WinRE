@@ -200,6 +200,33 @@ def compose(findings: dict[str, dict]) -> dict:
         weight = _WEIGHT.get(best[0], 1)
         top_mode = best[0]
 
+    # Dynamic benign (or a definite lower-weight malicious mode overridden by
+    # a higher-weight weaker result) must be a NAMED conflict, never silent.
+    definite_malicious = [
+        (m, s) for m, s in sources.items()
+        if _RANK.get(s["level"], 0) >= _RANK[MALICIOUS]
+        and m in ("static", "agentic", "dbg")]
+    if definite_malicious and top_mode == "dynamic":
+        src_mode, src = max(definite_malicious,
+                            key=lambda kv: (_WEIGHT.get(kv[0], 1),
+                                            _RANK.get(kv[1]["level"], 0)))
+        if level in (BENIGN, UNKNOWN):
+            conflicts.append({
+                "kind": "downgrade", "from": "dynamic", "to": src_mode,
+                "levels": [level, src["level"]],
+                "detail": ("a dynamic result cannot clear a definite "
+                           "static/agentic/debugger malicious finding")})
+            level, conf = src["level"], src["confidence"]
+            basis = list(src["basis"])
+            top_mode = src_mode
+            weight = _WEIGHT.get(top_mode, 1)
+        elif _RANK.get(level, 0) < _RANK.get(src["level"], 0):
+            conflicts.append({
+                "kind": "downgrade", "from": src_mode, "to": "dynamic",
+                "levels": [src["level"], level],
+                "detail": ("dynamic evidence disagrees with a definite "
+                           f"{src_mode} malicious finding")})
+
     # static agreement raises confidence, never the level
     levels = {s["level"] for s in sources.values()}
     if len(levels) > 1 and len(set(s for s in sources)) > 1:
@@ -221,7 +248,7 @@ def compose(findings: dict[str, dict]) -> dict:
             "kind": "disagreement",
             "sources": {m: s["level"] for m, s in sources.items()},
             "detail": detail})
-    elif conf != "high" and len(sources) > 1:
+    elif conf != "high" and len(sources) > 1 and level != UNKNOWN:
         conf = "medium" if conf == "low" else conf
 
     # A family-distinctive curated YARA hit is an explicit malicious floor.

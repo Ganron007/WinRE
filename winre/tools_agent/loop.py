@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from winre.budget import BudgetExceeded, RunBudget
 
 def run_langgraph_deep_dive(sample_name: str, sha: str, *,
                             max_steps: int = 28,
@@ -11,7 +12,8 @@ def run_langgraph_deep_dive(sample_name: str, sha: str, *,
                             available_tools: "Sequence[str] | None" = None,
                             mode: str = "remote",
                             quick: dict | None = None,
-                            remote_sample: str | None = None) -> dict:
+                            remote_sample: str | None = None,
+                            budget: RunBudget | None = None) -> dict:
     """Run the LangGraph ReAct agent over the static toolset.
 
     available_tools: optional subset filter (commercial-optional tools are
@@ -34,6 +36,7 @@ def run_langgraph_deep_dive(sample_name: str, sha: str, *,
     from winre import llm_client
 
     cfg = remote_driver.flare_cfg()
+    r_budget = budget or RunBudget.from_env(scope="deep_agent")
     registry = ToolRegistry(sample_name, sha, cfg, mode=mode,
                             remote_sample=remote_sample)
 
@@ -84,9 +87,29 @@ def run_langgraph_deep_dive(sample_name: str, sha: str, *,
     managed = _is_managed_quick(quick)
     debug_terminal_recorded = False
 
+    def _budget_stop(where: str, **extra) -> dict:
+        return {
+            "verdict": None, "source": "deterministic_fallback",
+            "history": history,
+            "llm_analysis": f"wall-clock budget exhausted before {where}",
+            "fallback_reason": f"wall_clock_budget: {where}",
+            "budget_exhausted": True, "reason_code": "wall_clock_budget",
+            "error": f"wall-clock budget exhausted before {where}",
+            "budget": r_budget.as_dict(),
+            "packed_signal": extra.get("packed_signal"),
+            "unpack_prepass": extra.get("unpack_prepass"),
+            "windbg_dump": extra.get("windbg_dump"),
+            "dbg_ensure": extra.get("dbg_ensure"),
+            "llm_roles": _llm_roles(),
+            "capability_census": None,
+            "tool_failures": [],
+        }
+
     # The readiness gate is a required input to verdict calibration, so it
     # cannot depend on the planner choosing to call it. Run it once before
     # the agent sees the sample and record its structured outcome for audit.
+    if r_budget.expired():
+        return _budget_stop("decrypt_gate preflight")
     try:
         readiness_gate = registry.call("decrypt_gate", {})
     except Exception as e:
@@ -103,6 +126,9 @@ def run_langgraph_deep_dive(sample_name: str, sha: str, *,
     # PE parsing is also a required static capability. Run it before the
     # planner so a final verdict cannot conceal that the core format analysis
     # was skipped.
+    if r_budget.expired():
+        return _budget_stop("pe_parse preflight",
+                            **{"packed_signal": _packer_signal(quick)})
     try:
         pe_parse_preflight = registry.call("pe_parse", {})
     except Exception as e:
@@ -119,6 +145,9 @@ def run_langgraph_deep_dive(sample_name: str, sha: str, *,
     # Capa is part of the required static evidence contract. Do not leave this
     # deterministic operation to the planner: an otherwise successful agentic
     # run could omit it and fail the quality gate after producing a verdict.
+    if r_budget.expired():
+        return _budget_stop("capa preflight",
+                            **{"packed_signal": _packer_signal(quick)})
     try:
         capa_preflight = registry.call("capa", {})
     except Exception as e:
@@ -142,6 +171,9 @@ def run_langgraph_deep_dive(sample_name: str, sha: str, *,
         "sql": "SELECT name, addr AS address, size FROM funcs ORDER BY size DESC LIMIT 20",
         "max_rows": 20,
     }
+    if r_budget.expired():
+        return _budget_stop("ghidra_query preflight",
+                            **{"packed_signal": _packer_signal(quick)})
     try:
         ghidra_preflight = registry.call("ghidra_query", ghidra_preflight_args)
     except Exception as e:
@@ -262,6 +294,13 @@ def run_langgraph_deep_dive(sample_name: str, sha: str, *,
                                 "reason": "redundant, skipped"})
                 return ("[REDUNDANT] identical call already made — reuse earlier "
                         "output." + _budget_note())
+            if r_budget.expired():
+                state["budget_exhausted"] = True
+                history.append({"step": len(history) + 1, "tool": name,
+                                "args": kwargs,
+                                "reason": "wall-clock budget exhausted; call skipped"})
+                return ("[BUDGET] wall-clock budget exhausted — stop "
+                        "investigating and submit your final answer now.")
             state["seen"].add(sig)
             state["calls"] += 1
             result = registry.call(name, kwargs)
@@ -310,18 +349,17 @@ buffers), x64dbg_crypt_dump (capture pre/post-decrypt buffers),
 x64dbg_write_bp_trace (HW write-BP on the module header -> who wrote it:
 memory-source of the unpacker write — use for multi-stage unpack where a
 single OEP is misleading),
-x64dbg_unpack (full OEP->dump->Malcat-compare in one call — prefer this for
-packed samples over composing primitives yourself),
-windbg_analyze_dump (PASSIVE WinDbg analysis of a captured memory dump:
-!analyze -v triage + exception/module/stack highlights; use it when a
-detonation already produced dynamic/memory/*.dmp — it never attaches to a
-live target).
+x64dbg_unpack (full OEP->dump compare in one call — prefer this for
+packed samples over composing primitives yourself).
 Debugger discipline: prefer x64dbg_unpack for packed binaries; keep hit
 counts small (<=3); every dynamic claim needs a dump/evidence field; if a
 dynamic tool errors, fall back to static — do not retry more than once.
 The pipeline performs one deterministic OEP/unpack probe, resumes the target
 for a bounded 30-second observation window, then stops it before the ETW
-process observer closes. Do not start another sample session.
+process observer closes. Do not start another sample session. After the
+deterministic execution starts, guest-side static tools are refused and any
+returned debugger evidence is tagged dirty_plane; do not cite dirty-plane
+results as clean static evidence.
 """
 
     # packer-signal routing (W1): deterministic-first — when quick evidence
@@ -392,6 +430,12 @@ process observer closes. Do not start another sample session.
         findings[f"x64dbg_run_window_{len(history)}"] = r
         state["calls"] += 1
         state["seen"].add(json.dumps(("x64dbg_run_window", {}), sort_keys=True))
+        # From here on the guest has executed the sample: refuse guest-side
+        # static tools from the planner (dirty-plane boundary, P1-6).
+        try:
+            registry.dirty_guest = True
+        except Exception:
+            pass
     # Which debugger actually served the unpack? x32dbg for a PE32 image,
     # x64dbg otherwise (P1-F1). Recorded so a pack is self-describing: if the
     # flavour were wrong the OEP failure would be otherwise indistinguishable
@@ -420,44 +464,17 @@ process observer closes. Do not start another sample session.
                        ".NET assembly do NOT route to native unpack - use "
                        "dotnet_analyze for IL/metadata and windbg for dumps.")
 
-    # deterministic WinDbg routing (Bug-2 fix): the agent never reached for
-    # windbg_analyze_dump on its own. Run it once when the debug tools are
-    # available and record an explicit applicability reason — at deep time no
-    # detonation dump exists yet, and the unpack artifact is a PE image
-    # (cdb dump mode needs a minidump), so "not applicable" must be stated.
+    # WinDbg dump analysis is owned by the host post-pull/rebuild path
+    # (winre.analysis), never by a dbg-time deterministic stub: at deep time no
+    # detonation minidump exists, and the old call injected an inapplicable
+    # tool record into history. Keep the key as None for contract stability.
     windbg_dump: dict | None = None
+    windbg_note = ""
     if dynamic:
         try:
-            wb = registry.call("windbg_analyze_dump", {})
-        except Exception as e:
-            wb = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
-        windbg_dump = dict(wb or {})
-        if not windbg_dump.get("ok") and not windbg_dump.get("error"):
-            reason = str(windbg_dump.get("note") or windbg_dump.get("skipped")
-                         or "no memory dump available")
-            if unpack_prepass and unpack_prepass.get("ok") \
-                    and "PE image" not in reason and "cdb" not in reason:
-                reason += ("; the unpack artifact is a PE image — WinDbg dump "
-                           "mode (cdb -z) does not apply to it")
-            windbg_dump["note"] = reason
-        windbg_dump.setdefault("reason", windbg_dump.get("note")
-                               or windbg_dump.get("error") or "unknown")
-        history.append({"step": len(history) + 1, "tool": "windbg_analyze_dump",
-                        "args": {}, "result": windbg_dump,
-                        "reason": "deterministic post-unpack routing"})
-        findings[f"windbg_analyze_dump_{len(history)}"] = windbg_dump
-        state["calls"] += 1
-        state["seen"].add(json.dumps(("windbg_analyze_dump", {}),
-                                     sort_keys=True))
-    windbg_note = ""
-    if windbg_dump is not None:
-        if windbg_dump.get("ok"):
-            windbg_note = ("\nWINDBG: deterministic dump analysis already ran "
-                           "(see history) — do not repeat it.")
-        else:
-            windbg_note = ("\nWINDBG: dump analysis not applicable here: "
-                           f"{str(windbg_dump.get('reason'))[:220]}. "
-                           "Do not retry it.")
+            registry.dirty_guest = True
+        except Exception:
+            pass
 
     if dry:
         # no LLM — deterministic fallback stub (the unpack prepass, if any,
@@ -598,6 +615,10 @@ Kesakode/tool-tags in Malcat metadata corroborate known-tool identity.
 BUDGET DISCIPLINE: limited tool calls; when a [BUDGET] note appears, converge
 to your final answer immediately.
 {dyn_note}{packer_note}{debug_note}{windbg_note}"""
+    if r_budget.expired():
+        return _budget_stop("planner start", packed_signal=packed_sig,
+                            unpack_prepass=unpack_prepass,
+                            windbg_dump=windbg_dump, dbg_ensure=dbg_ensure)
     agent = create_react_agent(llm, tools=tools, prompt=system_prompt)
     recursion_limit = max(24, int(max_steps) * 2 + 10)
     try:
@@ -620,6 +641,10 @@ to your final answer immediately.
                 "packed_signal": packed_sig, "unpack_prepass": unpack_prepass,
                 "windbg_dump": windbg_dump, "dbg_ensure": dbg_ensure,
                 "llm_roles": _llm_roles(), **_capability_fields()}
+    if state.get("budget_exhausted") or r_budget.expired():
+        return _budget_stop("planner/tool loop", packed_signal=packed_sig,
+                            unpack_prepass=unpack_prepass,
+                            windbg_dump=windbg_dump, dbg_ensure=dbg_ensure)
 
     # parse final flat JSON from AI messages (newest first). Models wrap
     # verdicts in prose/fences, so try every {...} candidate, not just the
@@ -684,6 +709,11 @@ to your final answer immediately.
     finalized_by_judge = False
     if verdict is None and basis:
         for _attempt in (1, 2, 3):
+            if r_budget.expired():
+                return _budget_stop("verdict finalize", packed_signal=packed_sig,
+                                    unpack_prepass=unpack_prepass,
+                                    windbg_dump=windbg_dump,
+                                    dbg_ensure=dbg_ensure)
             try:
                 _extra = ("" if _attempt == 1 else
                           "\n\nSTRICT: reply with ONLY the flat JSON object, "
@@ -725,6 +755,10 @@ to your final answer immediately.
     planner_draft = None
     if (verdict is not None and llm_roles.get("judgment")
             and llm_roles.get("judgment") != llm_roles.get("planner")):
+        if r_budget.expired():
+            return _budget_stop("judgment pass", packed_signal=packed_sig,
+                                unpack_prepass=unpack_prepass,
+                                windbg_dump=windbg_dump, dbg_ensure=dbg_ensure)
         planner_draft = dict(verdict)
         try:
             _jv = judge.invoke([HumanMessage(content=(

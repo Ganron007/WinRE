@@ -1099,8 +1099,14 @@ def create_app() -> "Flask":
 
     @app.route("/api/hitl/snapshot", methods=["POST"])
     def hitl_snapshot():
-        """HITL snapshot ledger: {"sha","action":"verified_clean"|"restored"}."""
-        from winre.evidence import EvidencePack
+        """HITL snapshot attestation: {"sha","action":"verified_clean"|"restored"}.
+
+        Writes BOTH the real control-plane ledger (snapshot_gate.attest, which
+        probes the guest marker) and the pack-local audit copy. The pack-local
+        file is never written when the real attestation fails, so it cannot
+        claim a verified state the gate says is blocked.
+        """
+        from winre import snapshot_gate
         body = request.get_json(force=True, silent=True) or {}
         sha = (body.get("sha") or "").strip()
         action = (body.get("action") or "").strip()
@@ -1109,14 +1115,21 @@ def create_app() -> "Flask":
         root = LOGS_DIR / sha
         if not root.is_dir():
             return jsonify({"ok": False, "error": "pack not found"}), 404
+        gate = snapshot_gate.attest(action, sha=sha)
+        if not gate.get("ok"):
+            return jsonify({"ok": False, "error": gate.get("error") or
+                            "snapshot attestation failed",
+                            "gate": gate}), 409
         import datetime
         p = root / "snapshot.json"
         cur = _read_json(p) or {}
         cur[action] = True
         cur[action + "_at"] = datetime.datetime.now(
             datetime.timezone.utc).isoformat()
+        cur["gate_attested"] = True
+        cur["gate_state"] = gate.get("state")
         p.write_text(json.dumps(cur, indent=2), encoding="utf-8")
-        return jsonify({"ok": True, "snapshot": cur})
+        return jsonify({"ok": True, "snapshot": cur, "gate": gate})
 
     @app.route("/stages/<sha>/<stage>", methods=["POST"])
     def run_stage(sha: str, stage: str):
@@ -1140,26 +1153,26 @@ def create_app() -> "Flask":
                 or _newest_section_mode(sha) or "agentic")
         if mode not in MODES:
             mode = "agentic"
+        from winre import snapshot_gate
+        gate_st = snapshot_gate.gate_status()
+        if snapshot_gate.mode() == "enforce" and gate_st.get("blocked"):
+            snap = snapshot_gate.snapshot_name()
+            return jsonify({
+                "ok": False,
+                "blocked": True,
+                "error": (
+                    f"VM snapshot gate blocked: {gate_st.get('reason')}. "
+                    f"Restore snapshot {snap} and reapply before running {stage} stage."
+                ),
+                "gate": gate_st,
+            }), 412
         if stage == "dynamic":
-            from winre import snapshot_gate
-            gate_st = snapshot_gate.gate_status()
-            if snapshot_gate.mode() == "enforce" and gate_st.get("blocked"):
-                snap = snapshot_gate.snapshot_name()
-                return jsonify({
-                    "ok": False,
-                    "blocked": True,
-                    "error": (
-                        f"VM snapshot gate blocked: {gate_st.get('reason')}. "
-                        f"Restore snapshot {snap} and reapply before running dynamic stage."
-                    ),
-                    "gate": gate_st,
-                }), 412
             if not body.get("confirm_snapshot") and not (gate_st.get("marker") and gate_st.get("ledger_clean")):
                 return jsonify({
                     "ok": False,
                     "error": ("dynamic refused: confirm a clean VM snapshot first "
-                              "(POST /api/hitl/snapshot verified_clean, then "
-                              "retry with confirm_snapshot=true)"),
+                              "(POST /api/gate/attest or /api/hitl/snapshot "
+                              "verified_clean, then retry with confirm_snapshot=true)"),
                 }), 403
 
         from winre import remote_driver as _rd
@@ -1219,14 +1232,29 @@ def create_app() -> "Flask":
                     from winre import yara_gen
                     from winre.evidence import stage_result
                     rep = yara_gen.generate_rules(pack.root, pack.stages["yara"])
+                    compile_failed = (rep.get("compiled") is False
+                                      or rep.get("sigma_valid") is False)
+                    yara_ok = not compile_failed
+                    yara_err = (("YARA/Sigma validation failed: "
+                                 + str(rep.get("compile_error")
+                                       or rep.get("sigma_error"))[:200])
+                                if compile_failed else None)
                     pack.write("yara", "META.json", stage_result(
-                        "yara", True, summary=f"rule={rep.get('rule_id')}",
+                        "yara", yara_ok, summary=f"rule={rep.get('rule_id')}",
                         rule_id=rep.get("rule_id"),
                         fallback=bool(rep.get("empty_rule")),
+                        compiled=rep.get("compiled"),
+                        compile_error=rep.get("compile_error"),
+                        sigma_valid=rep.get("sigma_valid"),
+                        sigma_error=rep.get("sigma_error"),
+                        match_condition=rep.get("match_condition"),
+                        rule_sha256=rep.get("rule_sha256"),
                         evidence_items=len(rep.get("evidence_used") or []),
                         sigma_status=rep.get("sigma_status"),
-                        sigma_selection_count=rep.get("sigma_selection_count")))
-                    return {"ok": True, "result": rep}
+                        sigma_selection_count=rep.get("sigma_selection_count"),
+                        error=yara_err))
+                    return {"ok": yara_ok, "error": yara_err,
+                            "result": rep}
                 if stage == "report":
                     # Full re-derivation, not _report alone: a bare _report
                     # updated report.json while the rendered markdown and
@@ -1310,6 +1338,17 @@ def create_app() -> "Flask":
         mode = body.get("mode") or request.args.get("mode") or "agentic"
         if mode not in MODES:
             mode = "agentic"
+        from winre import snapshot_gate
+        gate_st = snapshot_gate.gate_status()
+        if snapshot_gate.mode() == "enforce" and gate_st.get("blocked"):
+            return jsonify({
+                "ok": False, "blocked": True,
+                "error": (
+                    f"VM snapshot gate blocked: {gate_st.get('reason')}. "
+                    f"Restore snapshot {snapshot_gate.snapshot_name()} and "
+                    "reapply before running manual tools."),
+                "gate": gate_st,
+            }), 412
         tool = (body.get("tool") or "").strip()
         if tool not in TOOL_NAMES:
             return jsonify({"ok": False,
@@ -1461,11 +1500,21 @@ def create_app() -> "Flask":
         buf = io.BytesIO()
         skipped: list[tuple[str, int]] = []
         n_embedded = 0
+        previous_skipped: list[tuple[str, int]] = []
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in sorted(root.rglob("*")):
                 if not f.is_file():
                     continue
                 rel = str(f.relative_to(root))
+                rel_parts = set(f.relative_to(root).parts)
+                if "previous_runs" in rel_parts:
+                    # Historical runs are untrusted archived evidence, never
+                    # part of the current pack export.
+                    try:
+                        previous_skipped.append((rel, f.stat().st_size))
+                    except OSError:
+                        previous_skipped.append((rel, -1))
+                    continue
                 try:
                     size = f.stat().st_size
                 except OSError:
@@ -1479,7 +1528,8 @@ def create_app() -> "Flask":
                     n_embedded += 1
                 except OSError as e:
                     skipped.append((f"{rel} (read failed: {e})", size))
-            if skipped:
+            all_skipped = skipped + previous_skipped
+            if all_skipped:
                 # The record of the gap, inside the archive itself.
                 lines = [
                     "WinRE evidence export — NOT EMBEDDED",
@@ -1487,23 +1537,31 @@ def create_app() -> "Flask":
                     f"pack   : {sha}",
                     f"root   : {root}",
                     f"cap    : {cap:,} bytes per file",
-                    f"count  : {len(skipped)} file(s) are NOT in this archive",
+                    f"count  : {len(all_skipped)} file(s) are NOT in this archive",
                     "",
-                    "These files exist in the evidence pack on the control",
-                    "plane. They were left out only because of their size -",
+                    "Files over the per-file cap exist in the evidence pack on",
+                    "the control plane. They were left out only because of their size -",
                     "NOT because they are absent, empty, or unimportant.",
-                    "",
-                    f"{'size':>15}  path",
                 ]
-                for rel, size in sorted(skipped, key=lambda x: -x[1]):
+                if previous_skipped:
+                    lines += [
+                        "",
+                        f"Archived previous_runs files ({len(previous_skipped)}) are "
+                        "excluded by export policy: they are historical, untrusted",
+                        "evidence and are not part of the current pack.",
+                    ]
+                lines += ["", f"{'size':>15}  path"]
+                for rel, size in sorted(all_skipped, key=lambda x: -x[1]):
                     lines.append(f"{size:>15,}  {rel}")
                 lines += [
                     "",
-                    "To obtain them, copy them from the pack directory above",
-                    "directly, or raise WINRE_EXPORT_SIZE_CAP and re-export.",
+                    "To obtain over-cap files, copy them from the pack",
+                    "directory above directly, or raise WINRE_EXPORT_SIZE_CAP",
+                    "and re-export. previous_runs are intentionally omitted.",
                 ]
                 zf.writestr("EXPORT-NOT-EMBEDDED.txt", "\n".join(lines) + "\n")
         buf.seek(0)
+        skipped = skipped + previous_skipped
         tag = (mode or (root.name if root.name in MODES else "pack"))
         resp = Response(buf.getvalue(), mimetype="application/zip",
                         headers={"Content-Disposition":

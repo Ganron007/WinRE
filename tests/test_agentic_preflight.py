@@ -95,9 +95,6 @@ def test_agentic_dbg_runs_a_deterministic_oep_probe_when_no_packer_signal(monkey
             if name == "x64dbg_run_window":
                 return {"ok": True, "status": "completed",
                         "requested_seconds": 30, "observed_seconds": 30}
-            if name == "windbg_analyze_dump":
-                return {"ok": False, "status": "not_applicable",
-                        "note": "no memory dump available"}
             raise AssertionError(f"unexpected tool call: {name}")
 
     monkeypatch.setattr(agentic, "ToolRegistry", FakeRegistry)
@@ -106,8 +103,7 @@ def test_agentic_dbg_runs_a_deterministic_oep_probe_when_no_packer_signal(monkey
 
     assert [name for name, _ in calls] == [
         "decrypt_gate", "pe_parse", "capa", "ghidra_query", "x64dbg_oep",
-        "x64dbg_run_window",
-        "windbg_analyze_dump"]
+        "x64dbg_run_window"]
     probe = next(row for row in result["history"]
                  if row.get("tool") == "x64dbg_oep")
     assert probe["reason"] == "agentic-dbg deterministic load/OEP probe"

@@ -63,7 +63,7 @@ def test_correlation_emits_revai_leads_schema():
     dyn_root = FIXTURE / FIXTURE_SHA / "dynamic"
     corr = correlation.build(dyn_root, run_id="fixture-run-v110")
     leads = corr["revai_leads"]
-    assert leads["schema"] == "winre-revai-leads/v1"
+    assert leads["schema"] == "winre-revai-leads/v2"
     assert leads["run_id"] == "fixture-run-v110"
     assert leads["unpacked_dumps"]
     dump = leads["unpacked_dumps"][0]

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """windbg_post.py — WinDbg (mcp-windbg) dump analysis for dynamic packs.
 
-Consumes the in-run memory captures (`memory/sample_full.dmp` from the
-delayed procdump, or any pe-sieve `.dmp`) and produces a deterministic
-analysis block at `dynamic/windbg_analysis.json`:
+Consumes only Bucket-1 MDMP minidumps (`memory/sample_late.dmp`,
+`memory/sample_early.dmp`, `memory/sample.dmp`, or a pe-sieve `.dmp` with
+MDMP magic; NEVER MZ PE-named-`.dmp` files or `.shc` blobs) and produces a
+deterministic analysis block at `dynamic/windbg_analysis.json`:
 
   * `!analyze -v` triage text + parsed highlights (exception/bugcheck,
     faulting module, image/process name, failure bucket)
@@ -56,19 +57,80 @@ def _write(dyn_dir: Path, payload: dict) -> dict:
     return payload
 
 
+def _is_mdmp(path: Path) -> bool:
+    """True iff the file starts with the Windows minidump magic 'MDMP'."""
+    try:
+        with Path(path).open("rb") as fh:
+            return fh.read(4) == b"MDMP"
+    except OSError:
+        return False
+
+
 def find_dump(dyn_dir: Path, dump: str | None = None) -> Path | None:
-    """Resolve the dump inside dynamic/memory/ (basename-only override —
-    the agent can never point WinDbg outside the pack's memory dir)."""
-    mem = dyn_dir / "memory"
+    """Resolve a Bucket-1 MDMP minidump inside ``dynamic/memory/``.
+
+    Only MDMP files are accepted (never MZ PE-named-``.dmp`` module dumps,
+    .shc blobs, or reports). Order: sample_late.dmp -> sample_early.dmp ->
+    sample.dmp -> newest remaining valid MDMP. Basename-only override keeps
+    cdb inside the pack memory directory.
+    """
+    mem = Path(dyn_dir) / "memory"
     if dump:
         p = mem / Path(str(dump)).name
-        return p if p.is_file() else None
-    pref = mem / "sample_full.dmp"
-    if pref.is_file():
-        return pref
-    dumps = sorted((p for p in mem.rglob("*.dmp") if p.is_file()),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
+        return p if p.is_file() and _is_mdmp(p) else None
+    if not mem.is_dir():
+        return None
+    for name in ("sample_late.dmp", "sample_early.dmp", "sample.dmp"):
+        cand = mem / name
+        if cand.is_file() and _is_mdmp(cand):
+            return cand
+    dumps = sorted(
+        (p for p in mem.rglob("*.dmp") if p.is_file() and _is_mdmp(p)),
+        key=lambda p: p.stat().st_mtime, reverse=True)
     return dumps[0] if dumps else None
+
+
+def find_dumps(dyn_dir: Path, *, limit: int = 4) -> list[Path]:
+    """All valid MDMP dumps in preference order (bounded by limit)."""
+    mem = Path(dyn_dir) / "memory"
+    if not mem.is_dir():
+        return []
+    out: list[Path] = []
+    for name in ("sample_late.dmp", "sample_early.dmp", "sample.dmp"):
+        cand = mem / name
+        if cand.is_file() and _is_mdmp(cand) and cand not in out:
+            out.append(cand)
+    rest = sorted(
+        (p for p in mem.rglob("*.dmp")
+         if p.is_file() and _is_mdmp(p) and p not in out),
+        key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in rest:
+        if len(out) >= limit:
+            break
+        out.append(p)
+    return out[:max(1, int(limit))]
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def _dump_meta(path: Path) -> dict:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return {"dump": path.name, "dump_path": str(path),
+            "dump_size": size, "dump_class": "memory_minidump",
+            "dump_sha256": _sha256_file(path)}
 
 
 def _highlights(analyze_text: str) -> dict:
@@ -127,23 +189,36 @@ def local_cdb() -> "Path | None":
 def _run_cdb_commands(exe: Path, target: Path, commands: tuple[str, ...],
                       timeout: int, marker_prefix: str = "WINRE_CMD") -> dict:
     """Run ``commands`` passively against a dump with local ``cdb.exe``."""
+    import os
     import subprocess
+    try:
+        from .process_util import run_bounded
+    except ImportError:
+        from winre.process_util import run_bounded  # type: ignore
     parts = []
     for n, cmd in enumerate(commands):
         parts.append(f".echo ==={marker_prefix}_{n}===")
         parts.append(cmd)
     parts.append("q")   # without it cdb waits interactively and then fails
     joined = "; ".join(parts)
-    argv = [str(exe), "-z", str(target.resolve()), "-G", "-n", "-c", joined]
+    # Symbol isolation: disable network/symbol-server resolution and keep any
+    # local cache path nonexistent so cdb cannot hang downloading symbols.
+    no_symbols = str(Path(target).resolve().parent / ".winre-no-symbols")
+    argv = [str(exe), "-z", str(target.resolve()), "-G", "-n",
+            "-y", no_symbols, "-c", joined]
+    env = os.environ.copy()
+    env["_NT_SYMBOL_PATH"] = ""
+    env["_NT_SYMCACHE_PATH"] = ""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True,
-                           timeout=max(60, int(timeout)),
-                           encoding="utf-8", errors="replace")
+        r = run_bounded(argv, max(60, int(timeout)), env=env)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "cdb timed out on this dump",
                 "timed_out": True}
     except OSError as e:
         return {"ok": False, "error": f"cdb could not run: {e}"}
+    if getattr(r, "timed_out", False):
+        return {"ok": False, "error": "cdb timed out on this dump",
+                "timed_out": True}
     if r.returncode not in (0, 1):
         # cdb exits non-zero on a dump it cannot open; that is an honest
         # failure, not a crash
@@ -343,19 +418,44 @@ def analyze_dump(dyn_dir: Path, dump: str | None = None,
     """
     t0 = time.time()
     dyn_dir = Path(dyn_dir)
+    available = [_dump_meta(p) for p in find_dumps(dyn_dir, limit=4)]
     target = find_dump(dyn_dir, dump)
     if not target:
         return _write(dyn_dir, {
             "ok": False, "dump": None,
-            "skipped": "no dump under dynamic/memory", "elapsed_s": 0.0})
+            "skipped": "no dump under dynamic/memory", "elapsed_s": 0.0,
+            "available_dumps": available})
+
+    base = _dump_meta(target)
+    meta_tail = {"dump": base["dump"],
+                 "dump_size": base["dump_size"],
+                 "dump_class": base["dump_class"],
+                 "dump_sha256": base["dump_sha256"],
+                 "available_dumps": available,
+                 "per_dump": [{
+                     "dump": base["dump"],
+                     "size": base["dump_size"],
+                     "sha256": base["dump_sha256"],
+                     "selected": True,
+                     "status": "selected",
+                 }] + [{
+                     "dump": row["dump"], "size": row["dump_size"],
+                     "sha256": row["dump_sha256"], "selected": False,
+                     "status": "not_analyzed_budget",
+                 } for row in available
+                     if row.get("dump") != base["dump"]]}
 
     # --- preferred: a local debugger on the analysis host -------------------
     local = _analyze_with_local_cdb(target, timeout)
+    local.update(meta_tail)
     if local.get("ok"):
-        local["dump_size"] = target.stat().st_size
         local["elapsed_s"] = round(time.time() - t0, 1)
         return _write(dyn_dir, local)
-    if local.get("skipped") is None and not local.get("timed_out"):
+    if local.get("timed_out"):
+        local["elapsed_s"] = round(time.time() - t0, 1)
+        local["note"] = "cdb timed out on this dump (process tree killed)"
+        return _write(dyn_dir, local)
+    if local.get("skipped") is None:
         # cdb exists and ran but failed: report that honestly rather than
         # silently falling through to a VM we may not even reach
         local["elapsed_s"] = round(time.time() - t0, 1)
@@ -372,8 +472,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="WinDbg dump analysis for a pack")
     ap.add_argument("dynamic_dir")
     ap.add_argument("--dump", default=None,
-                    help="dump filename inside dynamic/memory/ (default: "
-                         "sample_full.dmp, else newest)")
+                    help="MDMP filename inside dynamic/memory/ (default: "
+                         "sample_late.dmp -> sample_early.dmp -> sample.dmp "
+                         "-> newest valid MDMP)")
     args = ap.parse_args()
     print(json.dumps(analyze_dump(Path(args.dynamic_dir), args.dump),
                      indent=2, default=str))

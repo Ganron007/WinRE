@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from winre.process_util import run_bounded
 
 def load_session(sha: str) -> dict:
     """Load the caller-pinned session, with the legacy SHA path as fallback."""
@@ -114,7 +115,8 @@ def _run_elf_dynamic(sha: str, sample: str, dyn_dir: Path, max_seconds: int, met
     cmd = [bash, str(job), sample, str(dyn_dir), str(int(max_seconds))]
     print(f"[dynamic_run_v2] ELF job -> {job}", flush=True)
     try:
-        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=int(max_seconds) + 120)
+        cp = run_bounded(cmd, timeout=int(max_seconds) + 120,
+                         raise_on_timeout=True)
         meta["job_rc"] = cp.returncode
         meta["job_stdout_tail"] = (cp.stdout or "")[-800:]
         meta["job_stderr_tail"] = (cp.stderr or "")[-800:]
@@ -190,7 +192,7 @@ def _scp_to(cfg: dict, local: Path, remote: str) -> None:
         str(local),
         f"{cfg['user']}@{cfg['host']}:{remote}",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    r = run_bounded(cmd, timeout=600, raise_on_timeout=True)
     if r.returncode != 0:
         raise RuntimeError(f"scp to flare failed: {r.stderr[:400]}")
 
@@ -205,14 +207,14 @@ def _scp_from(cfg: dict, remote: str, local: Path) -> None:
         f"{cfg['user']}@{cfg['host']}:{remote}",
         str(local),
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    r = run_bounded(cmd, timeout=600, raise_on_timeout=True)
     if r.returncode != 0:
         raise RuntimeError(f"scp from flare failed: {r.stderr[:400]}")
 
 
 def _ssh_run(cfg: dict, remote_cmd: str, timeout: int = 300) -> subprocess.CompletedProcess:
     cmd = _ssh_base(cfg) + [remote_cmd]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return run_bounded(cmd, timeout=timeout, raise_on_timeout=True)
 
 
 def _yara_lock(sha: str) -> dict:

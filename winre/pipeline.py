@@ -40,6 +40,8 @@ from .evidence import (EvidencePack, stage_result, utcnow, verdict_fields,
 from . import audit as audit_mod
 from . import yara_gen
 from .findings import build as _build_findings   # analysis plane (DESIGN.md 2)
+from .process_util import run_bounded
+from .budget import BudgetExceeded, RunBudget
 
 # Make `python -m winre.pipeline` work; also allow `python winre/pipeline.py`.
 try:
@@ -131,12 +133,13 @@ def _malcat_installed() -> bool:
         return False
 
 
-def _quick(sample: Path, pack: EvidencePack) -> dict:
+def _quick(sample: Path, pack: EvidencePack, *, budget: RunBudget | None = None) -> dict:
     """Deterministic triage: Malcat MCP (if up) + IDA/Ghidra SQL counts."""
     t0 = time.time()
     evidence: dict = {}
     failures: list[str] = []
     warnings: list[str] = []
+    budget_exhausted = False
 
     # Malcat MCP (best-effort; commercial-optional)
     #   not installed  -> skipped, NO failure (free-tools path, Ghidra-primary)
@@ -196,7 +199,10 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
     # idat auto-analysis on first use (1500s budget for packed samples).
     i64 = sample.with_suffix(sample.suffix + ".i64")
     try:
-        ida = _run_sql("ida", sample, "SELECT count(*) FROM funcs", timeout=1500)
+        ida = _run_sql("ida", sample, "SELECT count(*) FROM funcs", timeout=1500,
+                       budget=budget)
+        if ida.get("budget_exhausted"):
+            budget_exhausted = True
         if ida.get("ok"):
             evidence["ida"] = {"func_count": _first_cell(ida)}
             if not i64.is_file():
@@ -210,7 +216,9 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
         warnings.append(f"ida:{str(e)[:80]}")
 
     # Ghidra SQL (canonical funcs + high-signal imports for YARA)
-    ghidra = _run_sql("ghidra", sample, "@funcs")
+    ghidra = _run_sql("ghidra", sample, "@funcs", budget=budget)
+    if ghidra.get("budget_exhausted"):
+        budget_exhausted = True
     gh_ev: dict = {}
     if ghidra.get("ok"):
         gh_ev["func_rows"] = len(ghidra.get("rows") or [])
@@ -221,7 +229,9 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
         gh_ev["error"] = ghidra.get("error", "")
         gh_ev["status"] = "failed"
         gh_ev["reason_code"] = "ghidra_query_failed"
-    ghidra_imp = _run_sql("ghidra", sample, "@imports")
+    ghidra_imp = _run_sql("ghidra", sample, "@imports", budget=budget)
+    if ghidra_imp.get("budget_exhausted"):
+        budget_exhausted = True
     if ghidra_imp.get("ok"):
         rows = ghidra_imp.get("rows") or []
         gh_ev["imports"] = [r[0] for r in rows if r][:20]
@@ -232,11 +242,13 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
     try:
         import subprocess as _sp
         tools = Path(__file__).resolve().parents[1] / "tools"
-        _sp_out = _sp.run(
+        static_timeout = 2700
+        if budget is not None:
+            static_timeout = budget.cap_timeout(2700, scope="quick.static_tools")
+        _sp_out = run_bounded(
             [__import__("sys").executable,
              str(tools / "flare_static_tools.py"), "all", str(sample)],
-            capture_output=True, text=True, timeout=2700,
-            encoding="utf-8", errors="replace")
+            timeout=static_timeout, max_output_bytes=64 * 1024 * 1024)
         try:
             _st = json.loads(_sp_out.stdout)
         except json.JSONDecodeError:
@@ -248,8 +260,16 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
         _pe = _st.get("lief")
         if isinstance(_pe, dict):
             evidence["pe"] = _pe
+        if getattr(_sp_out, "timed_out", False):
+            budget_exhausted = True
+            warnings.append("static_tools:timed_out")
+    except BudgetExceeded as exc:
+        budget_exhausted = True
+        evidence["static_tools_error"] = str(exc)[:120]
     except Exception as e:
         evidence["static_tools_error"] = str(e)[:120]
+    if budget_exhausted:
+        failures.append("budget_exhausted")
 
     verdict = "malicious" if evidence.get("malcat", {}).get("yara_hits") else "unknown"
     _mc = evidence.get("malcat") or {}
@@ -278,21 +298,28 @@ def _quick(sample: Path, pack: EvidencePack) -> dict:
     pack.write("quick", "quick.json", {
         "evidence": evidence, "tool_failures": failures,
         "capability_census": capability_census, "verdict": verdict,
+        "budget_exhausted": budget_exhausted,
     })
     malcat_state = "ok" if _mc_ok else "skip"
-    quick_ok = not failures
+    quick_ok = (not failures) and not budget_exhausted
     pack.write("quick", "META.json", stage_result(
         "quick", ok=quick_ok, error=";".join(failures) or None,
         summary=f"malcat={malcat_state} ida={evidence.get('ida',{}).get('func_count')} ghidra={evidence.get('ghidra',{}).get('func_rows')}",
         verdict=verdict, tool_failures=failures,
         capability_census=capability_census,
         tool_warnings=warnings,
+        budget_exhausted=budget_exhausted,
+        budget=(budget.as_dict() if budget is not None else None),
+        reason_code=("wall_clock_budget" if budget_exhausted else None),
     ))
-    return {"evidence": evidence, "verdict": verdict, "failures": failures,
-            "warnings": warnings, "capability_census": capability_census}
+    return {"ok": quick_ok, "error": ";".join(failures) or None,
+            "evidence": evidence, "verdict": verdict, "failures": failures,
+            "warnings": warnings, "capability_census": capability_census,
+            "budget_exhausted": budget_exhausted}
 
 
-def _run_sql(engine: str, sample: Path, sql: str, timeout: int | None = None) -> dict:
+def _run_sql(engine: str, sample: Path, sql: str, timeout: int | None = None,
+             budget: RunBudget | None = None) -> dict:
     """Run one SQL wrapper with its correct CLI, parse JSON output.
 
     engine: 'ida'  -> tools/flarevm_ida_query.py <db_path> <sql> --json
@@ -310,9 +337,16 @@ def _run_sql(engine: str, sample: Path, sql: str, timeout: int | None = None) ->
         timeout = timeout or 900
     if not script.is_file():
         return {"ok": False, "error": f"missing {script}"}
+    if budget is not None:
+        try:
+            timeout = budget.cap_timeout(timeout, scope=f"quick.{engine}_sql")
+        except BudgetExceeded as exc:
+            return {"ok": False, "error": str(exc), "budget_exhausted": True,
+                    "reason_code": "wall_clock_budget"}
     try:
-        cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                            encoding="utf-8", errors="replace")
+        cp = run_bounded(argv, timeout=timeout)
+        if getattr(cp, "timed_out", False):
+            return {"ok": False, "error": f"timeout {timeout}s"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"timeout {timeout}s"}
     if cp.returncode != 0:
@@ -335,7 +369,8 @@ def _first_cell(result: dict):
 
 
 def _deep(sample: Path, pack: EvidencePack, quick: dict, dry_llm: bool = False,
-          mode: str = "agentic", enable_agentic_dbg: bool = False) -> dict:
+          mode: str = "agentic", enable_agentic_dbg: bool = False,
+          budget: RunBudget | None = None) -> dict:
     """Deep dive — mode selects the engine (same contract either way).
 
     mode="agentic" (default): LangGraph ReAct agent (RevAI agentic).
@@ -357,6 +392,12 @@ def _deep(sample: Path, pack: EvidencePack, quick: dict, dry_llm: bool = False,
     fallback = False
     failures: list[str] = []
 
+    def _roles_snapshot() -> dict:
+        try:
+            return llm_client.resolved()
+        except Exception as exc:
+            return {"error": f"role resolution failed: {str(exc)[:120]}"}
+
     # build the pack dict for the reporting chain (same shape as remote_deep)
     out: dict = {}
 
@@ -376,7 +417,16 @@ def _deep(sample: Path, pack: EvidencePack, quick: dict, dry_llm: bool = False,
     engine = "static_deterministic" if mode == "static" else (
         "langgraph+dbg" if enable_agentic_dbg else "langgraph")
     try:
-        if mode == "static":
+        if budget is not None and budget.expired():
+            agent_result = {
+                "verdict": None, "source": "deterministic_fallback",
+                "history": [], "llm_analysis": "wall-clock budget exhausted",
+                "fallback_reason": "wall_clock_budget",
+                "budget_exhausted": True, "reason_code": "wall_clock_budget",
+                "budget": budget.as_dict(), "capability_census": None,
+                "tool_failures": [], "llm_roles": _roles_snapshot(),
+            }
+        elif mode == "static":
             from .static_deep import run_static_deep_dive
             agent_result = run_static_deep_dive(
                 sample.name, pack.sha,
@@ -387,7 +437,7 @@ def _deep(sample: Path, pack: EvidencePack, quick: dict, dry_llm: bool = False,
                 sample.name, pack.sha,
                 max_steps=14, dry=dry_llm,
                 dynamic=enable_agentic_dbg,
-                mode="local", quick=quick)
+                mode="local", quick=quick, budget=budget)
         history = []
         for h in (agent_result.get("history") or [])[:80]:
             entry = {"step": h.get("step"), "tool": h.get("tool"),
@@ -424,6 +474,8 @@ def _deep(sample: Path, pack: EvidencePack, quick: dict, dry_llm: bool = False,
             # per-role models actually used (default/planner/judgment) so the
             # routing is verifiable per case, not trusted (RevAI item 7)
             "llm_roles": agent_result.get("llm_roles"),
+            "budget_exhausted": bool(agent_result.get("budget_exhausted")),
+            "reason_code": agent_result.get("reason_code"),
         }
         # pull the unpack artifact into the pack (VM-local mode: plain copy)
         _pa = (agent_result.get("unpack_prepass") or {})
@@ -475,6 +527,9 @@ def _deep(sample: Path, pack: EvidencePack, quick: dict, dry_llm: bool = False,
         "capability_census": out.get("capability_census"),
         "no_verdict": no_verdict,
         "llm_roles": (out.get("agent") or {}).get("llm_roles"),
+        "budget_exhausted": bool((out.get("agent") or {}).get("budget_exhausted")),
+        "budget": ((out.get("agent") or {}).get("budget")
+                   or (budget.as_dict() if budget is not None else None)),
     })
     pack.write("deep", "deep.json", out)
     pack.write("deep", "META.json", stage_result(
@@ -486,25 +541,50 @@ def _deep(sample: Path, pack: EvidencePack, quick: dict, dry_llm: bool = False,
         summary=f"mcp={mcp} engine={engine} mode={mode} fallback={fallback}",
         engine=engine, mode=mode, fallback=fallback, tool_failures=failures,
         verdict=verdict_label, no_verdict=no_verdict,
+        budget_exhausted=out.get("budget_exhausted"),
+        budget=out.get("budget"),
         elapsed_s=round(time.time() - t0, 1)))
     return {"ok": not no_verdict, "fallback": fallback, "failures": failures,
             "mcp": mcp, "verdict": verdict_label, "no_verdict": no_verdict,
-            "agent": out.get("agent"), "llm_analysis": out.get("llm_analysis")}
+            "agent": out.get("agent"), "llm_analysis": out.get("llm_analysis"),
+            "budget_exhausted": out.get("budget_exhausted"),
+            "budget": out.get("budget")}
 
 
 def _yara(pack: EvidencePack, quick: dict, dynamic: dict | None) -> dict:
     t0 = time.time()
     try:
         rep = yara_gen.generate_rules(pack.root, pack.stages["yara"])
+        compile_failed = (rep.get("compiled") is False
+                          or rep.get("sigma_valid") is False)
+        yara_ok = not compile_failed
+        err = None
+        if compile_failed:
+            err = ("YARA compile failed: " + str(rep.get("compile_error"))[:200]
+                   if rep.get("compiled") is False else
+                   "Sigma YAML invalid: " + str(rep.get("sigma_error"))[:200])
+        elif rep.get("empty_rule"):
+            err = "empty rule (no evidence)"
         # honesty: a rule with no evidence (condition: false) is a fallback,
-        # not a success — the audit must see it
+        # not a success - the audit must see it
         pack.write("yara", "META.json", stage_result(
-            "yara", True, summary=f"rule={rep.get('rule_id')}",
+            "yara", yara_ok, summary=f"rule={rep.get('rule_id')}",
             rule_id=rep.get("rule_id"),
             fallback=bool(rep.get("empty_rule")),
-            error="empty rule (no evidence)" if rep.get("empty_rule") else None))
-        return {"ok": True, "rule_id": rep.get("rule_id"),
-                "empty_rule": rep.get("empty_rule")}
+            compiled=rep.get("compiled"),
+            compile_error=rep.get("compile_error"),
+            sigma_valid=rep.get("sigma_valid"),
+            sigma_error=rep.get("sigma_error"),
+            match_condition=rep.get("match_condition"),
+            rule_sha256=rep.get("rule_sha256"),
+            error=err))
+        return {"ok": yara_ok, "rule_id": rep.get("rule_id"),
+                "empty_rule": rep.get("empty_rule"),
+                "compiled": rep.get("compiled"),
+                "compile_error": rep.get("compile_error"),
+                "sigma_valid": rep.get("sigma_valid"),
+                "sigma_error": rep.get("sigma_error"),
+                "error": err}
     except Exception as e:
         pack.write("yara", "META.json", stage_result("yara", False, error=str(e)))
         return {"ok": False, "error": str(e)}
@@ -641,6 +721,14 @@ def rebuild_report(pack, sha: str) -> dict:
     dynamic = pack.read("dynamic", "STAGE.json")
     deep = pack.read("deep", "deep.json") or {}
 
+    # Host WinDbg auto-analysis on rebuilt reports whenever cdb + a Bucket-1
+    # MDMP minidump exist (same host path as analysis.run; never the guest).
+    try:
+        from .analysis import ensure_host_dump_analysis
+        ensure_host_dump_analysis(pack.stages["dynamic"])
+    except Exception:
+        pass
+
     findings_record = _build_findings(
         pack_mode, pack.root, sha=sha, evidence_dir=pack.stages["dynamic"],
         run_id=run_id)
@@ -712,7 +800,8 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
                   # the dynamic path raised NameError on both of these
                   stop_on_settle: int = 20,
                   run_id: str | None = None,
-                  dll_entry: str | None = None) -> dict:
+                  dll_entry: str | None = None,
+                  max_wall_seconds: float | None = None) -> dict:
     """Run the WinRE pipeline.
 
     DEFAULT = STATIC-ONLY (mirrors RevEng/RevAI): intake → quick → deep → yara
@@ -838,30 +927,58 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
     # ---- Canonical stage execution via winre.stage_core (DUAL-ORCH) ----
     from .stage_core import STAGE_ORDER, record_stage_trace, run_stage_sequence
     state: dict = {"quick": None, "deep": None, "dynamic": None, "audit": None, "dyn_exc": None}
+    run_budget = RunBudget(max_wall_seconds, scope="pipeline")
+
+    def _mark_budget(stage: str, exc: Exception) -> dict:
+        results["budget_exhausted"] = True
+        err = f"wall-clock budget exhausted before {stage}: {exc}"
+        pack.write(stage, "META.json", stage_result(
+            stage, False, error=err, reason_code="wall_clock_budget",
+            budget_exhausted=True, budget=run_budget.as_dict(),
+            elapsed_s=0))
+        return {"ok": False, "error": err, "summary": "budget_exhausted"}
 
     def _st_intake() -> dict:
         intake = _intake(sample, pack)
         results["intake"] = intake
-        return {"ok": True, "summary": str(intake.get("sha256") or "")[:12]}
+        return {"ok": not bool(intake.get("error")),
+                "error": intake.get("error"),
+                "summary": str(intake.get("sha256") or "")[:12]}
 
     def _st_quick() -> dict:
-        quick = _quick(sample, pack)
+        if run_budget.expired():
+            return _mark_budget("quick", BudgetExceeded(
+                f"budget exhausted after {run_budget.elapsed():.1f}s",
+                scope="quick"))
+        quick = _quick(sample, pack, budget=run_budget)
         state["quick"] = quick
         results["quick"] = quick
-        return {"ok": bool(quick.get("ok", True)) if isinstance(quick, dict) else True}
+        if isinstance(quick, dict) and quick.get("budget_exhausted"):
+            results["budget_exhausted"] = True
+        return {"ok": bool(quick.get("ok", True)) if isinstance(quick, dict) else True,
+                "error": (quick or {}).get("error")}
 
     def _st_deep() -> dict:
+        if run_budget.expired():
+            return _mark_budget("deep", BudgetExceeded(
+                f"budget exhausted after {run_budget.elapsed():.1f}s",
+                scope="deep"))
         deep = _deep(sample, pack, state["quick"], dry_llm=dry_llm, mode=mode,
-                     enable_agentic_dbg=enable_agentic_dbg)
+                     enable_agentic_dbg=enable_agentic_dbg, budget=run_budget)
         state["deep"] = deep
         results["deep"] = deep
-        return {"ok": bool(deep.get("ok", True)) if isinstance(deep, dict) else True}
+        if isinstance(deep, dict) and deep.get("budget_exhausted"):
+            results["budget_exhausted"] = True
+        return {"ok": bool(deep.get("ok", True)) if isinstance(deep, dict) else True,
+                "error": deep.get("error") if isinstance(deep, dict) else None}
 
     def _st_dynamic() -> dict:
         if not enable_dynamic:
             from .evidence import mark_dynamic_not_requested
-            mark_dynamic_not_requested(pack)
-            return {"ok": True, "skipped": True, "summary": "dynamic not requested"}
+            out = mark_dynamic_not_requested(pack)
+            return {"ok": not bool(out.get("error")),
+                    "error": out.get("error"),
+                    "skipped": True, "summary": "dynamic not requested"}
         # local pipeline strictly refuses dynamic execution (requires remote driver)
         exc = RuntimeError(
             "local pipeline refuses dynamic execution: dynamic detonation requires "
@@ -915,14 +1032,30 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
         try:
             from .reporting import generate_all
             results["reporting"] = generate_all(
-                pack.root, review_claims=not dry_llm)
+                pack.root, review_claims=not dry_llm, budget=run_budget)
         except Exception as e:
             results["reporting"] = {"error": str(e)[:200]}
-        return {"ok": True, "summary": "findings+report+manifests"}
+        report_ok = bool(report.get("ok", True)) if isinstance(report, dict) else True
+        return {"ok": report_ok,
+                "error": (None if report_ok else
+                          "report carries no verdict (deep stage produced none)"),
+                "summary": "findings+report+manifests"}
 
     def _st_audit() -> dict:
         # Final audit includes source-bound claim support for the exact report above.
         audit_res = audit_mod.audit(pack.root, require_dynamic=enable_dynamic)
+        budget_exhausted = bool(results.get("budget_exhausted")
+                                or run_budget.expired())
+        if budget_exhausted:
+            audit_res["budget_exhausted"] = True
+            audit_res["budget"] = run_budget.as_dict()
+            unmet = list(audit_res.get("unmet_expectations") or [])
+            unmet.append("wall-clock budget exhausted; remaining work was "
+                         "stopped and the pack is partial")
+            audit_res["unmet_expectations"] = unmet
+            audit_res["truly_green"] = False
+            audit_res["all_green"] = False
+            audit_res["quality_green"] = False
         (pack.root / "audit.json").write_text(
             json.dumps(audit_res, indent=2) + "\n", encoding="utf-8")
         results["audit"] = audit_res
@@ -980,6 +1113,9 @@ def run_pipeline(sample: Path, *, max_seconds: int = 150, enable_pesieve: bool =
             "mode_verdict": audit_res.get("static_verdict"),
             "selected_verdict_source": (results.get("report") or {})
                                        .get("selected_verdict_source"),
+            "budget_exhausted": bool(results.get("budget_exhausted")
+                                     or run_budget.expired()),
+            "budget": run_budget.as_dict(),
             "truly_green": audit_res["truly_green"],
             "unmet_expectations": audit_res.get("unmet_expectations") or [],
             "execution_plan": plan,
@@ -1087,6 +1223,8 @@ def main() -> int:
 # ends EARLY via the behaviour gate (--stop-on), not by guessing short.
     ap.add_argument("--max-seconds", type=int, default=150,
                     help="dynamic detonation length (when --dynamic)")
+    ap.add_argument("--max-wall-seconds", type=float, default=None,
+                    help="global wall-clock budget for the run (default 3600s/env)")
     ap.add_argument("--pesieve", action="store_true",
                     help="dynamic: run pe-sieve mid-detonation")
     ap.add_argument("--dynamic", action="store_true",
@@ -1152,7 +1290,8 @@ def main() -> int:
             stop_on_settle=args.stop_on_settle,
             run_id=args.run_id,
             require_external_capture=args.require_external_capture,
-            dll_entry=args.dll_entry)
+            dll_entry=args.dll_entry,
+            max_wall_seconds=args.max_wall_seconds)
         if res.get("aborted"):
             return 2   # fail fast before anything executed
         if args.publish:
@@ -1173,7 +1312,8 @@ def main() -> int:
                        stop_on=args.stop_on,
                        stop_on_settle=args.stop_on_settle,
                        run_id=args.run_id,
-                       dll_entry=args.dll_entry)
+                       dll_entry=args.dll_entry,
+                       max_wall_seconds=args.max_wall_seconds)
     if res.get("aborted"):
         return 2   # fail fast before anything executed
     if args.publish:
