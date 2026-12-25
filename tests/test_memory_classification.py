@@ -208,3 +208,25 @@ def test_unpack_comparison_runs_on_host_not_guest_malcat(tmp_path,
     assert cmp["host_malcat_called"] is True
     assert cmp["original_verdict"] == "malicious"
     assert cmp["unpacked_verdict"] == "malicious"
+
+
+def test_discover_artifacts_reads_original_sha_from_intake_json(tmp_path):
+    """When META.json lacks sha256, original sample copies are still excluded via intake/intake.json."""
+    pack = tmp_path / "pack"
+    mem = pack / "dynamic" / "memory"
+    intake = pack / "intake"
+    mem.mkdir(parents=True)
+    intake.mkdir(parents=True)
+    orig = _pe_bytes(51)
+    unpacked = _pe_bytes(52)
+    orig_sha = _sha(orig)
+    (intake / "intake.json").write_text(
+        json.dumps({"sha256": orig_sha}), encoding="utf-8")
+    (mem / "orig_copy.exe").write_bytes(orig)
+    (mem / "unpacked_real.exe").write_bytes(unpacked)
+    manifest = mc.discover_artifacts(pack)
+    pe_names = [Path(x["path"]).name for x in manifest["unpacked_pe_dumps"]]
+    excl = {Path(x["path"]).name: x["excluded_reason"]
+            for x in manifest["excluded_artifacts"]}
+    assert pe_names == ["unpacked_real.exe"]
+    assert excl.get("orig_copy.exe") == "original_sample_copy"

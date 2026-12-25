@@ -126,6 +126,8 @@ foreach ($d in @("winre", "tools", "logs", "lock", "ops", "sessions")) {
 }
 foreach ($f in @("C:\WinRE\winre\pipeline.py", "C:\WinRE\winre\orchestrator.py",
                  "C:\WinRE\winre\remote_driver.py", "C:\WinRE\winre\stage_core.py",
+                 "C:\WinRE\winre\memory_classifier.py", "C:\WinRE\winre\process_util.py",
+                 "C:\WinRE\winre\budget.py", "C:\WinRE\winre\noise.py",
                  "C:\WinRE\winre\flare_dynamic_job.ps1",
                  "C:\WinRE\tools\frida_api_trace.py", "C:\WinRE\winre\summarize_dynamic.py")) {
     if (Test-Path $f) { Ok "file $(Split-Path $f -Leaf)" } else { Warn "file missing: $f (sync repo via ops\sync_to_flare.ps1)" }
@@ -163,6 +165,8 @@ $planeModules = @("winre.manifest", "winre.emit_analyst_next", "winre.analysis",
                   "winre.findings", "winre.evidence", "winre.compose",
                   "winre.reporting", "winre.snapshot_gate", "winre.run_nonce",
                   "winre.pipeline", "winre.remote_driver", "winre.stage_core",
+                  "winre.memory_classifier", "winre.process_util",
+                  "winre.budget", "winre.noise",
                   "winre.ui.app")
 foreach ($mod in $planeModules) {
     $imp = & $py -c "import importlib; importlib.import_module('$mod'); print('ok')" 2>$null

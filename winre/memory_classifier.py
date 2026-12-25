@@ -600,9 +600,19 @@ def discover_artifacts(
         root_p / "deep" / "deep.json")
     if not original_sample_sha256:
         meta = _read_json(dyn_p / "META.json")
-        cand = str(meta.get("sha256") or _read_json(root_p / "META.json")
-                   .get("sha256") or "")
-        if len(cand) == 64:
+        job_meta = _read_json(dyn_p / "META.job.json")
+        root_meta = _read_json(root_p / "META.json")
+        intake_meta = _read_json(root_p / "intake" / "intake.json")
+        cand = str(
+            meta.get("sha256")
+            or job_meta.get("sha256")
+            or root_meta.get("sha256")
+            or intake_meta.get("sha256")
+            or ""
+        ).strip()
+        if len(cand) != 64 and len(root_p.parent.name) == 64:
+            cand = root_p.parent.name
+        if len(cand) == 64 and all(c in "0123456789abcdefABCDEF" for c in cand):
             original_sample_sha256 = cand.lower()
 
     candidates: dict[str, dict] = {}
