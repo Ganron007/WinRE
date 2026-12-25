@@ -249,11 +249,12 @@ def classify_artifact(
             return _exclude("original_sample_copy")
         return rec
 
-    # Bucket 3: OS/Frida paths or module names.
+    # Bucket 3: OS/Frida paths or module names. Always check BOTH the on-disk
+    # filename (e.g. pe-sieve "75b40000.ws2_32.dll") and the report's module
+    # field (which may be a bare hex VA like "75b40000").
     path_noise = is_os_or_frida_path(str(p)) or is_os_or_frida_path(disp)
-    module_noise = is_os_module_name(mod_name) if mod_name else False
-    if not mod_name:
-        module_noise = is_os_module_name(p.name)
+    module_noise = is_os_module_name(p.name) or (
+        is_os_module_name(mod_name) if mod_name else False)
     if path_noise or module_noise:
         rec["is_pe"] = _looks_mz(magic)
         if rec["is_pe"]:

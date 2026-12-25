@@ -230,3 +230,30 @@ def test_discover_artifacts_reads_original_sha_from_intake_json(tmp_path):
             for x in manifest["excluded_artifacts"]}
     assert pe_names == ["unpacked_real.exe"]
     assert excl.get("orig_copy.exe") == "original_sample_copy"
+
+
+def test_hex_prefixed_os_dll_with_va_module_field_is_excluded(tmp_path):
+    """pe-sieve writes dumps as <va>.<dll> with module=<va>; OS DLLs must still be excluded."""
+    pack = tmp_path / ("b" * 64) / "dynamic"
+    mem = pack / "dynamic" / "memory" / "process_4004"
+    mem.mkdir(parents=True)
+    for fn in ("75b40000.ws2_32.dll", "77c80000.ntdll.dll", "76be0000.KERNELBASE.dll"):
+        (mem / fn).write_bytes(_pe_bytes(60))
+    (mem / "400000.implant.exe").write_bytes(_pe_bytes(61))
+    (mem / "dump_report.json").write_text(json.dumps({
+        "dump_report": {
+            "dumps": [
+                {"dump_file": "75b40000.ws2_32.dll", "module": "75b40000"},
+                {"dump_file": "77c80000.ntdll.dll", "module": "77c80000"},
+                {"dump_file": "76be0000.KERNELBASE.dll", "module": "76be0000"},
+                {"dump_file": "400000.implant.exe", "module": "400000"},
+            ]
+        }
+    }), encoding="utf-8")
+    manifest = mc.discover_artifacts(pack)
+    pe_names = [Path(x["path"]).name for x in manifest["unpacked_pe_dumps"]]
+    excl = {Path(x["path"]).name: x["excluded_reason"]
+            for x in manifest["excluded_artifacts"]}
+    assert pe_names == ["400000.implant.exe"]
+    for fn in ("75b40000.ws2_32.dll", "77c80000.ntdll.dll", "76be0000.KERNELBASE.dll"):
+        assert excl.get(fn) == "os_or_frida_module"
