@@ -43,6 +43,21 @@ except ImportError:
         def is_cmd_noise(c: str, p: str = "") -> bool: return False  # type: ignore
         def is_file_noise(p: str, op: str = "", d: str = "", pn: str = "") -> bool: return False  # type: ignore
         def is_reg_noise(p: str, op: str = "", pn: str = "") -> bool: return False  # type: ignore
+
+try:
+    from winre.noise import is_background_host
+except ImportError:
+    try:
+        from noise import is_background_host  # type: ignore
+    except ImportError:
+        def is_background_host(value: str) -> bool:  # type: ignore
+            low = str(value or "").lower()
+            return any(x in low for x in (
+                "microsoft.", "windows.", "wpad.", "localhost",
+                "digicert.", "sectigo.", "globalsign.", "verisign.",
+                "lencr.org", "letsencrypt.org", "ecs.office.com",
+                "g.live.com", "w3.org",
+            ))
         def is_dll_noise(p: str, pn: str = "") -> bool: return False  # type: ignore
         def generalize_path(p: str) -> str: return p  # type: ignore
 
@@ -545,6 +560,12 @@ def summarize_network(network_raw: Path) -> dict:
     domains: list[str] = []
     # FakeNet HTML/txt logs sometimes embed hostnames
     host_re = re.compile(r"\b([a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+)\b")
+    _non_domain_suffixes = (
+        ".inl", ".cpp", ".hpp", ".cxx", ".h", ".c", ".cs", ".rc", ".pdb",
+        ".obj", ".lib", ".exe", ".dll", ".sys", ".txt", ".log", ".json",
+        ".xml", ".ini", ".cfg", ".conf", ".png", ".jpg", ".jpeg", ".gif",
+        ".bmp", ".ico", ".svg", ".dat", ".tmp", ".bin", ".vir",
+    )
     for p in all_files:
         if p.suffix.lower() not in (".txt", ".log", ".html", ".json"):
             continue
@@ -553,18 +574,33 @@ def summarize_network(network_raw: Path) -> dict:
         except Exception:
             continue
         for m in host_re.finditer(text):
-            h = m.group(1).lower()
+            h = m.group(1).lower().strip(".")
+            if not h or h.count(".") < 1:
+                continue
             if any(x in h for x in ("microsoft.", "windows.", "wpad.", "localhost")):
                 continue
-            if h.count(".") >= 1:
-                domains.append(h)
+            if is_background_host(h):
+                continue
+            if h.endswith(_non_domain_suffixes):
+                continue
+            # Reject version-like/numeric-only tokens (e.g. 1.0.0.0, 2.3)
+            if all(part.isdigit() for part in h.split(".")):
+                continue
+            domains.append(h)
+    uniq_domains = sorted(set(domains))
+    # Drop truncated domain prefixes when a longer matching domain exists
+    # (e.g. drop 'wecan.hasthe.techno' when 'wecan.hasthe.technology' exists).
+    deduped_domains = [
+        d for d in uniq_domains
+        if not any(other != d and other.startswith(d) for other in uniq_domains)
+    ]
     return {
         "status": "ok" if files else "empty",
         "policy": "lab_sink_only_no_open_internet",
         "sink": "FakeNet-NG on Flare",
         "files": files[:50],
         "pcaps": pcaps,
-        "domains_guess": sorted(set(domains))[:50],
+        "domains_guess": deduped_domains[:50],
     }
 
 

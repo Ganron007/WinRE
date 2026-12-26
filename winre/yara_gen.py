@@ -106,6 +106,19 @@ _CRT_SUBSTRINGS = (
     "this program cannot be run in dos mode",
     "this program must be run under win32",
     "xx.cpp",
+    "xxtype.cpp",
+    "afxwin1.inl",
+    "afxwin2.inl",
+    "appcore.cpp",
+    "notepad.cpp",
+    'version="6.0.0.0"',
+    "ftp://%s:%s@%s",
+    "schemas.microsoft.com",
+    "www.w3.org",
+    "[[unique]]",
+    "c:\\samples\\",
+    "c:\\winre\\",
+    "/opt/samples/",
     "libgcj_s.dll",
     "ecs.office.com",
     "g.live.com",
@@ -189,15 +202,53 @@ _CRT_EXACT = {
 }
 
 
+def _is_packed_or_opcode_garbage(s: str) -> bool:
+    """Reject UPX/packed/x86 opcode garbage like 'c3=aFL8L', '!C\"#$%&\'', '()*+,-./C'."""
+    t = str(s or "").strip()
+    if len(t) < 6:
+        return True
+    # Monotonic ASCII table runs (5+ consecutive +1 chars)
+    seq = 1
+    for i in range(1, len(t)):
+        if ord(t[i]) == ord(t[i - 1]) + 1:
+            seq += 1
+            if seq >= 5:
+                return True
+        else:
+            seq = 1
+    # High punctuation density (>40% non-alnum) without URL/path separator structure
+    if not any(ch in t for ch in ("\\", "://", " ")):
+        non_alnum = sum(1 for ch in t if not ch.isalnum())
+        if non_alnum / max(1, len(t)) > 0.40:
+            return True
+    # Short no-space mixed binary/opcode fragments (e.g. 'c3=aFL8L', 't'QQhh0B')
+    if (
+        len(t) <= 14
+        and not any(ch in t for ch in ("\\", "://", " "))
+        and (
+            any(ch in t for ch in "'`[]{}<>|^~=$")
+            or sum(1 for ch in t if not ch.isalnum()) >= 2
+        )
+    ):
+        return True
+    return False
+
+
 def _is_crt_or_noise_string(s: str) -> bool:
     if is_generic_api_or_crt_string(s):
         return True
     if is_os_or_frida_path(s):
         return True
+    if _is_packed_or_opcode_garbage(s):
+        return True
     low = str(s or "").strip().lower()
     if not low or low in _CRT_EXACT or low in _NOISE_WORDS:
         return True
     if any(tok in low for tok in _CRT_SUBSTRINGS):
+        return True
+    if "://" in low and "%s" in low.split("://", 1)[-1].split("/", 1)[0]:
+        return True
+    if re.search(r"(?i)\.(?:inl|cpp|hpp|cxx|pdb|obj|lib)$", low):
         return True
     if re.fullmatch(r"r60\d{2}", low):
         return True
@@ -289,13 +340,24 @@ def _strings_from_evidence(quick: dict, dynamic: dict | None,
     for s in ((quick or {}).get("strings") or {}).get("strings") or []:
         _add(general, s, min_len=8)
 
-    merged = (high_signal[:20] + general)[:40]
+    def _drop_truncated_prefix_strings(items: list[str]) -> list[str]:
+        return [
+            v for v in items
+            if not any(
+                w != v and w.lower().startswith(v.lower())
+                and ("://" in v or "." in v)
+                for w in items
+            )
+        ]
+
+    merged = _drop_truncated_prefix_strings(high_signal[:20] + general)[:40]
     if len(merged) < 40 and len(high_signal) > 20:
         for s in high_signal[20:]:
             if len(merged) >= 40:
                 break
-            merged.append(s)
-    return merged[:40]
+            if not any(w != s and w.lower().startswith(s.lower()) and ("://" in s or "." in s) for w in merged):
+                merged.append(s)
+    return _drop_truncated_prefix_strings(merged)[:40]
 
 
 def _imports_from_evidence(quick: dict) -> list[str]:
@@ -387,7 +449,9 @@ def _sigma_body(rule_id: str, dynamic: dict | None) -> str:
     procmon = (dynamic or {}).get("procmon_summary") or {}
     frida = (dynamic or {}).get("frida_summary") or {}
     _tool_noise = ("procmon", "frida-helper", "fakenet", "pe-sieve",
-                   "hollows_hunter", "procdump", "conhost.exe")
+                   "hollows_hunter", "procdump", "conhost.exe",
+                   "c:\\samples\\", "c:\\winre\\", "/opt/samples/",
+                   "[[unique]]", "ftp://%s")
     process_cmds: list[str] = []
     proc_source = (procmon.get("sample_process_creates")
                    or procmon.get("process_creates")

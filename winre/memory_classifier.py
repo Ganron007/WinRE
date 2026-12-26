@@ -225,7 +225,23 @@ def classify_artifact(
         rec["artifact_class"] = klass
         rec["excluded_reason"] = reason
         rec["exportable"] = False
+        rec["is_shellcode"] = False
         return rec
+
+    # Size gate FIRST: empty/tiny files (e.g. 0-byte procdump .dmp stubs) are
+    # NEVER shellcode blobs or PE dumps.
+    if exists and size < 16:
+        rec["is_pe"] = False
+        rec["pe_valid"] = False
+        return _exclude("empty_file")
+
+    # Invalid or empty .dmp files (non-MDMP, non-MZ) must never fall through
+    # to shellcode_blobs. Valid MZ PEs saved with a .dmp suffix continue to the
+    # Bucket 4 PE check below.
+    if ext == ".dmp" and not is_minidump and not _looks_mz(magic):
+        rec["is_pe"] = False
+        rec["pe_valid"] = False
+        return _exclude("invalid_or_empty_minidump")
 
     # Bucket 2 forced markers: heap region (even named .exe), .shc, or
     # pe-sieve's is_shellcode. These are NEVER PE candidates.
@@ -272,7 +288,8 @@ def classify_artifact(
         rec["is_pe"] = _looks_mz(magic)
         return _exclude("duplicate_sha256")
 
-    # Bucket 4 candidate: MZ + valid PE parse; otherwise raw/shellcode.
+    # Bucket 4 candidate: MZ + valid PE parse; otherwise excluded (for .exe/.dll)
+    # or raw/shellcode.
     if _looks_mz(magic):
         info = inspect_pe(p) if exists else {}
         rec.update({k: info.get(k) for k in (
@@ -287,13 +304,19 @@ def classify_artifact(
             return rec
         if explicit_pe_claim and _looks_mz(magic):
             # Legacy/truncated fixture explicitly named by unpack metadata.
-            # Normal disk artifacts still fail closed to shellcode_blob.
+            # Normal disk artifacts still fail closed below.
             rec["artifact_class"] = UNPACKED_PE
             rec["exportable"] = size <= int(size_cap)
             rec["pe_valid"] = False
             if size > int(size_cap):
                 rec["excluded_reason"] = "exceeds_pe_size_cap"
             return rec
+        if ext in (".exe", ".dll"):
+            # Unparseable MZ .exe/.dll (e.g. x64dbg dump needing IAT rebuild)
+            # must NOT masquerade as shellcode_blobs.
+            rec["is_pe"] = True
+            rec["pe_valid"] = False
+            return _exclude("unparseable_pe_needs_rebuild")
         rec["artifact_class"] = SHELLCODE_BLOB
         rec["is_shellcode"] = True
         rec["is_pe"] = False
@@ -304,7 +327,12 @@ def classify_artifact(
     if ext in _REPORT_SUFFIXES:
         rec["artifact_class"] = DIAGNOSTIC_REPORT
         rec["exportable"] = False
+        rec["is_shellcode"] = False
         return rec
+    if ext in (".exe", ".dll"):
+        rec["is_pe"] = False
+        rec["pe_valid"] = False
+        return _exclude("unparseable_pe_needs_rebuild")
     if ext in (".bin", ".dmp", ".shc") or dump_kind in ("module", "heap"):
         rec["artifact_class"] = SHELLCODE_BLOB
         rec["is_shellcode"] = True

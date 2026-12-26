@@ -646,19 +646,59 @@ def static_findings(mode_root: Path, *, sha: str = "") -> dict:
     findings["curated_yara_floor"] = floor
 
     # --- capa, with ATTACK mapping ----------------------------------------
+    # Remap generic benign `capa` stackstring subtechnique (T1027.005) to
+    # parent T1027, and avoid escalating everyday OS/utility traits on
+    # verified-clean Microsoft/OS-signed or VT 0/N binaries.
+    _BENIGN_CAPA_NAMES = {
+        "open clipboard", "get disk size", "check os version",
+        "contain obfuscated stackstrings", "get common file path",
+        "query environment variable", "get file size",
+        "create or open file", "read file", "write file",
+        "get system information", "get computer name",
+    }
+    _vt = (ev.get("vt") or {}) if isinstance(ev.get("vt"), dict) else {}
+    _pe_ev = (ev.get("pe") or {}) if isinstance(ev.get("pe"), dict) else {}
+    _signer_low = str(_pe_ev.get("signer") or (ev.get("threat_intel") or {}).get("signer") or "").lower()
+    _vt_clean = bool(
+        _vt.get("found")
+        and int(_vt.get("malicious") or 0) == 0
+        and (int(_vt.get("undetected") or 0) + int(_vt.get("harmless") or 0)) >= 10
+    )
+    _vt_ratio = str(_vt.get("detection_ratio") or "")
+    if not _vt_clean and "/" in _vt_ratio:
+        _va, _, _vb = _vt_ratio.partition("/")
+        if _va.strip().isdigit() and _vb.strip().isdigit() and int(_va) == 0 and int(_vb) >= 10:
+            _vt_clean = True
+    _ms_signed = "microsoft" in _signer_low
+    _ovl_pe = _pe_ev.get("post_cert_overlay_pe") if isinstance(_pe_ev.get("post_cert_overlay_pe"), dict) else {}
+    _has_post_cert_pe = bool(_ovl_pe.get("detected"))
+    _is_clean_os_binary = (_ms_signed or _vt_clean) and not _has_post_cert_pe
+
     capa = (ev.get("capa") or {})
     caps = []
     if isinstance(capa, dict):
         for c in capa.get("capabilities") or []:
             if not isinstance(c, dict):
                 continue
-            atk = [a for a in (c.get("attack") or []) if isinstance(a, str)]
-            caps.append({"name": c.get("name"), "attack": atk,
+            cname = str(c.get("name") or "")
+            cname_low = cname.strip().lower()
+            raw_atk = [a for a in (c.get("attack") or []) if isinstance(a, str)]
+            atk = []
+            for a in raw_atk:
+                if "T1027.005" in a and cname_low == "contain obfuscated stackstrings":
+                    if _is_clean_os_binary:
+                        continue
+                    a = a.replace("T1027.005", "T1027")
+                atk.append(a)
+            caps.append({"name": cname, "attack": atk,
                          "count": c.get("count")})
     findings["capa"] = caps
     for c in caps:
-        if c["attack"]:
+        if c["attack"] and str(c.get("name") or "").strip().lower() not in _BENIGN_CAPA_NAMES:
             basis.append("capa:" + str(c["name"])[:40])
+    if _has_post_cert_pe:
+        findings["post_cert_overlay_pe"] = _ovl_pe
+        basis.append(f"post-cert-overlay-pe:offset={_ovl_pe.get('offset')}")
     if not caps:
         limitations.append("capa returned no capabilities")
 
@@ -772,14 +812,33 @@ def static_findings(mode_root: Path, *, sha: str = "") -> dict:
     # that encodes with XOR/DES and walks the PEB has done something worth
     # reporting even when the deep dive declines to call it. Weighting them is
     # what keeps a static run from collapsing to `unknown` on real signal.
-    attack_caps = [c for c in caps if c["attack"]]
+    # Exclude everyday OS/utility capa traits and auto-generated packer rules
+    # when scoring verified-clean Microsoft-signed or VT 0/N binaries.
+    attack_caps = [
+        c for c in caps
+        if c["attack"] and not (
+            _is_clean_os_binary
+            and str(c.get("name") or "").strip().lower() in _BENIGN_CAPA_NAMES
+        )
+    ]
     strong = [c for c in findings["yara"]
-              if isinstance(c.get("reliability"), int) and c["reliability"] >= 60]
-    high_lvl = [a for a in anomalies if isinstance(a.get("level"), int) and a["level"] >= 3]
+              if isinstance(c.get("reliability"), int) and c["reliability"] >= 60
+              and not (_is_clean_os_binary and (
+                  str(c.get("id") or "").startswith("CADRE_v2_")
+                  or "nspack" in str(c.get("id") or "").lower()
+              ))]
+    high_lvl = [a for a in anomalies
+                if isinstance(a.get("level"), int) and a["level"] >= 3
+                and not _is_clean_os_binary]
 
     level, conf = UNKNOWN, "low"
-    if curated_hits or dv == MALICIOUS or (strong and high_lvl):
+    if curated_hits or _has_post_cert_pe or dv == MALICIOUS or (strong and high_lvl):
         level, conf = MALICIOUS, "high"
+    elif dv == BENIGN and not strong and not _has_post_cert_pe:
+        level, conf = BENIGN, "high" if _is_clean_os_binary else ("medium" if basis else "low")
+    elif _is_clean_os_binary and dv in (None, "", UNKNOWN, BENIGN) and not strong:
+        level, conf = BENIGN, "medium"
+        basis.append("verified-clean-os-binary")
     elif dv == SUSPICIOUS:
         level, conf = SUSPICIOUS, "medium"
     elif len(attack_caps) >= 4 or strong or high_lvl:

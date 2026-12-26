@@ -90,6 +90,20 @@ def _rules_verdict(ev: dict) -> dict:
             f"imports={dg.get('import_count')} strings sparse — "
             f"capa/string evidence unreliable")
 
+    # 0b. Tampered post-certificate PE overlay (e.g. XOR/raw PE appended after
+    #     IMAGE_DIRECTORY_ENTRY_SECURITY — never excused by a vendor signature).
+    _ovl_pe = _dict_of(_dict_of(ev.get("pe_parse")).get("post_cert_overlay_pe"))
+    if not _ovl_pe:
+        _ovl_pe = _dict_of(_dict_of(ev.get("pe")).get("post_cert_overlay_pe"))
+    if _ovl_pe.get("detected"):
+        reasons.append(
+            f"post-cert-overlay-pe: offset={_ovl_pe.get('offset')} "
+            f"bytes={_ovl_pe.get('overlay_bytes')} key=0x{_ovl_pe.get('xor_key_hex') or '00'}"
+        )
+        return {"verdict": "malicious", "confidence": "high",
+                "summary": "Embedded PE detected in post-certificate overlay (tampered signed binary).",
+                "key_evidence": reasons, "rules_fired": ["post-cert-overlay-pe"]}
+
     # 1. YARA — only FAMILY-DISTINCTIVE matches are decisive. Auto-generated
     #    rules often fire on generic features (DOS stub, KERNEL32.DLL, common
     #    APIs) — those stay as evidence but never drive the verdict.

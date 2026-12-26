@@ -418,3 +418,12 @@ Breaking changes and module layout updates in WinRE `v2.0.0`:
   - `winre/findings.py` -> facade over `winre/finding_parts/{_shared,dynamic,static_dbg}.py`
   - `winre/orchestrator.py` -> facade over `winre/orch/{_shared,helpers,runners}.py`
 - **Format support:** Offline routing covers PE, `.NET`, DLL (`--dll-entry`), PDF, ELF, and scripts. Windows 11 guest detonation remains explicitly unsupported (Windows 10 FlareVM only).
+
+## Migration Guide (v2.x -> v3.0.0)
+
+Precision and final audit-blocker release notes for WinRE `v3.0.0`:
+
+- **Benign-control & post-cert overlay precision:** Verified-clean Microsoft-signed / VT-clean (`0/N`) binaries no longer escalate to `suspicious` solely from everyday `capa` traits (`open clipboard`, `get disk size`, `check OS version`, `contain obfuscated stackstrings`), generic Malcat anomalies, or auto-generated `CADRE_v2_*` packer rules; `T1027.005` is suppressed on verified-clean OS binaries (remapped to `T1027` otherwise). `dynamic` preserves `deep=benign (high)` when no malicious dynamic behavior occurred and preserves `deep=malicious` / deterministic post-certificate PE overlays even if Frida attach fails.
+- **`xor_string_search` quality filters:** Rejects `key=0x20` (32) on null-padded ASCII/PE section headers, skips PE header/section offsets `< 0x400` without a concrete indicator, and enforces word/path ratio, vowel ratio, and rare-punctuation ceilings across all keys (`0x01–0xFF`).
+- **`memory_classifier` empty/unparseable artifact routing:** Empty/tiny files (`< 16` bytes), invalid/empty `.dmp` files, and unparseable `.exe`/`.dll` files are routed directly to `excluded_artifacts` (`empty_file`, `invalid_or_empty_minidump`, `unparseable_pe_needs_rebuild`) instead of `shellcode_blobs`.
+- **YARA & `domains_guess` cleanup:** `winre/yara_gen.py` bans local lab paths (`C:\samples\`, `C:\WinRE\`), placeholder tokens (`[[UNIQUE]]`), format URLs (`ftp://%s`), MFC/CRT boilerplate, UPX/opcode garbage, and truncated URL/domain prefixes. `summarize_network()` filters `domains_guess` through `winre/noise.py` and drops strict truncated prefixes (e.g. `wecan.hasthe.techno` when `wecan.hasthe.technology` is present).

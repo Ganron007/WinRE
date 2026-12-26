@@ -370,6 +370,38 @@ def lief_parse(sample: str, timeout: int = 300) -> dict:
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]].VirtualAddress)
         is_dotnet = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]].VirtualAddress)
+        post_cert_overlay_pe = None
+        if has_sig:
+            try:
+                sec_dd = pe.OPTIONAL_HEADER.DATA_DIRECTORY[
+                    pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]]
+                cert_end = int(sec_dd.VirtualAddress or 0) + int(sec_dd.Size or 0)
+                sec_end = max(
+                    (int(s.PointerToRawData or 0) + int(s.SizeOfRawData or 0)
+                     for s in pe.sections),
+                    default=0,
+                )
+                raw_data = Path(sample).read_bytes()
+                scan_start = max(cert_end, sec_end)
+                if scan_start > 0 and len(raw_data) - scan_start > 1024:
+                    tail = raw_data[scan_start:]
+                    needle = b"This program"
+                    for pos in range(0, min(len(tail) - 128, 65536)):
+                        k = tail[pos] ^ ord("M")
+                        if (tail[pos + 1] ^ k) != ord("Z"):
+                            continue
+                        stub = bytes(b ^ k for b in tail[pos:pos + 128])
+                        if needle in stub:
+                            post_cert_overlay_pe = {
+                                "detected": True,
+                                "offset": scan_start + pos,
+                                "overlay_bytes": len(tail) - pos,
+                                "xor_key_hex": f"{k:02x}",
+                                "encoded": k != 0,
+                            }
+                            break
+            except Exception:
+                post_cert_overlay_pe = None
         signer = ""
         if has_sig:
             try:
@@ -398,6 +430,7 @@ def lief_parse(sample: str, timeout: int = 300) -> dict:
                 "imports": imports,
                 "sections": sections,
                 "signed": has_sig,
+                "post_cert_overlay_pe": post_cert_overlay_pe,
                 "version_info": info,
                 "compile_ts": pe.FILE_HEADER.TimeDateStamp}
     except Exception as e:
@@ -1289,8 +1322,64 @@ def xor_string_search(sample: str, max_results: int = 30,
         data = data[:8 * 1024 * 1024]  # cap scan window
     candidates: list[dict] = []
     printable = set(range(0x20, 0x7F))
+    is_pe_file = data[:2] == b"MZ"
+    _indicator_re = re.compile(
+        r"(?i)(?:https?://|hkey_|\\windows\\|cmd\.exe|powershell|\.dll\b|\.exe\b|"
+        r"MZ.{1,80}PE\x00\x00|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b)"
+    )
+    _rare_punct_chars = set('`"!#$%&\'()*+<=>?@[]^{|}~')
+    _word_path_chars = set(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _./:-\\"
+    )
+    _vowels = set("aeiouAEIOU")
     deadline = _time.monotonic() + max(0.05, float(timeout or 0))
     timed_out = False
+
+    def _has_indicator(text: str) -> bool:
+        return bool(_indicator_re.search(text))
+
+    def _is_quality_candidate(text: str, raw_slice: bytes, key: int, mode: str,
+                              start_off: int) -> bool:
+        if len(raw_slice) < 8:
+            return False
+        s_stripped = text.strip()
+        if len(s_stripped) < 8 or len(set(s_stripped)) < 5:
+            return False
+        is_ind = _has_indicator(s_stripped)
+        # Skip raw ASCII/plaintext shifted by ANY key/mode unless the decoded
+        # bytes yield a concrete high-value indicator (e.g. XOR-0x42 URL whose
+        # ciphertext also happens to land in 0x20..0x7E).
+        raw_printable = sum(1 for rb in raw_slice if rb in printable)
+        if raw_printable / len(raw_slice) >= 0.70 and not is_ind:
+            return False
+        # Reject key=0x20 (32) on null-padded ASCII/PE section headers
+        # (0x00 ^ 0x20 == ' ' flips 'edata\0\0\0' -> 'EDATA   ').
+        if mode == "xor" and key == 0x20:
+            null_cnt = raw_slice.count(0)
+            ascii_or_null = sum(1 for rb in raw_slice if rb == 0 or rb in printable)
+            if null_cnt / len(raw_slice) >= 0.25 or ascii_or_null / len(raw_slice) >= 0.70:
+                return False
+        most_common = max(s_stripped.count(ch) for ch in set(s_stripped))
+        if most_common / len(s_stripped) > 0.45:
+            return False
+        # Skip PE header / section-table offsets unless a concrete indicator matched.
+        if is_pe_file and start_off < 0x400 and not is_ind:
+            return False
+        if is_ind:
+            return True
+        if len(s_stripped) < 10:
+            return False
+        word_ratio = sum(1 for c in s_stripped if c in _word_path_chars) / len(s_stripped)
+        rare_ratio = sum(1 for c in s_stripped if c in _rare_punct_chars) / len(s_stripped)
+        alpha_chars = [c for c in s_stripped if c.isalpha()]
+        if not alpha_chars:
+            return False
+        vowel_ratio = sum(1 for c in alpha_chars if c in _vowels) / len(alpha_chars)
+        return (
+            word_ratio >= 0.80
+            and rare_ratio <= 0.10
+            and 0.15 <= vowel_ratio <= 0.65
+        )
 
     def _scan_keyed(key: int, mode: str):
         nonlocal timed_out
@@ -1318,32 +1407,19 @@ def xor_string_search(sample: str, max_results: int = 30,
             else:
                 if len(cur) >= 8:
                     raw_slice = data[start:start + len(cur)]
-                    # Skip shifted plaintext across ALL keys & modes (e.g. DOS stub
-                    # or ASCII text XOR'd with key=1,2,3,4,7 -> garbage).
-                    raw_printable = sum(1 for rb in raw_slice if rb in printable)
-                    if raw_printable / len(raw_slice) >= 0.70:
-                        cur = []
-                        continue
                     s = bytes(cur).decode("ascii")
-                    s_stripped = s.strip()
-                    rare_punct = sum(1 for c in s if c in '`"!#$%&')
-                    # Reject null-byte XOR padding spam (e.g. 'AAAA...' or '    ...').
-                    if len(s_stripped) < 8 or len(set(s_stripped)) < 5:
-                        cur = []
-                        continue
-                    most_common = max(s_stripped.count(ch) for ch in set(s_stripped))
-                    if most_common / len(s_stripped) > 0.45:
-                        cur = []
-                        continue
-                    if (
-                        sum(c.isalpha() or c.isspace() for c in s) / len(s) >= 0.7
-                        and rare_punct / len(s) <= 0.15
-                    ):
+                    if _is_quality_candidate(s, raw_slice, key, mode, start):
                         hits.append({"offset": start, "mode": mode,
                                      "key": key, "string": s[:120]})
                         if len(hits) >= max_results:
                             return hits
                 cur = []
+        if len(cur) >= 8 and len(hits) < max_results:
+            raw_slice = data[start:start + len(cur)]
+            s = bytes(cur).decode("ascii")
+            if _is_quality_candidate(s, raw_slice, key, mode, start):
+                hits.append({"offset": start, "mode": mode,
+                             "key": key, "string": s[:120]})
         return hits
 
     for mode in ("xor", "add", "sub", "rol5"):

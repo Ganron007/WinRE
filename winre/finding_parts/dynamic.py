@@ -858,6 +858,9 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
     # --- verdict ----------------------------------------------------------
     level, conf = UNKNOWN, "low"
     _deep_verdict = None
+    _deep_conf = "medium"
+    _has_post_cert_pe = False
+    _vt_clean = False
     try:
         _dp = Path(dyn_dir).parent / "deep" / "deep.json"
         if _dp.is_file():
@@ -865,11 +868,34 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
             _dv = str((_dd or {}).get("verdict") or "").strip().lower()
             if _dv in (MALICIOUS, SUSPICIOUS, BENIGN):
                 _deep_verdict = _dv
+            _dc = str((_dd or {}).get("confidence") or "").strip().lower()
+            if _dc in ("high", "medium", "low"):
+                _deep_conf = _dc
     except Exception:
         pass
+    try:
+        _qev = (_qdoc.get("evidence") or {}) if isinstance(_qdoc, dict) else {}
+        _pe_q = _qev.get("pe") or {}
+        if isinstance(_pe_q, dict) and isinstance(_pe_q.get("post_cert_overlay_pe"), dict):
+            _has_post_cert_pe = bool(_pe_q["post_cert_overlay_pe"].get("detected"))
+        _vt_q = _qev.get("vt") or {}
+        if isinstance(_vt_q, dict) and _vt_q.get("found"):
+            _vtr = str(_vt_q.get("detection_ratio") or "")
+            if "/" in _vtr:
+                _va, _, _vb = _vtr.partition("/")
+                if _va.strip().isdigit() and _vb.strip().isdigit() and int(_va) == 0 and int(_vb) >= 10:
+                    _vt_clean = True
+            elif int(_vt_q.get("malicious") or 0) == 0 and (
+                int(_vt_q.get("undetected") or 0) + int(_vt_q.get("harmless") or 0)
+            ) >= 10:
+                _vt_clean = True
+    except Exception:
+        pass
+    if _has_post_cert_pe:
+        basis.append("post-cert-overlay-pe")
     if not ran or transfer_incomplete:
-        if _deep_verdict == MALICIOUS:
-            level, conf = MALICIOUS, "medium"
+        if _deep_verdict == MALICIOUS or _has_post_cert_pe:
+            level, conf = MALICIOUS, "high" if _has_post_cert_pe else _deep_conf
             basis.append("deep:malicious (preserved despite incomplete dynamic capture)")
         else:
             level, conf = UNKNOWN, "low"
@@ -879,10 +905,18 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         level, conf = MALICIOUS, "medium"
     elif implanted_pe_total > 0:
         level, conf = MALICIOUS, "high"
+    elif _has_post_cert_pe:
+        level, conf = MALICIOUS, "high"
     elif drops:
         level, conf = SUSPICIOUS, "medium"
     elif findings["injection"]:
         level, conf = SUSPICIOUS, "medium"
+    elif _deep_verdict == BENIGN and not _floor_rules and (_vt_clean or _deep_conf == "high"):
+        # Clean detonation with zero malicious behavior + benign deep verdict
+        # (and no curated malware-family floor) emits benign cleanly so
+        # composite.json does not fall back to static suspicious.
+        level, conf = BENIGN, _deep_conf
+        basis.append("deep:benign (no malicious dynamic behavior)")
     else:
         level, conf = UNKNOWN, "low"
         if not transfer_incomplete:
@@ -891,15 +925,9 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
                 "recorded in the collected evidence. This describes the current "
                 "run record only and does not establish that those behaviors "
                 "never occurred.")
-    # The dynamic pack runs the same deep analysis as an agentic run before
-    # detonating. A definite deep `malicious` verdict is not erased by a
-    # detonation that saw nothing above unknown (or only a proven file write,
-    # which alone is capped at suspicious): preserve it as a floor so the
-    # composite cannot silently downgrade dynamic/deep malicious to the older
-    # static section's suspicious verdict. Deep `benign` is NOT promoted here
-    # — an uneventful detonation is not a benign verdict.
-    if _deep_verdict == MALICIOUS and level != MALICIOUS:
-        level, conf = MALICIOUS, "medium"
+    # Preserve definite deep `malicious` or post-cert overlay PE as a floor.
+    if (_deep_verdict == MALICIOUS or _has_post_cert_pe) and level != MALICIOUS:
+        level, conf = MALICIOUS, "high" if _has_post_cert_pe else _deep_conf
         basis.append("deep:malicious (preserved from deep analysis)")
 
     tools = _host_tools()
@@ -912,7 +940,10 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
             "analyst after detonation)")
 
     evidence_complete = bool(ran and not transfer_incomplete)
-    return _frame("dynamic", sha, ok=ran and evidence_complete,
+    _frame_ok = (ran and evidence_complete) or (
+        (_deep_verdict == MALICIOUS or _has_post_cert_pe) and level == MALICIOUS
+    )
+    return _frame("dynamic", sha, ok=_frame_ok,
                   run_observed=ran, evidence_complete=evidence_complete,
                   verdict=_verdict(level, conf, basis),
                   findings=findings, evidence_used=used, limitations=limitations)
