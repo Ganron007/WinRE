@@ -436,10 +436,22 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
             set_evidence("quick/quick.json#$.evidence.pe.sections")
             A("- Sections: none")
         pe_imports = pe.get("imports") or []
-        imp_count = sum(len(e.get("functions") or []) for e in pe_imports)
-        set_evidence("quick/quick.json#$.evidence.pe.imports")
+        imp_dll_count = pe.get("import_dll_count")
+        if imp_dll_count is None:
+            imp_dll_count = len(pe_imports)
+        imp_count = pe.get("import_function_count")
+        if imp_count is None:
+            imp_count = sum(len(e.get("functions") or []) for e in pe_imports)
+        if pe.get("import_dll_count") is not None and pe.get("import_function_count") is not None:
+            set_evidence(
+                "quick/quick.json#$.evidence.pe.import_dll_count",
+                "quick/quick.json#$.evidence.pe.import_function_count",
+                "quick/quick.json#$.evidence.pe.imports",
+            )
+        else:
+            set_evidence("quick/quick.json#$.evidence.pe.imports")
         if active_refs:
-            A(f"- Imports: {len(pe_imports)} DLLs, {imp_count} functions")
+            A(f"- Imports: {imp_dll_count} DLLs, {imp_count} functions")
         else:
             dll_refs = [f"quick/quick.json#$.evidence.pe.imports[{idx}].dll"
                         for idx in range(min(len(pe_imports), 30))]
@@ -449,7 +461,7 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
                 scanned = (ev.get("pe_import_signals") or {}).get("import_count")
                 scanned_note = (f"; {scanned} imports scanned"
                                 if scanned is not None else "")
-                A(f"- Imports: {len(pe_imports)} DLLs (detailed import table "
+                A(f"- Imports: {imp_dll_count} DLLs (detailed import table "
                   f"exceeds review excerpt limit{scanned_note})")
     gh = ev.get("ghidra") or {}
     if gh and gh.get("error") and gh.get("func_rows") is None:
@@ -529,11 +541,19 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
                  else "quick/quick.json#$.evidence.capa")
     if capa.get("ok"):
         for index, c in enumerate((capa.get("capabilities") or [])[:15]):
-            atk = ", ".join(c.get("attack") or [])
+            cname = str(c.get("name") or "")
+            raw_atk = c.get("attack") or []
+            if cname.strip().lower() == "contain obfuscated stackstrings":
+                raw_atk = [
+                    a.replace("T1027.005", "T1027")
+                    if isinstance(a, str) and "T1027.005" in a else a
+                    for a in raw_atk
+                ]
+            atk = ", ".join(raw_atk)
             set_evidence(f"{capa_base}.capabilities[{index}].name",
                          f"{capa_base}.capabilities[{index}].attack",
                          f"{capa_base}.capabilities[{index}].count")
-            A(f"- {c.get('name')}" + (f" [{atk}]" if atk else ""))
+            A(f"- {cname}" + (f" [{atk}]" if atk else ""))
     else:
         set_evidence(f"{capa_base}.skipped", f"{capa_base}.error")
         A(f"- skipped/error: {capa.get('skipped') or capa.get('error')}")

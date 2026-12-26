@@ -79,6 +79,36 @@ _OS_PATH_PREFIXES = (
 _FRIDA_TEMP_RE = re.compile(r"\\temp\\frida-|/temp/frida-|\\frida-[^\\/]*\\", re.I)
 _FRIDA_FILE_MARKERS = (
     "frida-agent", "frida-helper", "symsrv.dll", "winre-gh-dec-",
+    "self-identity.plist",
+)
+# FlareVM / Windows OS harness path fragments excluded from Sigma/IOC noise.
+_HARNESS_NOISE_SUBSTRINGS = (
+    "vmware tools\\",
+    "tools.conf",
+    "tools-global.conf",
+    "\\frida\\",
+    "self-identity.plist",
+    "\\python313\\",
+    "\\site-packages",
+    "\\onedrive\\",
+    "\\webcache\\",
+    "\\webcache",
+    "iconcache.db",
+    "\\appdata\\local\\microsoft\\",
+    "\\microsoft\\protect\\",
+    "\\network\\downloader\\",
+    "dd_backgrounddownload_",
+    "\\systemprofile\\appdata\\",
+    "\\wmi\\",
+    "\\prefetch\\",
+    "\\microsoft\\windows\\caches",
+    "\\temp\\tmp",
+)
+_HARNESS_TEMP_FILE_RE = re.compile(
+    r"\\temp\\(?:(?:bit|wct)[0-9a-f]{3,}\.tmp|[a-z0-9]{8}\.[a-z0-9]{3}\\[a-z0-9]{8}\.json)$", re.I
+)
+_BARE_GENERIC_DIR_RE = re.compile(
+    r"^[a-z]:\\users\\[^\\]+\\appdata\\(?:local|local\\temp|local\\microsoft|roaming)\\?$", re.I
 )
 
 OS_MODULE_NAMES = frozenset({
@@ -216,7 +246,13 @@ def is_os_or_frida_path(value: str) -> bool:
     for prefix in ("\\\\?\\", "\\??\\"):
         if low.startswith(prefix):
             low = low[len(prefix):]
-    if _FRIDA_TEMP_RE.search(low):
+    if _FRIDA_TEMP_RE.search(low) or low.endswith("\\frida"):
+        return True
+    if any(tok in low for tok in _HARNESS_NOISE_SUBSTRINGS):
+        return True
+    if _HARNESS_TEMP_FILE_RE.search(low):
+        return True
+    if _BARE_GENERIC_DIR_RE.match(low):
         return True
     base = low.rsplit("\\", 1)[-1]
     for marker in _FRIDA_FILE_MARKERS:

@@ -584,7 +584,20 @@ def summarize_network(network_raw: Path) -> dict:
             if h.endswith(_non_domain_suffixes):
                 continue
             # Reject version-like/numeric-only tokens (e.g. 1.0.0.0, 2.3)
-            if all(part.isdigit() for part in h.split(".")):
+            parts = h.split(".")
+            if all(part.isdigit() for part in parts):
+                continue
+            # Require a valid alphabetic TLD >= 2 letters (reject '1.j', '8.u', 'i.8', 'v1.0').
+            tld = parts[-1]
+            if not re.fullmatch(r"[a-z]{2,15}", tld):
+                continue
+            # Reject 2-label garbage tokens with single-char labels or short random stems
+            # (e.g. 'b.n', 'm.w', 'f.ow', 'j.r', 'x.cd', 'tm.x', 's.exe-gy').
+            if len(parts) == 2 and (len(parts[0]) < 3 or len(h) < 7 or tld == "se" and len(parts[0]) <= 4):
+                continue
+            if any(not part or len(part) == 1 and part.isdigit() for part in parts):
+                continue
+            if any(tok in h for tok in ("exe-", "-gy", "zcqdocu", "t2pj")):
                 continue
             domains.append(h)
     uniq_domains = sorted(set(domains))

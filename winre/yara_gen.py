@@ -203,10 +203,15 @@ _CRT_EXACT = {
 
 
 def _is_packed_or_opcode_garbage(s: str) -> bool:
-    """Reject UPX/packed/x86 opcode garbage like 'c3=aFL8L', '!C\"#$%&\'', '()*+,-./C'."""
+    """Reject UPX/packed/x86 opcode/curl-garbled fragments like 'c3=aFL8L',
+    'VSQRPh 0', 'QQj jg.F', 'Conto-Type:Rpart/', 'MwCookie:', 'GGw} }B`'."""
     t = str(s or "").strip()
     if len(t) < 6:
         return True
+    # Repeated character runs (4+) outside simple dividers
+    if not any(ch in t for ch in ("://", "\\")) and re.search(r"(.)\1{3,}", t):
+        if not re.fullmatch(r"[-_=*# ]+", t):
+            return True
     # Monotonic ASCII table runs (5+ consecutive +1 chars)
     seq = 1
     for i in range(1, len(t)):
@@ -216,18 +221,52 @@ def _is_packed_or_opcode_garbage(s: str) -> bool:
                 return True
         else:
             seq = 1
+    # Garbled curl/HTTP fragments observed in UPX-compressed streams
+    if re.search(r"(?i)(?:conto-type:|mwcookie:|%ld millise\d+ds|curl_easy_perform\(\)\s*w$)", t):
+        return True
+    # Short x86 opcode fragments with a space (e.g. 'VSQRPh 0', 'QQj jg.F', 'GGw} }B`')
+    if len(t) <= 14 and not any(ch in t for ch in ("\\", "://")):
+        if " " in t and (
+            sum(1 for ch in t if ch.isupper()) >= 3
+            or any(ch in t for ch in "'`[]{}<>|^~=$")
+        ):
+            return True
+    # Rare symbol soup without legitimate Windows drive/UNC path or URL structure
+    # (catches '1!G1$+$ 0*F)' AND '4M\`dhlps' which contains a lone backslash).
+    _is_path_or_url = bool("://" in t or re.match(r"^(?:[A-Za-z]:\\|\\\\)", t) or (t.startswith("\\") and t.endswith((".exe", ".dll", ".cpl"))))
+    if not _is_path_or_url:
+        rare_syms = sum(1 for ch in t if ch in "`~$^|<>[]{}%!@#&*()+;=?")
+        if rare_syms >= 2 and not re.search(r"\s[a-z]{3,}\s", t):
+            return True
+        if "\\" in t and any(ch in t for ch in "`~$^|<>[]{}%!@"):
+            return True
     # High punctuation density (>40% non-alnum) without URL/path separator structure
     if not any(ch in t for ch in ("\\", "://", " ")):
         non_alnum = sum(1 for ch in t if not ch.isalnum())
         if non_alnum / max(1, len(t)) > 0.40:
             return True
-    # Short no-space mixed binary/opcode fragments (e.g. 'c3=aFL8L', 't'QQhh0B')
+    # Short no-space/compressed UPX tokens (e.g. 'c3=aFL8L', 'UJhcZHwpW',
+    # '6P8h?CHu', '0!LFH8vhE', 'MItMjh93&', 'J2\\0?.Z8', 'MFj7yaO\\ND(P',
+    # '8j0HV?Ihy', 'G1r7VA0e', 'EuCPO3Lf').
+    _is_clean_file = bool(re.search(r"\.(?:exe|dll|cpl|bat|cmd|ps1|vbs|scr|tmp|dat)$", t, re.I))
     if (
         len(t) <= 14
-        and not any(ch in t for ch in ("\\", "://", " "))
+        and not _is_path_or_url
+        and not _is_clean_file
+        and " " not in t
         and (
-            any(ch in t for ch in "'`[]{}<>|^~=$")
+            any(ch in t for ch in "'`[]{}<>|^~=$?!&()\\")
             or sum(1 for ch in t if not ch.isalnum()) >= 2
+            or (
+                sum(1 for ch in t if ch.isdigit()) >= 1
+                and sum(1 for ch in t if ch.isupper()) >= 2
+                and sum(1 for ch in t if ch.islower()) >= 2
+            )
+            or (
+                sum(1 for ch in t if ch.isupper()) >= 4
+                and sum(1 for ch in t if ch.islower()) >= 3
+                and re.search(r"[A-Z][a-z][A-Z]|[a-z][A-Z]{2}[a-z]", t)
+            )
         )
     ):
         return True
@@ -433,7 +472,7 @@ def _yara_body(rule_id: str, strings: list[str], imports: list[str],
     return "\n".join(lines)
 
 
-def _sigma_body(rule_id: str, dynamic: dict | None) -> str:
+def _sigma_body(rule_id: str, dynamic: dict | None, sha: str = "") -> str:
     """Build Sigma rule(s) from filtered dynamic network and process/behavior evidence."""
     net = (dynamic or {}).get("network_intel") or {}
     domains: set[str] = set()
@@ -452,6 +491,10 @@ def _sigma_body(rule_id: str, dynamic: dict | None) -> str:
                    "hollows_hunter", "procdump", "conhost.exe",
                    "c:\\samples\\", "c:\\winre\\", "/opt/samples/",
                    "[[unique]]", "ftp://%s")
+    _bare_interpreters = frozenset({
+        "python.exe", "pythonw.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+        "wscript.exe", "cscript.exe", "rundll32.exe", "regsvr32.exe", "conhost.exe",
+    })
     process_cmds: list[str] = []
     proc_source = (procmon.get("sample_process_creates")
                    or procmon.get("process_creates")
@@ -467,24 +510,30 @@ def _sigma_body(rule_id: str, dynamic: dict | None) -> str:
             cmd = str(item).strip()
         low_cmd = cmd.lower()
         if (cmd and cmd not in process_cmds
+                and low_cmd not in _bare_interpreters
+                and not is_os_or_frida_path(cmd)
                 and not any(tok in low_cmd for tok in _tool_noise)):
             process_cmds.append(cmd)
     file_targets: list[str] = []
+    _reg_key_re = re.compile(r"(?i)^(?:software|system|hklm|hkcu|hkcr|hku|hkey_[a-z_]+)\\")
     for src_list in (procmon.get("dropped_files_appdata") or (),
                      procmon.get("dropped_files") or (),
                      frida.get("decoded_paths") or ()):
         for item in src_list:
             val = (item.get("path") if isinstance(item, dict) else item) or ""
             val = str(val).strip()
-            if not val or is_os_or_frida_path(val) or _is_background_host(val):
+            low_val = val.lower()
+            if (not val or is_os_or_frida_path(val) or _is_background_host(val)
+                    or _reg_key_re.match(val)
+                    or any(tok in low_val for tok in _tool_noise)):
                 continue
             if val not in file_targets:
                 file_targets.append(val)
 
     rid_hex = hashlib.sha256(rule_id.encode()).hexdigest()[:16]
     docs: list[str] = []
-    if domains or (not process_cmds and not file_targets):
-        dns_sel = " | ".join(sorted(domains)[:10]) if domains else "null"
+    if domains:
+        dns_sel = " | ".join(sorted(domains)[:10])
         docs.append(f"""title: {rule_id} behavior
 id: {rid_hex}
 status: experimental
@@ -497,6 +546,36 @@ detection:
   selection:
     query:
       - "{dns_sel}"
+  condition: selection""")
+    elif not process_cmds and not file_targets:
+        hash_val = sha if re.fullmatch(r"[0-9a-fA-F]{64}", str(sha or "")) else "null"
+        if hash_val != "null":
+            docs.append(f"""title: {rule_id} behavior
+id: {rid_hex}
+status: experimental
+description: Generated deterministically by WinRE (hash-only fallback; no clean sample-specific dynamic paths/domains)
+author: WinRE pipeline
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    Hashes|contains:
+      - "SHA256={hash_val.lower()}"
+  condition: selection""")
+        else:
+            docs.append(f"""title: {rule_id} behavior
+id: {rid_hex}
+status: experimental
+description: Generated deterministically by WinRE from dynamic evidence
+author: WinRE pipeline
+logsource:
+  category: dns_query
+  product: windows
+detection:
+  selection:
+    query:
+      - "null"
   condition: selection""")
 
     if process_cmds or file_targets:
@@ -603,9 +682,13 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
     yara_body = _yara_body(rule_id, strings, imports, verdict_label=verdict_label)
     yara_path.write_text(yara_body, encoding="utf-8")
     sigma_path = out_dir / f"{rule_id}.yml"
-    sigma_body = _sigma_body(rule_id, dynamic)
+    sigma_body = _sigma_body(rule_id, dynamic, sha=sha)
     sigma_path.write_text(sigma_body, encoding="utf-8")
-    sigma_empty = ('- "null"' in sigma_body) and ("selection_proc:" not in sigma_body) and ("selection_file:" not in sigma_body)
+    sigma_empty = (
+        ('- "null"' in sigma_body or 'Hashes|contains:' in sigma_body)
+        and ("selection_proc:" not in sigma_body)
+        and ("selection_file:" not in sigma_body)
+    )
     sigma_selections = sigma_body.count("\n  selection")
 
     # honesty: a rule with no evidence can never match - say so loudly

@@ -172,10 +172,11 @@ def _malcat_capa(sample: str, timeout: int = 300):
     for m in matches:
         if not isinstance(m, dict):
             continue
+        cname = m.get("id") or m.get("name") or ""
         caps.append({
-            "name": m.get("id") or m.get("name") or "",
+            "name": cname,
             "mastrust": None,
-            "attack": _malcat_attack(m.get("attack")),
+            "attack": _remap_benign_capa_attack(cname, _malcat_attack(m.get("attack"))),
             "count": int(m.get("num_matches") or 0),
             "namespace": m.get("namespace"),
             "mbc": m.get("mbc") or [],
@@ -184,7 +185,14 @@ def _malcat_capa(sample: str, timeout: int = 300):
             "total": len(caps), "engine": "malcat-capa"}
 
 
-# Tool locations drift between FlareVM releases (2026 moved yara-x/upx/ilspycmd
+def _remap_benign_capa_attack(name: str, attack: list) -> list:
+    """Remap capa's misleading T1027.005 on generic stackstrings to T1027."""
+    if str(name or "").strip().lower() != "contain obfuscated stackstrings":
+        return attack
+    return [
+        a.replace("T1027.005", "T1027") if isinstance(a, str) and "T1027.005" in a else a
+        for a in (attack or [])
+    ]
 # and ships Ghidra under ProgramData) - resolve with fallbacks + PATH shims.
 CAPA_EXE = _first(os.environ.get("WINRE_CAPA"), r"C:\Tools\capa\capa.exe") or _which("capa.exe")
 DIEC_EXE = _first(os.environ.get("WINRE_DIEC"), r"C:\Tools\die\diec.exe") or _which("diec.exe")
@@ -255,8 +263,11 @@ def capa(sample: str, timeout: int = 900) -> dict:
         meta = rule.get("meta") or {}
         if meta.get("lib"):
             continue  # skip library rules
-        attacks = [f"{a.get('tactic')}:{a.get('technique')}"
-                   for a in (meta.get("attack") or [])]
+        attacks = _remap_benign_capa_attack(
+            rule_name,
+            [f"{a.get('tactic')}:{a.get('technique')}"
+             for a in (meta.get("attack") or [])],
+        )
         rules_hits.append({"name": rule_name,
                            "mastrust": meta.get("mastrust"),
                            "attack": attacks,
@@ -428,6 +439,8 @@ def lief_parse(sample: str, timeout: int = 300) -> dict:
                 "signer": signer,
                 "entrypoint": pe.OPTIONAL_HEADER.AddressOfEntryPoint,
                 "imports": imports,
+                "import_dll_count": len(imports),
+                "import_function_count": sum(len(x.get("functions") or []) for x in imports),
                 "sections": sections,
                 "signed": has_sig,
                 "post_cert_overlay_pe": post_cert_overlay_pe,
@@ -1324,19 +1337,46 @@ def xor_string_search(sample: str, max_results: int = 30,
     printable = set(range(0x20, 0x7F))
     is_pe_file = data[:2] == b"MZ"
     _indicator_re = re.compile(
-        r"(?i)(?:https?://|hkey_|\\windows\\|cmd\.exe|powershell|\.dll\b|\.exe\b|"
-        r"MZ.{1,80}PE\x00\x00|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b)"
+        r"(?i)(?:https?://|hkey_|\\currentversion\\|\\windows\\|cmd\.exe|"
+        r"powershell|\.dll\b|\.exe\b|MZ.{1,80}PE\x00\x00|this program|"
+        r"createremotethread|virtualalloc|winexec|user-agent|mozilla/)"
     )
-    _rare_punct_chars = set('`"!#$%&\'()*+<=>?@[]^{|}~')
-    _word_path_chars = set(
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _./:-\\"
-    )
+    _ipv4_re = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+    _clean_readable_re = re.compile(r"^[A-Za-z0-9_\\/:.\- ]+$")
+    _alpha_tok_re = re.compile(r"[A-Za-z]{5,}")
+    _rare_punct_chars = set('`"!#$%&\'()*+<=>?@[]^{|}~;')
     _vowels = set("aeiouAEIOU")
     deadline = _time.monotonic() + max(0.05, float(timeout or 0))
     timed_out = False
 
+    def _has_valid_public_ipv4(text: str) -> bool:
+        for m in _ipv4_re.finditer(text):
+            nums = [int(m.group(i)) for i in range(1, 5)]
+            if not all(0 <= n <= 255 for n in nums):
+                continue
+            if nums[0] in (0, 10, 127) or nums[0] >= 224:
+                continue
+            if nums[0] == 169 and nums[1] == 254:
+                continue
+            if nums[0] == 192 and nums[1] == 168:
+                continue
+            if nums[0] == 172 and 16 <= nums[1] <= 31:
+                continue
+            return True
+        return False
+
     def _has_indicator(text: str) -> bool:
-        return bool(_indicator_re.search(text))
+        return bool(_indicator_re.search(text)) or _has_valid_public_ipv4(text)
+
+    def _has_consistent_word(text: str) -> bool:
+        toks = re.findall(r"[A-Za-z]{3,}", text)
+        if not toks or not any(len(t) >= 5 for t in toks):
+            return False
+        for tok in toks:
+            if tok.islower() or tok.isupper() or tok.istitle():
+                continue
+            return False
+        return True
 
     def _is_quality_candidate(text: str, raw_slice: bytes, key: int, mode: str,
                               start_off: int) -> bool:
@@ -1345,41 +1385,75 @@ def xor_string_search(sample: str, max_results: int = 30,
         s_stripped = text.strip()
         if len(s_stripped) < 8 or len(set(s_stripped)) < 5:
             return False
-        is_ind = _has_indicator(s_stripped)
-        # Skip raw ASCII/plaintext shifted by ANY key/mode unless the decoded
-        # bytes yield a concrete high-value indicator (e.g. XOR-0x42 URL whose
-        # ciphertext also happens to land in 0x20..0x7E).
-        raw_printable = sum(1 for rb in raw_slice if rb in printable)
-        if raw_printable / len(raw_slice) >= 0.70 and not is_ind:
+        # Reject null-padded ASCII (e.g. 'edata\0\0\0' ^ 0x20 -> 'EDATA   ')
+        # unconditionally. For printable raw slices: reject shifted plaintext
+        # English/identifiers/indicators (e.g. 'advapi32.dll' ^ 0x11 ->
+        # 'dvapi32.dll'), while allowing genuine XORed URLs/paths whose
+        # ciphertext happens to contain symbol bytes in 0x20..0x7E.
+        if raw_slice.count(0) / len(raw_slice) >= 0.25:
             return False
-        # Reject key=0x20 (32) on null-padded ASCII/PE section headers
-        # (0x00 ^ 0x20 == ' ' flips 'edata\0\0\0' -> 'EDATA   ').
-        if mode == "xor" and key == 0x20:
-            null_cnt = raw_slice.count(0)
-            ascii_or_null = sum(1 for rb in raw_slice if rb == 0 or rb in printable)
-            if null_cnt / len(raw_slice) >= 0.25 or ascii_or_null / len(raw_slice) >= 0.70:
-                return False
+        raw_printable = sum(1 for rb in raw_slice if rb in printable)
+        raw_is_clean_text = False
+        if raw_printable / len(raw_slice) >= 0.60:
+            raw_text = bytes(rb if rb in printable else 0x20 for rb in raw_slice).decode("ascii", "ignore")
+            raw_clean = sum(1 for c in raw_text if c.isalnum() or c in " _./:-\\")
+            if raw_clean / max(1, len(raw_text)) >= 0.75 or _has_indicator(raw_text):
+                raw_is_clean_text = True
+        if raw_is_clean_text:
+            return False
         most_common = max(s_stripped.count(ch) for ch in set(s_stripped))
         if most_common / len(s_stripped) > 0.45:
+            return False
+        is_ind = _has_indicator(s_stripped)
+        if not is_ind and raw_printable / len(raw_slice) >= 0.60:
             return False
         # Skip PE header / section-table offsets unless a concrete indicator matched.
         if is_pe_file and start_off < 0x400 and not is_ind:
             return False
         if is_ind:
+            # Guard accidental `.dll`/`.exe` substring matches on rare-symbol soup
+            # (e.g. random bytes decoding to '!@#$.dll') or printable compressed streams
+            # (e.g. 'ugpax"#?u}}' ^ 0x11 -> 'dvapi32.dll'). Keep genuine XORed URLs/APIs
+            # whose ciphertext happens to land in 0x20..0x7E (e.g. ASCII ^ 0x42).
+            if sum(1 for c in s_stripped if c in _rare_punct_chars) > 1:
+                return False
+            _has_strong_ind = bool(
+                re.search(r"(?i)(?:https?://|hkey_|\\currentversion\\|\\windows\\|powershell|createremotethread|virtualalloc|winexec|user-agent|mozilla/|this program)", s_stripped)
+                or _has_valid_public_ipv4(s_stripped)
+            )
+            if not _has_strong_ind and raw_printable / len(raw_slice) >= 0.75:
+                return False
             return True
-        if len(s_stripped) < 10:
+        # Strict readable English/identifier gate for non-indicator strings.
+        if len(s_stripped) < 12:
             return False
-        word_ratio = sum(1 for c in s_stripped if c in _word_path_chars) / len(s_stripped)
-        rare_ratio = sum(1 for c in s_stripped if c in _rare_punct_chars) / len(s_stripped)
+        if re.search(r"(.)\1{3,}", s_stripped):
+            return False
+        if not _clean_readable_re.match(s_stripped):
+            return False
+        if any(c in _rare_punct_chars for c in s_stripped):
+            return False
+        letters_or_spaces = sum(1 for c in s_stripped if c.isalpha() or c == " ")
+        if letters_or_spaces / len(s_stripped) < 0.80:
+            return False
         alpha_chars = [c for c in s_stripped if c.isalpha()]
-        if not alpha_chars:
+        if len(alpha_chars) < 8:
             return False
         vowel_ratio = sum(1 for c in alpha_chars if c in _vowels) / len(alpha_chars)
-        return (
-            word_ratio >= 0.80
-            and rare_ratio <= 0.10
-            and 0.15 <= vowel_ratio <= 0.65
-        )
+        if not (0.18 <= vowel_ratio <= 0.65):
+            return False
+        # Reject high-entropy pseudo-word collisions (e.g. 'zeqrzdqw...',
+        # 'qnzoqoznqn...') that lack natural English/identifier structure.
+        alpha_low = "".join(c.lower() for c in alpha_chars)
+        if re.search(r"[bcdfghjklmnpqrstvwxyz]{5,}", alpha_low):
+            return False
+        if len(re.findall(r"q(?!u)", alpha_low)) >= 2:
+            return False
+        # Reject repetitive 2-char/3-char byte-pattern artifacts
+        grams = [alpha_low[i:i + 3] for i in range(max(0, len(alpha_low) - 2))]
+        if grams and (len(set(grams)) / len(grams)) < 0.65:
+            return False
+        return _has_consistent_word(s_stripped)
 
     def _scan_keyed(key: int, mode: str):
         nonlocal timed_out
@@ -1400,19 +1474,31 @@ def xor_string_search(sample: str, max_results: int = 30,
                 d = ((b << 5) | (b >> 3)) & 0xFF
             else:
                 d = b
-            if d in printable:
+            if d in printable and not (mode == "xor" and b == 0):
                 if not cur:
                     start = i
                 cur.append(d)
             else:
                 if len(cur) >= 8:
                     raw_slice = data[start:start + len(cur)]
-                    s = bytes(cur).decode("ascii")
-                    if _is_quality_candidate(s, raw_slice, key, mode, start):
-                        hits.append({"offset": start, "mode": mode,
-                                     "key": key, "string": s[:120]})
-                        if len(hits) >= max_results:
-                            return hits
+                    if mode == "xor" and 0x20 <= key < 0x7F:
+                        ltrim = 0
+                        while ltrim < len(raw_slice) and raw_slice[ltrim] == 0:
+                            ltrim += 1
+                        rtrim = len(raw_slice)
+                        while rtrim > ltrim and raw_slice[rtrim - 1] == 0:
+                            rtrim -= 1
+                        raw_slice = raw_slice[ltrim:rtrim]
+                        cur_trimmed = cur[ltrim:rtrim]
+                    else:
+                        cur_trimmed = cur
+                    if len(cur_trimmed) >= 8:
+                        s = bytes(cur_trimmed).decode("ascii")
+                        if _is_quality_candidate(s, raw_slice, key, mode, start):
+                            hits.append({"offset": start, "mode": mode,
+                                         "key": key, "string": s[:120]})
+                            if len(hits) >= max_results:
+                                return hits
                 cur = []
         if len(cur) >= 8 and len(hits) < max_results:
             raw_slice = data[start:start + len(cur)]
