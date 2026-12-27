@@ -32,7 +32,8 @@
 param(
     [string]$FlareHost = $env:FLARE_HOST,
     [string]$User = $env:FLARE_USER,
-    [string]$SshKey = $env:FLARE_SSH_KEY
+    [string]$SshKey = $env:FLARE_SSH_KEY,
+    [int]$SshPort = 0
 )
 
 $ErrorActionPreference = "Continue"
@@ -51,7 +52,32 @@ if (Test-Path $dotenvPath) {
 if (-not $FlareHost) { $FlareHost = if ($env:FLARE_HOST) { $env:FLARE_HOST } else { $dotenv["FLARE_HOST"] } }
 if (-not $User) { $User = if ($env:FLARE_USER) { $env:FLARE_USER } else { $dotenv["FLARE_USER"] } }
 if (-not $SshKey) { $SshKey = if ($env:FLARE_SSH_KEY) { $env:FLARE_SSH_KEY } else { $dotenv["FLARE_SSH_KEY"] } }
+if ($SshPort -le 0) {
+    $rawPort = if ($env:FLARE_SSH_PORT) { $env:FLARE_SSH_PORT } else { $dotenv["FLARE_SSH_PORT"] }
+    $parsedPort = 0
+    if ($rawPort -and [int]::TryParse($rawPort, [ref]$parsedPort) -and $parsedPort -gt 0) { $SshPort = $parsedPort }
+    else { $SshPort = 22 }
+}
 if (-not $User) { $User = "FLARE-VM" }
+
+$script:SshCommon = @("-p", "$SshPort", "-i", $SshKey, "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+$script:ScpCommon = @("-P", "$SshPort", "-i", $SshKey, "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15")
+
+# Fast upfront SSH check BEFORE downloading large archives
+if ($FlareHost) {
+    if (-not $SshKey -or -not (Test-Path $SshKey)) {
+        Write-Host "[FAIL] FLARE_SSH_KEY missing or not found: '$SshKey'" -ForegroundColor Red
+        Write-Host "       Generate a key and add it to FlareVM C:\ProgramData\ssh\administrators_authorized_keys, then retry." -ForegroundColor Yellow
+        exit 1
+    }
+    ssh @script:SshCommon "${User}@${FlareHost}" "echo WINRE_SSH_OK" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[FAIL] Cannot reach ${User}@${FlareHost}:${SshPort} via BatchMode SSH." -ForegroundColor Red
+        Write-Host "       Verify host-only network, sshd service, firewall TCP/${SshPort}, and C:\ProgramData\ssh\administrators_authorized_keys ACLs." -ForegroundColor Yellow
+        exit 1
+    }
+    Write-Host "  [OK ] SSH reachable: ${User}@${FlareHost}:${SshPort}" -ForegroundColor Green
+}
 
 function Get-File([string]$url, [string]$out) {
     if (Test-Path $out) { Write-Host "  [SKIP] $(Split-Path $out -Leaf) (exists)" -ForegroundColor DarkGray; return $true }
@@ -71,7 +97,7 @@ function Get-VmHas([string[]]$paths) {
     $json = ConvertTo-Json @($paths) -Compress
     $body = "`$paths = ConvertFrom-Json '$json'; for (`$i = 0; `$i -lt `$paths.Count; `$i++) { if (Test-Path -LiteralPath `$paths[`$i]) { 'EX' + `$i } }"
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
-    $sshArgs = @("-i", $SshKey, "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes")
+    $sshArgs = $script:SshCommon
     $out = ssh @sshArgs "${User}@${FlareHost}" "powershell -NoProfile -EncodedCommand $enc" 2>$null
     $has = @{}
     for ($i = 0; $i -lt $paths.Count; $i++) { $has[$paths[$i]] = $false }
@@ -96,6 +122,7 @@ $vmHas = Get-VmHas @(
     "C:\Tools\malcat\bin",
     "C:\Tools\radare2\radare2.exe",
     "C:\Tools\zig\zig.exe",
+    "C:\Tools\yara-rules",
     "C:\Program Files\IDA Professional 9.3\idat.exe",
     "C:\ProgramData\chocolatey\lib\ghidra\tools"
 )
@@ -272,30 +299,128 @@ else {
     } catch { Write-Host "  [WARN] radare2 download failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 }
 
+# --- Public zero-internal/ assets: cadre-pe-loader & curated yara-rules -------
+$cadreDst = Join-Path $stage "cadre-pe-loader"
+if (-not (Test-Path (Join-Path $cadreDst "extension.properties"))) {
+    $cadreCandidates = @(
+        (Join-Path $repo "internal\reapply\cadre-pe-loader"),
+        (Join-Path (Split-Path -Parent $repo) "RevAI\extensions\cadre-pe-loader")
+    )
+    $cadreLocal = $cadreCandidates | Where-Object { Test-Path (Join-Path $_ "extension.properties") } | Select-Object -First 1
+    if ($cadreLocal) {
+        New-Item -ItemType Directory -Force -Path $cadreDst | Out-Null
+        Copy-Item (Join-Path $cadreLocal "*") $cadreDst -Recurse -Force
+        Write-Host "  [OK] cadre-pe-loader staged (from $cadreLocal)" -ForegroundColor Green
+    } else {
+        Write-Host "  [GET ] cadre-pe-loader from public Ganron007/RevAI ..."
+        $revaiRef = if ($env:WINRE_REVAI_REF) { $env:WINRE_REVAI_REF } else { "main" }
+        $revaiZip = Join-Path $stage "_revai_cadre_loader.zip"
+        if (Get-File "https://github.com/Ganron007/RevAI/archive/refs/heads/${revaiRef}.zip" $revaiZip) {
+            $rx = Join-Path $stage "_revai_ext_x"
+            Remove-Item $rx -Recurse -Force -EA SilentlyContinue
+            try {
+                Expand-Archive -Path $revaiZip -DestinationPath $rx -Force
+                $extSrc = Get-ChildItem $rx -Directory -Recurse -Filter "cadre-pe-loader" | Select-Object -First 1
+                if ($extSrc -and (Test-Path (Join-Path $extSrc.FullName "extension.properties"))) {
+                    New-Item -ItemType Directory -Force -Path $cadreDst | Out-Null
+                    Copy-Item (Join-Path $extSrc.FullName "*") $cadreDst -Recurse -Force
+                    Write-Host "  [OK] cadre-pe-loader staged (from public GitHub Ganron007/RevAI@$revaiRef)" -ForegroundColor Green
+                }
+            } finally {
+                Remove-Item $rx -Recurse -Force -EA SilentlyContinue
+            }
+        }
+    }
+} else {
+    Write-Host "  [SKIP] cadre-pe-loader (cached)" -ForegroundColor DarkGray
+}
+
+$yaraRulesDst = Join-Path $stage "yara-rules"
+if ($vmHas["C:\Tools\yara-rules"]) {
+    Write-Host "  [SKIP] yara-rules (FlareVM provides C:\Tools\yara-rules)" -ForegroundColor DarkGray
+} elseif (-not (Test-Path $yaraRulesDst)) {
+    $yrLocal = Join-Path $repo "internal\reapply\rules\yara-rules"
+    if (Test-Path $yrLocal) {
+        New-Item -ItemType Directory -Force -Path $yaraRulesDst | Out-Null
+        Copy-Item (Join-Path $yrLocal "*") $yaraRulesDst -Recurse -Force
+        Write-Host "  [OK] yara-rules staged (from internal\reapply\rules\yara-rules)" -ForegroundColor Green
+    } else {
+        Write-Host "  [GET ] public YARA ruleset (Yara-Rules/rules) ..."
+        $yrClone = Join-Path $stage "_yara_rules_src"
+        Remove-Item $yrClone -Recurse -Force -EA SilentlyContinue
+        try {
+            git clone --depth 1 https://github.com/Yara-Rules/rules.git $yrClone 2>$null
+            if (Test-Path (Join-Path $yrClone "malware")) {
+                New-Item -ItemType Directory -Force -Path $yaraRulesDst | Out-Null
+                Get-ChildItem (Join-Path $yrClone "malware") -Filter "*.yar" -File |
+                    Where-Object { $_.Name -notmatch '_index\.yar$|^index\.yar$' } |
+                    Select-Object -First 60 |
+                    ForEach-Object { Copy-Item $_.FullName (Join-Path $yaraRulesDst $_.Name) -Force }
+                $cnt = @(Get-ChildItem $yaraRulesDst -Filter "*.yar" -File -EA SilentlyContinue).Count
+                Write-Host "  [OK] yara-rules staged ($cnt public malware .yar files)" -ForegroundColor Green
+            } else {
+                Write-Host "  [WARN] public YARA rules clone failed - copy .yar files into C:\Tools\yara-rules manually" -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "  [WARN] YARA rules download failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        } finally {
+            Remove-Item $yrClone -Recurse -Force -EA SilentlyContinue
+        }
+    }
+}
+
 # --- SQL-first artifacts (Ghidra SQL + IDA SQL) --------------------------------
-# idasql is a FREE public release (github.com/allthingsida/idasql) - the archive
-# is version-matched to the installed IDA (9.2/9.3/9.4). We stage the CLI as
-# idasql.exe plus the raw zip for reference. The Ghidra side (LibGhidraHost
-# extension + ghidrasql 0.0.6) is built once on a build VM and kept in
-# internal\reapply\sql (gitignored) - see docs\SQL-GHIDRA.md for the build path.
+# idasql is a FREE public release (github.com/allthingsida/idasql).
+# LibGhidraHost.zip & ghidrasql.exe check internal\reapply\sql first, then query
+# public GitHub Releases API (0xeb/ghidrasql, 0xeb/libghidra) automatically.
+# If upstream lacks a prebuilt Windows asset for your Ghidra version, follow
+# docs\SQL-GHIDRA.md (Ghidra Gradle wrapper build instructions).
 $sqlSrc = Join-Path $repo "internal\reapply\sql"
 $sqlStage = Join-Path $stage "sql"
 New-Item -ItemType Directory -Force -Path $sqlStage | Out-Null
-foreach ($f in @("LibGhidraHost.zip", "ghidrasql.exe")) {
+$localSqlAssets = @(
+    @{ file = "LibGhidraHost.zip"; slug = "0xeb/libghidra"; pattern = 'LibGhidraHost.*\.zip$' },
+    @{ file = "ghidrasql.exe";     slug = "0xeb/ghidrasql"; pattern = 'ghidrasql.*(win|windows).*\.zip$|ghidrasql\.exe$' }
+)
+foreach ($spec in $localSqlAssets) {
+    $f = $spec.file
+    $dstF = Join-Path $sqlStage $f
     $srcF = Join-Path $sqlSrc $f
-    if (Test-Path $srcF) {
-        Copy-Item $srcF (Join-Path $sqlStage $f) -Force
+    if (Test-Path $dstF) {
+        Write-Host "  [SKIP] $f (cached)" -ForegroundColor DarkGray
+    } elseif (Test-Path $srcF) {
+        Copy-Item $srcF $dstF -Force
         Write-Host "  [OK] $f staged (from internal\reapply\sql)" -ForegroundColor Green
     } else {
-        Write-Host "  [WARN] $f missing in internal\reapply\sql - build it (docs\SQL-GHIDRA.md)" -ForegroundColor Yellow
+        $tmpAsset = Join-Path $sqlStage ("_tmp_" + $f + ".dl")
+        if (Get-GitHubAsset $spec.slug "latest" $spec.pattern $tmpAsset) {
+            if ($tmpAsset -match '\.zip$' -and $f -eq "ghidrasql.exe") {
+                $gx = Join-Path $stage "_ghidrasql_x"
+                Remove-Item $gx -Recurse -Force -EA SilentlyContinue
+                Expand-Archive -Path $tmpAsset -DestinationPath $gx -Force
+                $gexe = Get-ChildItem $gx -Recurse -Filter "ghidrasql.exe" | Select-Object -First 1
+                if ($gexe) { Copy-Item $gexe.FullName $dstF -Force }
+                Remove-Item $gx -Recurse -Force -EA SilentlyContinue
+                Remove-Item $tmpAsset -Force -EA SilentlyContinue
+            } else {
+                Move-Item $tmpAsset $dstF -Force
+            }
+            if (Test-Path $dstF) { Write-Host "  [OK] $f staged (public GitHub release $($spec.slug))" -ForegroundColor Green }
+        } else {
+            Write-Host "  [WARN] $f has no prebuilt Windows release on $($spec.slug)." -ForegroundColor Yellow
+            Write-Host "         Build once using Ghidra's Gradle wrapper (see docs\SQL-GHIDRA.md):" -ForegroundColor DarkGray
+            Write-Host "           cd libghidra\ghidra-extension && <GHIDRA>\support\gradle\gradlew.bat installExtension -PGHIDRA_INSTALL_DIR=<GHIDRA>" -ForegroundColor DarkGray
+        }
     }
 }
 $idasqlZip = Get-ChildItem $sqlSrc -Filter "idasql-v*-ida93.zip" -EA SilentlyContinue | Select-Object -First 1
 if (-not $idasqlZip) {
-    $u = "https://github.com/allthingsida/idasql/releases/download/v0.0.18.1/idasql-v0.0.18.1-ida93.zip"
     $out = Join-Path $sqlStage "idasql-v0.0.18.1-ida93.zip"
-    Write-Host "  [GET ] idasql (IDA 9.3 build) ..."
-    try { Invoke-WebRequest -Uri $u -OutFile $out -UseBasicParsing -TimeoutSec 600 } catch { Write-Host "  [FAIL] idasql download: $($_.Exception.Message)" -ForegroundColor Yellow }
+    if (-not (Get-GitHubAsset "allthingsida/idasql" "latest" 'ida93\.zip$' $out)) {
+        $u = "https://github.com/allthingsida/idasql/releases/download/v0.0.18.1/idasql-v0.0.18.1-ida93.zip"
+        Write-Host "  [GET ] idasql (IDA 9.3 build) ..."
+        try { Invoke-WebRequest -Uri $u -OutFile $out -UseBasicParsing -TimeoutSec 600 } catch { Write-Host "  [FAIL] idasql download: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
     $idasqlZip = Get-Item $out -EA SilentlyContinue
 } else {
     Copy-Item $idasqlZip.FullName (Join-Path $sqlStage $idasqlZip.Name) -Force
@@ -317,27 +442,22 @@ if (-not $FlareHost) { Write-Host "[WARN] FLARE_HOST not set - staging locally o
 else {
     # BatchMode matters: without it a rejected key makes scp prompt for a
     # password and hang forever inside a non-interactive chain
-    $scpArgs = @("-i", $SshKey, "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes")
+    $sshArgs = $script:SshCommon
+    $scpArgs = $script:ScpCommon
     $dirStageFailed = @()
-    ssh @scpArgs "${User}@${FlareHost}" "cmd /c if not exist C:\Tools-staged mkdir C:\Tools-staged" 2>$null | Out-Null
+    ssh @sshArgs "${User}@${FlareHost}" "cmd /c if not exist C:\Tools-staged mkdir C:\Tools-staged" 2>$null | Out-Null
     Get-ChildItem $stage -File | ForEach-Object {
         scp @scpArgs $_.FullName "${User}@${FlareHost}:C:/Tools-staged/" 2>$null
         Write-Host "  staged: $($_.Name)"
     }
-    # DIRECTORIES as well: capa-rules and x64dbg-mcp-server are cloned, not
-    # downloaded as files. Only -File was shipped, so the VM never received
-    # them while NEXT STEPS below promised both - and the census then failed
-    # on exactly what this script claimed it had staged (code audit
-    # 2026-09-28, CRITICAL).
-    Get-ChildItem $stage -Directory | ForEach-Object {
-        ssh @scpArgs "${User}@${FlareHost}" "cmd /c if not exist C:\Tools-staged\$($_.Name) mkdir C:\Tools-staged\$($_.Name)" 2>$null | Out-Null
-        scp @scpArgs "$($_.FullName)/*" "${User}@${FlareHost}:C:/Tools-staged/$($_.Name)/" 2>$null
+    Get-ChildItem $stage -Directory | Where-Object { $_.Name -ne "sql" } | ForEach-Object {
+        ssh @sshArgs "${User}@${FlareHost}" "cmd /c if not exist C:\Tools-staged\$($_.Name) mkdir C:\Tools-staged\$($_.Name)" 2>$null | Out-Null
+        scp @scpArgs -r "$($_.FullName)\*" "${User}@${FlareHost}:C:/Tools-staged/$($_.Name)/" 2>$null
         if ($LASTEXITCODE -ne 0) { $dirStageFailed += $_.Name }
         Write-Host "  staged dir: $($_.Name)"
     }
-    # SQL-first artifacts keep their own subdir (setup looks there first)
     if (Test-Path $sqlStage) {
-        ssh @scpArgs "${User}@${FlareHost}" "cmd /c mkdir C:\Tools-staged\sql" 2>$null | Out-Null
+        ssh @sshArgs "${User}@${FlareHost}" "cmd /c if not exist C:\Tools-staged\sql mkdir C:\Tools-staged\sql" 2>$null | Out-Null
         Get-ChildItem $sqlStage -File | ForEach-Object {
             scp @scpArgs $_.FullName "${User}@${FlareHost}:C:/Tools-staged/sql/" 2>$null
             Write-Host "  staged: sql\$($_.Name)"

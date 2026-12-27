@@ -15,7 +15,7 @@
       powershell -ExecutionPolicy Bypass -File C:\WinRE\install\verify-flarevm.ps1
 #>
 param(
-    [string]$LegacyAnalysisGatewayAddress = "192.168.77.43"
+    [string]$LegacyAnalysisGatewayAddress = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -371,36 +371,44 @@ if (Test-Path $plug64) { Ok "MCP plugin dp64 -> $plug64" }
 else { Fail "x64dbg MCP dp64 plugin missing ($plug64) - :9094 cannot bind" }
 if (Test-Path $plug32) { Ok "MCP plugin dp32 -> $plug32" }
 else { Warn "MCP plugin dp32 missing ($plug32) - x32dbg debug loop unavailable" }
-Write-Host "`n--- VMnet2 guest networking ---"
-$legacyGateway = [System.Net.IPAddress]::Parse($LegacyAnalysisGatewayAddress).ToString()
-$gatewayOctets = $legacyGateway.Split('.')
-$vmnetPrefix = ($gatewayOctets[0..2] -join '.') + '.'
-$analysisAddress = Get-NetIPAddress -AddressFamily IPv4 -Type Unicast -ErrorAction SilentlyContinue |
-    Where-Object { $_.IPAddress.StartsWith($vmnetPrefix) -and $_.PrefixLength -eq 24 } |
-    Select-Object -First 1
-if (-not $analysisAddress) {
-    Fail "VMnet2 /24 address not found; connect the analysis adapter before verification"
-} else {
+Write-Host "`n--- Host-only guest networking ---"
+if (-not $LegacyAnalysisGatewayAddress) {
     $activeDefaults = @(Get-NetRoute -PolicyStore ActiveStore -AddressFamily IPv4 `
         -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue)
-    if (@($activeDefaults | Where-Object NextHop -eq $legacyGateway).Count -eq 0) {
-        Ok "no forced default route through legacy REMnux address $legacyGateway"
-    } else {
-        Fail "legacy REMnux default route $legacyGateway remains; rerun setup-flarevm.ps1"
-    }
     $routeSummary = if ($activeDefaults.Count) { ($activeDefaults | ForEach-Object NextHop) -join ", " } else { "none" }
     Ok "preserved existing default route(s): $routeSummary"
-    $dns = (Get-DnsClientServerAddress -InterfaceIndex $analysisAddress.InterfaceIndex `
-        -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
-    $adapter = Get-NetAdapter -InterfaceIndex $analysisAddress.InterfaceIndex -ErrorAction SilentlyContinue
-    $adapterGuid = if ($adapter) { ([Guid]$adapter.InterfaceGuid).ToString("B") } else { "" }
-    $tcpipKey = if ($adapterGuid) { "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$adapterGuid" } else { "" }
-    $registryDns = if ($tcpipKey -and (Test-Path -LiteralPath $tcpipKey)) {
-        (Get-ItemProperty -LiteralPath $tcpipKey -Name NameServer -ErrorAction SilentlyContinue).NameServer
-    } else { $null }
-    if ($dns -notcontains $legacyGateway -and $registryDns -ne $legacyGateway) {
-        Ok "DNS does not point to REMnux; guest resolver configuration is independent"
-    } else { Fail "legacy REMnux DNS configuration remains; rerun setup-flarevm.ps1" }
+    Info "no -LegacyAnalysisGatewayAddress passed; skipping legacy REMnux gateway migration check"
+} else {
+    $legacyGateway = [System.Net.IPAddress]::Parse($LegacyAnalysisGatewayAddress).ToString()
+    $gatewayOctets = $legacyGateway.Split('.')
+    $vmnetPrefix = ($gatewayOctets[0..2] -join '.') + '.'
+    $analysisAddress = Get-NetIPAddress -AddressFamily IPv4 -Type Unicast -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress.StartsWith($vmnetPrefix) -and $_.PrefixLength -eq 24 } |
+        Select-Object -First 1
+    if (-not $analysisAddress) {
+        Fail "Host-only /24 address not found in $vmnetPrefix; connect the analysis adapter before verification"
+    } else {
+        $activeDefaults = @(Get-NetRoute -PolicyStore ActiveStore -AddressFamily IPv4 `
+            -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue)
+        if (@($activeDefaults | Where-Object NextHop -eq $legacyGateway).Count -eq 0) {
+            Ok "no forced default route through legacy REMnux address $legacyGateway"
+        } else {
+            Fail "legacy REMnux default route $legacyGateway remains; rerun setup-flarevm.ps1"
+        }
+        $routeSummary = if ($activeDefaults.Count) { ($activeDefaults | ForEach-Object NextHop) -join ", " } else { "none" }
+        Ok "preserved existing default route(s): $routeSummary"
+        $dns = (Get-DnsClientServerAddress -InterfaceIndex $analysisAddress.InterfaceIndex `
+            -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+        $adapter = Get-NetAdapter -InterfaceIndex $analysisAddress.InterfaceIndex -ErrorAction SilentlyContinue
+        $adapterGuid = if ($adapter) { ([Guid]$adapter.InterfaceGuid).ToString("B") } else { "" }
+        $tcpipKey = if ($adapterGuid) { "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$adapterGuid" } else { "" }
+        $registryDns = if ($tcpipKey -and (Test-Path -LiteralPath $tcpipKey)) {
+            (Get-ItemProperty -LiteralPath $tcpipKey -Name NameServer -ErrorAction SilentlyContinue).NameServer
+        } else { $null }
+        if ($dns -notcontains $legacyGateway -and $registryDns -ne $legacyGateway) {
+            Ok "DNS does not point to REMnux; guest resolver configuration is independent"
+        } else { Fail "legacy REMnux DNS configuration remains; rerun setup-flarevm.ps1" }
+    }
 }
 
 $legacyNetworkRules = @(

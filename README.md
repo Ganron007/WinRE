@@ -48,13 +48,17 @@ allows one gated execution per verified restore.
 
 Read the deployment and safety requirements before connecting a FlareVM:
 
-1. [Prerequisites](docs/PREREQUISITES.md)
-2. [Install](docs/INSTALL.md)
+1. [Prerequisites](docs/PREREQUISITES.md) — 7-category checklist before setup
+2. [Install](docs/INSTALL.md) — guided wizard (`install\setup-winre.ps1`) for Standalone & Combined (Order A / Order B)
 3. [Operate the pipeline](docs/OPERATE.md)
 
-From the control-plane checkout, install the Python dependencies listed in
-`docs/INSTALL.md`, copy `.env.template` to `.env`, and configure the FlareVM
-SSH connection. An LLM endpoint is needed for agentic analysis and for the
+From the control-plane checkout on Windows, launch the guided wizard:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1
+```
+
+Or run manually from `.env.template` as shown in `docs/INSTALL.md`. An LLM endpoint is needed for agentic analysis and for the
 claim-level report review required by a green audit. The static checklist itself
 does not make agentic analysis calls. `--dry-llm` disables all LLM calls and
 leaves the claim review not requested, so the run is intentionally not green.

@@ -32,8 +32,8 @@ param(
     [switch]$NonInteractive,
     [switch]$KeepUAC,
     [switch]$DisableUAC,  # legacy no-op: UAC-off is now the default
-    [string]$LegacyAnalysisGatewayAddress = "192.168.77.43",
-    [string]$OriginalHostOnlyGatewayAddress = "192.168.77.1",
+    [string]$LegacyAnalysisGatewayAddress = "",
+    [string]$OriginalHostOnlyGatewayAddress = "",
     [string]$AnalysisInterfaceAlias = ""
 )
 
@@ -662,6 +662,13 @@ elseif (Test-Path "C:\Tools-staged\radare2.zip") {
         Remove-Item $tmp -Recurse -Force -EA SilentlyContinue
     }
 }
+if (-not (Test-Path "C:\Tools\yara-rules") -and (Test-Path "C:\Tools-staged\yara-rules")) {
+    Act "install staged YARA rules -> C:\Tools\yara-rules"
+    if (-not $CheckMode) {
+        New-Item -ItemType Directory -Force -Path "C:\Tools\yara-rules" | Out-Null
+        Copy-Item "C:\Tools-staged\yara-rules\*" "C:\Tools\yara-rules" -Recurse -Force
+    }
+}
 foreach ($t in @(
         @("capa (REQUIRED free; pip fallback auto-used)", @("C:\Tools\capa\capa.exe"), @("capa.exe")),
         @("capa-rules dir (REQUIRED free; mandiant/capa-rules)", @("C:\Tools\capa-rules"), @()),
@@ -793,16 +800,31 @@ if (Test-Path $x64) {
 
 # --- VMnet2 guest networking --------------------------------------------------
 # Flare stays a standalone Windows analysis guest. Preserve its route/DNS
-# configuration; remove only the legacy .43 route/resolver written by the old
-# gateway deployment. If that was the only route, restore the lab's previously
-# observed host-only gateway (.1); otherwise preserve the routes as configured.
+# configuration; remove only a legacy gateway route/resolver if explicitly
+# supplied via -LegacyAnalysisGatewayAddress.
 $networkRulePrefix = "WinRE isolated analysis network"
 if ($CheckMode) {
-    Act "preserve Flare's route/DNS, remove legacy .43 route/peer rules, and permit VMnet2 SSH/x64dbg from LocalSubnet"
+    Act "preserve Flare's route/DNS, remove legacy gateway rules if configured, and permit host-only SSH/x64dbg from LocalSubnet"
+} elseif (-not $LegacyAnalysisGatewayAddress) {
+    try {
+        $activeDefaults = @(Get-NetRoute -PolicyStore ActiveStore -AddressFamily IPv4 `
+            -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue)
+        if ($activeDefaults) {
+            $routeSummary = ($activeDefaults | ForEach-Object { $_.NextHop }) -join ", "
+            Ok "preserved existing default route(s): $routeSummary"
+        } else {
+            Ok "no default route is configured (air-gapped host-only mode)"
+        }
+        Ok "no legacy gateway address specified; skipping legacy route/DNS migration"
+    } catch {
+        Warn "could not inspect guest routes: $($_.Exception.Message)"
+    }
 } else {
     try {
         $legacyGateway = [System.Net.IPAddress]::Parse($LegacyAnalysisGatewayAddress).ToString()
-        $originalHostOnlyGateway = [System.Net.IPAddress]::Parse($OriginalHostOnlyGatewayAddress).ToString()
+        $originalHostOnlyGateway = if ($OriginalHostOnlyGatewayAddress) {
+            [System.Net.IPAddress]::Parse($OriginalHostOnlyGatewayAddress).ToString()
+        } else { "" }
         $gatewayOctets = $legacyGateway.Split('.')
         $vmnetPrefix = ($gatewayOctets[0..2] -join '.') + '.'
         $candidateAddresses = @(Get-NetIPAddress -AddressFamily IPv4 -Type Unicast -ErrorAction Stop |
@@ -835,9 +857,13 @@ if ($CheckMode) {
             $routeSummary = ($activeDefaults | ForEach-Object { $_.NextHop }) -join ", "
             Ok "preserved existing default route(s): $routeSummary"
         } elseif ($removedLegacyDefault -and $ifIndex) {
-            New-NetRoute -DestinationPrefix "0.0.0.0/0" -InterfaceIndex $ifIndex `
-                -NextHop $originalHostOnlyGateway -RouteMetric 25 -ErrorAction Stop | Out-Null
-            Ok "restored the previously observed host-only default route through $originalHostOnlyGateway after removing legacy .43"
+            if ($originalHostOnlyGateway) {
+                New-NetRoute -DestinationPrefix "0.0.0.0/0" -InterfaceIndex $ifIndex `
+                    -NextHop $originalHostOnlyGateway -RouteMetric 25 -ErrorAction Stop | Out-Null
+                Ok "restored the host-only default route through $originalHostOnlyGateway after removing legacy $legacyGateway"
+            } else {
+                Ok "removed legacy $legacyGateway default route; no fallback gateway specified"
+            }
         } else {
             Ok "no default route is configured; no route was created"
         }
@@ -961,6 +987,13 @@ if ($CheckMode) {
     if (-not $dbgBlocks) { Ok "no debugger auto-block rule present" }
 }
 
+if (-not (Test-Path "C:\Tools\yara-rules") -and (Test-Path "C:\Tools-staged\yara-rules")) {
+    Act "install staged YARA rules -> C:\Tools\yara-rules"
+    if (-not $CheckMode) {
+        New-Item -ItemType Directory -Force -Path "C:\Tools\yara-rules" | Out-Null
+        Copy-Item "C:\Tools-staged\yara-rules\*" "C:\Tools\yara-rules" -Recurse -Force
+    }
+}
 foreach ($t in @(@("FakeNet-NG (REQUIRED free)", @("C:\Tools\fakenet\fakenet3.5\fakenet.exe"), @("fakenet.exe")),
                  @("Procmon (REQUIRED free)", @("C:\Tools\sysinternals\Procmon64.exe"), @("Procmon64.exe")),
                  @("procdump", @("C:\Tools\sysinternals\Procdump64.exe", "C:\Tools\sysinternals\procdump64.exe"), @("procdump64.exe")),

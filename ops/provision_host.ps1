@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     provision_host.ps1 - provision the CONTROL PLANE (the analysis host).
@@ -35,6 +35,7 @@ param(
     [string]$FlareHost = $env:FLARE_HOST,
     [string]$User      = $env:FLARE_USER,
     [string]$SshKey    = $env:FLARE_SSH_KEY,
+    [int]$SshPort      = 0,
     [string]$RulesDest = "C:\Tools\yara-rules",
     [switch]$Check
 )
@@ -59,6 +60,14 @@ if (Test-Path $dotenvPath) {
 if (-not $FlareHost) { $FlareHost = $env:FLARE_HOST }
 if (-not $User)      { $User      = $env:FLARE_USER }
 if (-not $SshKey)    { $SshKey    = $env:FLARE_SSH_KEY }
+if ($SshPort -le 0) {
+    $envPort = 0
+    if ($env:FLARE_SSH_PORT -and [int]::TryParse($env:FLARE_SSH_PORT, [ref]$envPort) -and $envPort -gt 0) {
+        $SshPort = $envPort
+    } else {
+        $SshPort = 22
+    }
+}
 
 function Ok($m)   { Write-Host "  [OK]     $m" -ForegroundColor Green }
 function Skip($m) { Write-Host "  [skip]   $m" -ForegroundColor DarkGray }
@@ -114,11 +123,18 @@ foreach ($p in $pipPkgs) {
 # ---------------------------------------------------------------- the rules
 # The FlareVM holds the curated set and is the authority for it. Copy it here
 # rather than re-downloading: the box is air-gapped, so this is the only path.
+$localProvisionRules = Join-Path $repo "dist\provision\yara-rules"
 if (Test-Path $RulesDest) {
     $n = @(Get-ChildItem $RulesDest -Recurse -File -EA SilentlyContinue).Count
     Ok "rules already staged at $RulesDest ($n files)"
 } elseif ($Check) {
     Bad "no curated YARA rules at $RulesDest"
+} elseif (Test-Path $localProvisionRules) {
+    "  .... copying public YARA rules from dist\provision\yara-rules -> $RulesDest"
+    New-Item -ItemType Directory -Force -Path $RulesDest | Out-Null
+    Copy-Item (Join-Path $localProvisionRules "*") $RulesDest -Recurse -Force
+    $n = @(Get-ChildItem $RulesDest -Recurse -File -EA SilentlyContinue).Count
+    Ok "rules staged at $RulesDest ($n files)"
 } else {
     if (-not $FlareHost -or -not $SshKey) {
         Bad "cannot fetch rules: FLARE_HOST / FLARE_SSH_KEY not set (they live in .env)"
@@ -126,7 +142,7 @@ if (Test-Path $RulesDest) {
         "  .... fetching the curated rule set from the FlareVM"
         New-Item -ItemType Directory -Force -Path $RulesDest | Out-Null
         $remote = "${User}@${FlareHost}:C:/Tools/yara-rules"
-        & scp -i $SshKey -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no -r $remote $RulesDest 2>&1 | Out-Null
+        & scp -P $SshPort -i $SshKey -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no -r $remote $RulesDest 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) {
             $n = @(Get-ChildItem $RulesDest -Recurse -File -EA SilentlyContinue).Count
             Ok "rules staged at $RulesDest ($n files)"

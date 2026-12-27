@@ -22,7 +22,7 @@ def _read_version() -> str:
             m = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', m_proj.group(1))
             if m:
                 return m.group(1)
-    return "3.0.0"
+    return "3.0.1"
 
 
 __version__ = _read_version()

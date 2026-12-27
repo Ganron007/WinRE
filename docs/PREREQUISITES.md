@@ -1,6 +1,18 @@
 # Prerequisites
 
-> **Scope:** what must exist before `install/setup-flarevm.ps1` runs. **Audience:** deployers.
+## Before You Run Setup (User Prerequisites)
+
+| # | Category | Requirement | Notes / Fix |
+|---|----------|-------------|-------------|
+| 1 | **Host Machine** | Windows 10/11 (PowerShell 5.1+) or Linux with `ssh`, `scp`, `git`, Python **3.13**, optional `cdb.exe` (Windows SDK Debugging Tools) | Host runs `install\setup-winre.ps1`, Web UI (`:5001`), analysis plane, and LLM calls |
+| 2 | **VM Baselines** | **Windows 10 x64 FlareVM** (Win11 detonation is unsupported) + optional **Ubuntu 24.04 / REMnux** for Combined mode | Disconnect NAT/internet from FlareVM after provisioning |
+| 3 | **3-Link Host-Only Network & Air-Gap** | Private host-only subnet linking Host, `<FLARE_IP>`, and (if Combined) `<REMNUX_IP>` | No hardcoded subnet; passive capture auto-detects route from `<FLARE_IP>` |
+| 4 | **Windows OpenSSH ACLs** | FlareVM `sshd` running, inbound TCP/`<FLARE_SSH_PORT>` allowed, key in `C:\ProgramData\ssh\administrators_authorized_keys` | Fix ACL: `icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant "SYSTEM:F" /grant "Administrators:F"` |
+| 5 | **Optional Commercial Tools** | **IDA Pro** + **Malcat** — optional; Ghidra-primary works fully without them | **IDA Free trap:** remove IDA Free if IDA Pro is installed (shadows IDAPython/`idasql`) |
+| 6 | **Secrets Strictly Off FlareVM** | Store LLM / VT keys only in Host `.env` (and REMnux `/opt/winre/.env` for Combined mode) | **Never** place `.env` or API keys on the FlareVM guest |
+| 7 | **Manual Base + GOLD Snapshots** | Take a Base snapshot before provisioning and a clean `CLEAN-GOLD` snapshot after `verify-flarevm.ps1` (`0 FAIL`) | Snapshot creation & revert are strictly **manual operator actions** (never scripted) |
+
+> **Scope:** what must exist before `install\setup-winre.ps1` / `install/setup-flarevm.ps1` runs. **Audience:** deployers.
 
 Everything needed before `install/setup-flarevm.ps1` can bootstrap a WinRE
 FlareVM. Read together with [`INSTALL.md`](INSTALL.md).

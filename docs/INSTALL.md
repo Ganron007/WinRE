@@ -1,5 +1,35 @@
 # Install
 
+## Before You Run Setup (User Prerequisites)
+
+Confirm all 7 items in [`PREREQUISITES.md`](PREREQUISITES.md) before running setup:
+1. Host machine with PowerShell 5.1+, `ssh`/`scp`/`git`, Python **3.13**, optional `cdb.exe`.
+2. Windows 10 x64 FlareVM (Win11 detonation unsupported) + optional REMnux VM.
+3. Host-only network linking Host, `<FLARE_IP>`, and optional `<REMNUX_IP>` (air-gap FlareVM after provisioning).
+4. FlareVM OpenSSH `administrators_authorized_keys` ACLs (`SYSTEM:F`, `Administrators:F`).
+5. Optional IDA Pro / Malcat (Ghidra-primary works fully free; avoid IDA Free shadowing IDA Pro).
+6. Secrets kept strictly off FlareVM (Host `.env` / REMnux `/opt/winre/.env` only).
+7. Manual `Base` and `CLEAN-GOLD` hypervisor snapshots.
+
+## Quick Guided Setup (`install\setup-winre.ps1`) — Recommended
+
+Run ONE guided wizard on your Windows Host (handles pre-flight checks, SSH probe, `.env`, public zero-`internal/` tool staging, repo sync, remote `setup-flarevm.ps1`, `verify-flarevm.ps1`, host analysis-plane setup, and `smoke_flare.py`):
+
+```powershell
+# Interactive wizard (asks Standalone vs Combined):
+powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1
+
+# Unattended standalone:
+powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1 -Mode standalone -FlareHost <FLARE_IP> -FlareUser <FLARE_USER> -FlareSshKey <SSH_KEY_PATH> -NonInteractive
+
+# Combined with RevAI (works in Order A or Order B):
+powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1 -Mode combined -FlareHost <FLARE_IP> -FlareUser <FLARE_USER> -RevaiHost <REMNUX_IP>
+# Then on REMnux:
+#   sudo ./install/setup-remnux.sh --link-winre --flare-host <FLARE_IP> --flare-user <FLARE_USER>
+```
+
+> **Public zero-`internal/` provisioning:** `ops\provision_tools.ps1` automatically fetches `cadre-pe-loader` from public `Ganron007/RevAI`, public YARA rules (`Yara-Rules/rules`), `idasql`, and queries public GitHub releases for `0xeb/ghidrasql` / `0xeb/libghidra` when `internal\` is absent.
+
 > **Scope:** install WinRE on the control plane and bootstrap the FlareVM. **Audience:** operators deploying the lab.
 
 Two machines: the **control plane** (where you run the pipeline/UI) and the
