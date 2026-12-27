@@ -60,9 +60,12 @@ CHECKS_WIN = [
 
 def _check(name: str, ok: bool | None, detail: str = "",
            critical: bool = True) -> dict:
-    state = "PASS" if ok else ("WARN" if ok is None else "FAIL")
-    if ok is None and critical:
+    if ok:
+        state = "PASS"
+    elif critical:
         state = "FAIL"
+    else:
+        state = "WARN"
     return {"name": name, "ok": bool(ok), "state": state, "detail": detail,
             "critical": critical}
 
@@ -196,11 +199,21 @@ def run_smoke() -> list[dict]:
     except Exception as e:
         results.append(_check("snapshot-gate probe", False, str(e)[:120]))
 
-    # 9. LLM endpoint (advisory — never fails the smoke)
+    # 9. LLM endpoint (advisory — never fails the smoke unless --strict)
     try:
         from winre import llm_client
+        ok = False
+        detail = ""
+        try:
+            ok = bool(llm_client.available())
+            if not ok:
+                detail = "probe returned false (check URL/model/key/timeout)"
+        except Exception as inner_exc:
+            detail = str(inner_exc)[:120]
+        if not ok and getattr(llm_client, "API_KEY", ""):
+            detail = detail.replace(llm_client.API_KEY, "***")
         results.append(_check("LLM endpoint (advisory)",
-                              llm_client.available(), critical=False))
+                              ok, detail, critical=False))
     except Exception as e:
         results.append(_check("LLM endpoint (advisory)", None, str(e)[:120],
                               critical=False))
@@ -208,18 +221,20 @@ def run_smoke() -> list[dict]:
     return results
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
     # --help used to be ignored, so `python -m ops.smoke_flare --help` ran
     # the whole live smoke test against the VM (and exited 1 when it was
     # unreachable). Every entry point must answer --help.
-    if "-h" in sys.argv or "--help" in sys.argv:
-        print("usage: python -m ops.smoke_flare [--json]\n\n"
+    if "-h" in args or "--help" in args:
+        print("usage: python -m ops.smoke_flare [--json] [--strict]\n\n"
               "Live readiness check against the FlareVM over SSH:")
         print("ssh reachability, py_compile on the VM, pipeline layout,")
         print("sample dir, MCP ports, snapshot-gate marker, LLM endpoint.")
-        print("\nexit 0 only when every check passed.")
+        print("\nexit 0 when all critical checks pass (advisory warnings do not fail unless --strict).")
         return 0
-    as_json = "--json" in sys.argv
+    as_json = "--json" in args
+    strict = "--strict" in args
     results = run_smoke()
     if as_json:
         print(json.dumps(results, indent=2))
@@ -229,10 +244,17 @@ def main() -> int:
         for r in results:
             print(f"{r['name']:<28} {r['state']:<6} {r['detail'][:46]}")
         bad = [r for r in results if r["state"] == "FAIL"]
+        warns = [r for r in results if r["state"] == "WARN"]
         print("-" * 78)
-        print(f"{len(results) - len(bad)}/{len(results)} checks passed"
-              + (f" — FAILURES: {[r['name'] for r in bad]}" if bad else ""))
-    return 1 if any(r["state"] == "FAIL" for r in results) else 0
+        summary = f"{len(results) - len(bad)}/{len(results)} checks passed"
+        if bad:
+            summary += f" — FAILURES: {[r['name'] for r in bad]}"
+        elif warns:
+            summary += f" ({len(warns)} advisory warning(s))"
+        print(summary)
+    if strict:
+        return 1 if any(r["state"] != "PASS" for r in results) else 0
+    return 1 if any(r["state"] == "FAIL" and r.get("critical", True) for r in results) else 0
 
 
 if __name__ == "__main__":

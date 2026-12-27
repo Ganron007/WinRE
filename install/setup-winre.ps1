@@ -344,7 +344,12 @@ if (-not $CheckMode) {
             Invoke-LlmProbe $llmUrlVal $llmModelVal $plainKey
         } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
     }
-    Ok "Config saved strictly on Host ($labEnvPath, $llmEnvPath); never synced to FlareVM"
+    $savedFiles = @($labEnvPath, $llmEnvPath) | Where-Object { Test-Path $_ }
+    if ($savedFiles.Count -gt 0) {
+        Ok "Config saved strictly on Host ($($savedFiles -join ', ')); never synced to FlareVM"
+    } else {
+        Info "No new config files written (using existing env/legacy .env)"
+    }
 } else {
     Info "CheckMode: skipping config write"
 }
@@ -403,7 +408,8 @@ if (-not $SkipRemoteSetup) {
 
 Write-Host "`n  [5.5] Running remote C:\WinRE\install\verify-flarevm.ps1 ..." -ForegroundColor Cyan
 ssh @sshBase "${FlareUser}@${FlareHost}" "powershell -ExecutionPolicy Bypass -File C:\WinRE\install\verify-flarevm.ps1"
-if ($LASTEXITCODE -ne 0) { Warn "verify-flarevm.ps1 reported failures — inspect output above before snapshotting." }
+$verifyExit = $LASTEXITCODE
+if ($verifyExit -ne 0) { Warn "verify-flarevm.ps1 reported failures (exit $verifyExit) — inspect output above before snapshotting." }
 
 Write-Host "`n  [5.6] Provisioning host analysis plane + running smoke_flare.py ..." -ForegroundColor Cyan
 & powershell -ExecutionPolicy Bypass -File (Join-Path $repo "ops\provision_host.ps1") `
@@ -429,4 +435,8 @@ if ($Mode -eq "standalone") {
     Write-Host "       sudo ./install/setup-remnux.sh --link-winre --flare-host $FlareHost --flare-user $FlareUser --flare-ssh-port $FlareSshPort"
 }
 Write-Host ""
+if ($verifyExit -ne 0) {
+    Warn "Setup completed with verification failure(s) (verify-flarevm.ps1 exit $verifyExit)."
+    exit $verifyExit
+}
 Ok "WinRE Host setup wizard completed."

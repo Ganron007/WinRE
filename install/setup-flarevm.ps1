@@ -275,12 +275,42 @@ if (Test-Path $stageRoot) {
         }
     }
     # ghidrasql.exe (idasql.exe is placed ONLY when IDA Pro is installed)
+    function Test-PeMagic([string]$p) {
+        if (-not (Test-Path -LiteralPath $p)) { return $false }
+        try {
+            $fs = [System.IO.File]::OpenRead($p)
+            try { return ($fs.Length -ge 2 -and $fs.ReadByte() -eq 0x4D -and $fs.ReadByte() -eq 0x5A) }
+            finally { $fs.Dispose() }
+        } catch { return $false }
+    }
+    function Install-GhidraSql([string]$src, [string]$dst) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+        $fs = [System.IO.File]::OpenRead($src)
+        $isZip = $false
+        try { $isZip = ($fs.Length -ge 2 -and $fs.ReadByte() -eq 0x50 -and $fs.ReadByte() -eq 0x4B) } finally { $fs.Dispose() }
+        if ($isZip) {
+            $tz = Join-Path $env:TEMP "winre_ghidrasql_extract.zip"
+            $td = Join-Path $env:TEMP "winre_ghidrasql_extract"
+            Remove-Item $tz, $td -Recurse -Force -ErrorAction SilentlyContinue
+            Copy-Item $src $tz -Force
+            Expand-Archive -Path $tz -DestinationPath $td -Force
+            $exe = Get-ChildItem $td -Recurse -Filter "ghidrasql.exe" | Select-Object -First 1
+            if ($exe) { Copy-Item $exe.FullName $dst -Force }
+            Remove-Item $tz, $td -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            Copy-Item $src $dst -Force
+        }
+        if (-not (Test-PeMagic $dst)) {
+            Remove-Item $dst -Force -ErrorAction SilentlyContinue
+            throw "ghidrasql.exe failed MZ PE magic check after install from $src"
+        }
+    }
     $stagedGrsEarly = @("$stageRoot\sql\ghidrasql.exe", "$stageRoot\ghidrasql.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not (Test-Path "C:\Tools\ghidrasql\ghidrasql.exe") -and $stagedGrsEarly) {
-        Act "place ghidrasql.exe -> C:\Tools\ghidrasql\ghidrasql.exe"
+    if (-not (Test-PeMagic "C:\Tools\ghidrasql\ghidrasql.exe") -and $stagedGrsEarly) {
+        Act "install/replace ghidrasql.exe -> C:\Tools\ghidrasql\ghidrasql.exe"
         if (-not $CheckMode) {
-            New-Item -ItemType Directory -Force -Path "C:\Tools\ghidrasql" | Out-Null
-            Copy-Item $stagedGrsEarly "C:\Tools\ghidrasql\ghidrasql.exe" -Force
+            try { Install-GhidraSql $stagedGrsEarly "C:\Tools\ghidrasql\ghidrasql.exe" }
+            catch { Warn "ghidrasql install failed: $($_.Exception.Message)" }
         }
     }
 }
@@ -527,15 +557,24 @@ if ($ghidra) {
 
     $stagedGrs = @("C:\Tools-staged\sql\ghidrasql.exe", "C:\Tools-staged\ghidrasql.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not (Test-Path "C:\Tools\ghidrasql\ghidrasql.exe")) {
+    $grsValid = Test-Path "C:\Tools\ghidrasql\ghidrasql.exe"
+    if ($grsValid) {
+        try {
+            $fsG = [System.IO.File]::OpenRead("C:\Tools\ghidrasql\ghidrasql.exe")
+            try { $grsValid = ($fsG.Length -ge 2 -and $fsG.ReadByte() -eq 0x4D -and $fsG.ReadByte() -eq 0x5A) }
+            finally { $fsG.Dispose() }
+        } catch { $grsValid = $false }
+        if (-not $grsValid) { Warn "Existing C:\Tools\ghidrasql\ghidrasql.exe is invalid (missing MZ magic; e.g. unextracted ZIP) - replacing" }
+    }
+    if (-not $grsValid) {
         if ($stagedGrs) {
             Act "install ghidrasql.exe -> C:\Tools\ghidrasql"
             if (-not $CheckMode) {
-                New-Item -ItemType Directory -Force -Path "C:\Tools\ghidrasql" | Out-Null
-                Copy-Item $stagedGrs "C:\Tools\ghidrasql\ghidrasql.exe" -Force
+                try { Install-GhidraSql $stagedGrs "C:\Tools\ghidrasql\ghidrasql.exe" }
+                catch { Warn "ghidrasql install failed: $($_.Exception.Message)" }
             }
         } else {
-            Manual "ghidrasql.exe missing - stage it (ops\provision_tools.ps1) or build ghidrasql 0.0.6 against libghidra main (docs\SQL-GHIDRA.md)."
+            Manual "ghidrasql.exe missing or invalid - stage it (ops\provision_tools.ps1) or build ghidrasql 0.0.7 against pinned libxsql (docs\SQL-GHIDRA.md)."
         }
     }
     if (Test-Path "C:\Tools\ghidrasql\ghidrasql.exe") {
@@ -818,6 +857,7 @@ if (Test-Path $x64) {
 # configuration; remove only a legacy gateway route/resolver if explicitly
 # supplied via -LegacyAnalysisGatewayAddress.
 $networkRulePrefix = "WinRE isolated analysis network"
+$ifAlias = $null
 if ($CheckMode) {
     Act "preserve Flare's route/DNS, remove legacy gateway rules if configured, and permit host-only SSH/x64dbg from LocalSubnet"
 } elseif (-not $LegacyAnalysisGatewayAddress) {
@@ -936,24 +976,30 @@ if ($CheckMode) {
         Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled False `
             -NotifyOnListen False -ErrorAction Stop
         Ok "Windows Firewall disabled on every profile and pinned by policy (FLARE-VM default); no allow/block prompt can shadow the lab rules"
-
-        $sshRuleName = "WinRE SSH (VMnet2 LocalSubnet)"
-        Get-NetFirewallRule -DisplayName "WinRE SSH *" -ErrorAction SilentlyContinue |
-            Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        Remove-NetFirewallRule -DisplayName $sshRuleName -ErrorAction SilentlyContinue
-        $sshRule = @{ DisplayName = $sshRuleName; Direction = "Inbound"; Action = "Allow";
-            Protocol = "TCP"; LocalPort = 22; RemoteAddress = "LocalSubnet"; Profile = "Any";
-            ErrorAction = "Stop" }
-        if ($ifAlias) { $sshRule.InterfaceAlias = $ifAlias }
-        New-NetFirewallRule @sshRule | Out-Null
-        Ok "SSH allowed from the full VMnet2 LocalSubnet; no .43-only or peer-block rule remains"
     } catch {
         Fail "VMnet2 network restoration failed: $($_.Exception.Message)"
     }
 }
 
-# --- x64dbg MCP :9094/:9095 exposure -----------------------------------------
-# Remote debugger access is available to operators on the VMnet2 local subnet.
+# --- Host-only SSH :22 + x64dbg MCP :9094/:9095 exposure --------------------
+# Always ensure defense-in-depth LocalSubnet allow rules exist even when
+# -LegacyAnalysisGatewayAddress is empty (default on fresh installs).
+$sshRuleName = "WinRE SSH (VMnet2 LocalSubnet)"
+if ($CheckMode) {
+    Act "allow TCP 22 from VMnet2 LocalSubnet"
+} else {
+    Get-NetFirewallRule -DisplayName "WinRE SSH *" -ErrorAction SilentlyContinue |
+        Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    $sshRule = @{ DisplayName = $sshRuleName; Direction = "Inbound"; Action = "Allow";
+        Protocol = "TCP"; LocalPort = 22; RemoteAddress = "LocalSubnet"; Profile = "Any";
+        ErrorAction = "Stop" }
+    if ($ifAlias) { $sshRule.InterfaceAlias = $ifAlias }
+    try {
+        New-NetFirewallRule @sshRule | Out-Null
+        Ok "TCP 22 allowed from VMnet2 LocalSubnet"
+    } catch { Warn "firewall allow rule for TCP 22 not created: $($_.Exception.Message)" }
+}
+
 $x64dbgRules = @(
     @{ DisplayName = "WinRE x64dbg MCP (VMnet2 x64)"; Port = 9094 },
     @{ DisplayName = "WinRE x64dbg MCP (VMnet2 x86)"; Port = 9095 }

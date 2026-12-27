@@ -385,28 +385,53 @@ $localSqlAssets = @(
     @{ file = "LibGhidraHost.zip"; slug = "0xeb/libghidra"; tag = $libghidraRef; pattern = '^(?:libghidra-extension-.*\.zip|LibGhidraHost.*\.zip)$' },
     @{ file = "ghidrasql.exe";     slug = "0xeb/ghidrasql"; tag = $ghidrasqlRef; pattern = '^ghidrasql.*(win|windows).*\.zip$|^ghidrasql\.exe$' }
 )
+function Test-MagicBytes([string]$path, [byte]$b0, [byte]$b1) {
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    try {
+        $fs = [System.IO.File]::OpenRead($path)
+        try {
+            if ($fs.Length -lt 2) { return $false }
+            return ($fs.ReadByte() -eq $b0 -and $fs.ReadByte() -eq $b1)
+        } finally { $fs.Dispose() }
+    } catch { return $false }
+}
+
 foreach ($spec in $localSqlAssets) {
     $f = $spec.file
     $dstF = Join-Path $sqlStage $f
     $srcF = Join-Path $sqlSrc $f
+    if ((Test-Path $dstF) -and $f -eq "ghidrasql.exe" -and -not (Test-MagicBytes $dstF 0x4D 0x5A)) {
+        Write-Host "  [WARN] Cached $f is not a valid PE binary (missing MZ magic) - re-staging" -ForegroundColor Yellow
+        Remove-Item $dstF -Force -EA SilentlyContinue
+    }
     if (Test-Path $dstF) {
         Write-Host "  [SKIP] $f (cached)" -ForegroundColor DarkGray
     } elseif (Test-Path $srcF) {
         Copy-Item $srcF $dstF -Force
         Write-Host "  [OK] $f staged (from internal\reapply\sql)" -ForegroundColor Green
     } else {
-        $tmpAsset = Join-Path $sqlStage ("_tmp_" + $f + ".dl")
+        $tmpExt = if ($f -match '\.zip$') { ".zip" } elseif ($spec.pattern -match '\.zip') { ".zip" } else { ".dl" }
+        $tmpAsset = Join-Path $sqlStage ("_tmp_" + $f + $tmpExt)
+        Remove-Item $tmpAsset -Force -EA SilentlyContinue
         if (Get-GitHubAsset $spec.slug $spec.tag $spec.pattern $tmpAsset) {
-            if ($tmpAsset -match '\.zip$' -and $f -eq "ghidrasql.exe") {
+            $isZipMagic = Test-MagicBytes $tmpAsset 0x50 0x4B
+            if ($f -eq "ghidrasql.exe" -and $isZipMagic) {
+                $tmpZip = Join-Path $sqlStage "_tmp_ghidrasql_extract.zip"
+                Move-Item $tmpAsset $tmpZip -Force
                 $gx = Join-Path $stage "_ghidrasql_x"
                 Remove-Item $gx -Recurse -Force -EA SilentlyContinue
-                Expand-Archive -Path $tmpAsset -DestinationPath $gx -Force
+                Expand-Archive -Path $tmpZip -DestinationPath $gx -Force
                 $gexe = Get-ChildItem $gx -Recurse -Filter "ghidrasql.exe" | Select-Object -First 1
                 if ($gexe) { Copy-Item $gexe.FullName $dstF -Force }
                 Remove-Item $gx -Recurse -Force -EA SilentlyContinue
-                Remove-Item $tmpAsset -Force -EA SilentlyContinue
+                Remove-Item $tmpZip -Force -EA SilentlyContinue
             } else {
                 Move-Item $tmpAsset $dstF -Force
+            }
+            if ($f -eq "ghidrasql.exe" -and (Test-Path $dstF) -and -not (Test-MagicBytes $dstF 0x4D 0x5A)) {
+                Remove-Item $dstF -Force -EA SilentlyContinue
+                Write-Host "  [FAIL] $f extracted/downloaded artifact failed MZ PE magic check (refusing to stage non-PE file)" -ForegroundColor Red
+                exit 1
             }
             if (Test-Path $dstF) { Write-Host "  [OK] $f staged (public GitHub release $($spec.slug)@$($spec.tag))" -ForegroundColor Green }
         } elseif ($f -eq "LibGhidraHost.zip") {
