@@ -52,13 +52,12 @@ Read the deployment and safety requirements before connecting a FlareVM:
 2. [Install](docs/INSTALL.md) — guided wizard (`install\setup-winre.ps1`) for Standalone & Combined (Order A / Order B)
 3. [Operate the pipeline](docs/OPERATE.md)
 
-From the control-plane checkout on Windows, launch the guided wizard:
+From the control-plane checkout on Windows (**zero samples needed during setup**):
 
-```powershell
-powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1
-```
+- **Path A — Interactive (recommended):** `powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1` (asks Standalone vs Combined, FlareVM Host-Only IP/SSH, and 3 optional LLM values; preserves existing `config\llm.env`).
+- **Path B — Pre-configured / Automated:** copy `config\llm.env.template` → `config\llm.env` and `config\lab.env.template` → `config\lab.env`, fill values, then run `powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1 -NonInteractive -Mode standalone|combined`.
 
-Or run manually from `.env.template` as shown in `docs/INSTALL.md`. An LLM endpoint is needed for agentic analysis and for the
+Legacy root `.env` continues to load automatically as a fallback with a one-line deprecation notice. An LLM endpoint is needed for agentic analysis and for the
 claim-level report review required by a green audit. The static checklist itself
 does not make agentic analysis calls. `--dry-llm` disables all LLM calls and
 leaves the claim review not requested, so the run is intentionally not green.

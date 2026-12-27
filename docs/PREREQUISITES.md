@@ -91,9 +91,12 @@ been established.
 ### Ghidra SQL (LibGhidraHost + ghidrasql) - SQL-first
 
 Ghidra querying in WinRE is REAL SQL (no stub): the LibGhidraHost extension
-(RPC host) + `ghidrasql.exe` (SQLite engine, HTTP :18080). Artifacts are staged
-offline in `internal\reapply\sql\` (`LibGhidraHost.zip`, `ghidrasql.exe`)
-and installed by `install\setup-flarevm.ps1`; `verify-flarevm.ps1` runs a live
+(RPC host) + `ghidrasql.exe` (SQLite engine, HTTP :18080). `ops\provision_tools.ps1`
+automatically downloads pinned Ghidra-12.1.x-compatible public release assets
+(`0xeb/libghidra` `v0.0.8` -> `libghidra-extension-v0.0.8.zip` and `0xeb/ghidrasql`
+`v0.0.7` -> `ghidrasql-cli-windows-v0.0.7.zip`), falling back to staging pinned
+`libghidra` source for Ghidra's bundled Gradle wrapper build (or an optional local
+cache under `internal\reapply\sql\` if present). `verify-flarevm.ps1` runs a live
 WHERE/ORDER BY gate. IDA side: `idasql.exe` is a FREE release
 (github.com/allthingsida/idasql) auto-staged by `ops\provision_tools.ps1`.
 Build/repair details: `docs\SQL-GHIDRA.md` + `docs\SQL-IDA.md`.

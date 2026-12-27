@@ -499,12 +499,27 @@ if ($ghidra) {
                     Copy-Item (Join-Path $tmp "*") $target -Recurse -Force
                 }
                 if (-not (Test-Path (Join-Path $target "lib"))) {
-                    Warn "LibGhidraHost extraction looks wrong (no lib/) - check internal\reapply\sql\LibGhidraHost.zip"
+                    Warn "LibGhidraHost extraction looks wrong (no lib/) - check C:\Tools-staged\sql\LibGhidraHost.zip"
                 }
                 Remove-Item $tmp, "$tmp-2" -Recurse -Force -EA SilentlyContinue
             }
+        } elseif (Test-Path "C:\Tools-staged\libghidra-src\ghidra-extension") {
+            Act "build LibGhidraHost extension via Ghidra Gradle wrapper -> $extDir\LibGhidraHost"
+            if (-not $CheckMode) {
+                $gw = Join-Path $ghidra.FullName "support\gradle\gradlew.bat"
+                Push-Location "C:\Tools-staged\libghidra-src\ghidra-extension"
+                try {
+                    if (Test-Path $gw) {
+                        & $gw installExtension "-PGHIDRA_INSTALL_DIR=$($ghidra.FullName)"
+                    } else {
+                        & gradle installExtension "-PGHIDRA_INSTALL_DIR=$($ghidra.FullName)"
+                    }
+                } finally {
+                    Pop-Location
+                }
+            }
         } else {
-            Manual "LibGhidraHost extension missing - stage it (ops\provision_tools.ps1) or build: libghidra/ghidra-extension -> gradle installExtension (docs\SQL-GHIDRA.md)."
+            Manual "LibGhidraHost extension missing - run ops\provision_tools.ps1 (fetches pinned 0xeb/libghidra v0.0.8) or build via Ghidra's Gradle wrapper (docs\SQL-GHIDRA.md)."
         }
     }
     if (Test-Path (Join-Path $extDir "LibGhidraHost")) { Ok "LibGhidraHost (Ghidra SQL host) present" }

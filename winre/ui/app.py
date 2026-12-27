@@ -1680,8 +1680,8 @@ def create_app() -> "Flask":
         from winre import envfile as _env  # noqa: F401  (ensures .env loaded)
         from winre import llm_client as _llm
         from winre import snapshot_gate as _sg
-        env_path = Path(_os.environ.get(
-            "WINRE_ENV", str(REPO / ".env")))
+        active_files = _env.active_env_files()
+        env_path = active_files[0] if active_files else (REPO / "config" / "llm.env")
         cfg = {
             "flare": {
                 "host": _os.environ.get("FLARE_HOST", "(set FLARE_HOST)"),
@@ -1700,8 +1700,7 @@ def create_app() -> "Flask":
                 "roles": _llm_roles_view(),
                 "reasoning": _os.environ.get("WINRE_LLM_REASONING", ""),
                 "context_tokens": _llm.context_window_tokens(),
-                "max_output_tokens": _llm.max_output_tokens(_os.environ.get(
-                    "WINRE_LLM_MAX_OUTPUT_TOKENS", "32768")),
+                "max_output_tokens": _llm.default_max_output_tokens(),
                 "key_set": bool(_os.environ.get("WINRE_LLM_API_KEY")),
             },
             "gate": {

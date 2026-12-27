@@ -52,6 +52,7 @@ MODEL = os.environ.get("WINRE_LLM_MODEL", "local")
 REASONING = os.environ.get("WINRE_LLM_REASONING", "").strip().lower()
 DEFAULT_REQUEST_TIMEOUT = 120
 MAX_REQUEST_TIMEOUT = 3600
+DEFAULT_MAX_OUTPUT_TOKENS = 32768
 
 #: role name -> env var that pins it (the default role is deliberately unpinned)
 ROLE_VARS = {
@@ -132,12 +133,46 @@ def _is_meta_endpoint(base_url: str | None = None) -> bool:
         return False
 
 
+def _is_stepfun_endpoint(base_url: str | None = None) -> bool:
+    """Whether the configured base URL is StepFun's documented API host."""
+    try:
+        return urlsplit(base_url or BASE_URL).hostname == "api.stepfun.ai"
+    except ValueError:
+        return False
+
+
+def _is_deeprelay_endpoint(base_url: str | None = None) -> bool:
+    """Whether the configured base URL is DeepRelay's documented API host."""
+    try:
+        return urlsplit(base_url or BASE_URL).hostname == "api.deeprelay.ai"
+    except ValueError:
+        return False
+
+
+def default_max_output_tokens(base_url: str | None = None) -> int:
+    """Unified resolver for WINRE_LLM_MAX_OUTPUT_TOKENS (default 32768)."""
+    return max_output_tokens(
+        os.environ.get("WINRE_LLM_MAX_OUTPUT_TOKENS") or DEFAULT_MAX_OUTPUT_TOKENS,
+        base_url,
+    )
+
+
+def _chat_completions_url(base_url: str, path: str = "/chat/completions") -> str:
+    """Accept either a base URL (…/v1) or a full /chat/completions endpoint."""
+    raw = str(base_url or "").strip().rstrip("/")
+    if not raw:
+        return path
+    if path == "/chat/completions" and raw.endswith("/chat/completions"):
+        return raw
+    return raw + path
+
+
 def max_output_tokens(value: int | str, base_url: str | None = None) -> int:
     """Keep Agnes Chat Completions output requests within its documented cap."""
     try:
         tokens = int(value)
     except (TypeError, ValueError):
-        tokens = 32768
+        tokens = DEFAULT_MAX_OUTPUT_TOKENS
     if _is_agnes_endpoint(base_url):
         return min(65536, max(1, tokens))
     return tokens
@@ -194,8 +229,8 @@ def request_temperature(default: float = 0.1) -> float:
     return value
 
 
-def _post(path: str, payload: dict, timeout: int = 120) -> dict:
-    url = BASE_URL.rstrip("/") + path
+def _post(path: str, payload: dict, timeout: int = DEFAULT_REQUEST_TIMEOUT) -> dict:
+    url = _chat_completions_url(BASE_URL, path)
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if API_KEY:
@@ -211,32 +246,32 @@ def _post(path: str, payload: dict, timeout: int = 120) -> dict:
 
 
 def _reasoning_field(base_url: str | None = None) -> dict:
-    """Map the configured provider-specific setting to its documented field.
-
-    Agnes exposes Thinking mode through ``chat_template_kwargs`` and does not
-    document a numeric/string effort field on Chat Completions. Use enabled or
-    disabled for Agnes; legacy effort labels remain aliases for enabled.
-    Meta Chat Completions accepts ``reasoning_effort`` including ``xhigh``;
-    other configured OpenAI-compatible providers retain their effort field.
-    """
+    """Map the configured provider-specific setting to its documented field."""
+    active_reasoning = (REASONING or "").strip().lower()
     if _is_agnes_endpoint(base_url):
-        if REASONING in ("enabled", "on", "true", "low", "medium", "high", "max"):
+        if active_reasoning in ("enabled", "on", "true", "low", "medium", "high", "max"):
             return {"chat_template_kwargs": {"enable_thinking": True}}
-        if REASONING in ("disabled", "none", "off", "false"):
+        if active_reasoning in ("disabled", "none", "off", "false"):
             return {"chat_template_kwargs": {"enable_thinking": False}}
-        # Agnes Thinking defaults to the requested ON mode in this pipeline.
-        # The service documents no reasoning-effort field for this model.
         return {"chat_template_kwargs": {"enable_thinking": True}}
     if _is_meta_endpoint(base_url):
-        if REASONING in ("minimal", "low", "medium", "high", "xhigh"):
-            return {"reasoning_effort": REASONING}
-        # Meta does not support reasoning_effort="none". `enabled` and
-        # disabled aliases therefore leave its model-set default in force.
+        if active_reasoning in ("minimal", "low", "medium", "high", "xhigh"):
+            return {"reasoning_effort": active_reasoning}
         return {}
-    if REASONING in ("enabled", "on", "true"):
+    if _is_stepfun_endpoint(base_url):
+        if active_reasoning in ("minimal", "low", "medium", "high"):
+            return {"reasoning_effort": "low" if active_reasoning == "minimal" else active_reasoning}
         return {}
-    if REASONING in ("minimal", "low", "medium", "high", "xhigh", "max"):
-        return {"reasoning_effort": REASONING}
+    if _is_deeprelay_endpoint(base_url):
+        if active_reasoning in ("disabled", "none", "off", "false"):
+            return {"reasoning_effort": "none"}
+        if active_reasoning in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            return {"reasoning_effort": active_reasoning}
+        return {}
+    if active_reasoning in ("enabled", "on", "true", "disabled", "none", "off", "false", ""):
+        return {}
+    if active_reasoning in ("minimal", "low", "medium", "high", "xhigh", "max"):
+        return {"reasoning_effort": active_reasoning}
     return {}
 
 

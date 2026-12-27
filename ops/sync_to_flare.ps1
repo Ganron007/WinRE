@@ -79,7 +79,7 @@ if (Test-Path $Staging) { Remove-Item -LiteralPath $Staging -Recurse -Force -Err
 # Excluded for the reason above: an untracked host fixture was reinstalled on
 # the VM by every sync - a fake session file (sha256 = 64 a's) reappeared three
 # times while being "deleted" from the VM, because scp copies and never prunes.
-$Excludes = @(".git",".github",".codex","__pycache__","logs","cache","local-runs","dist",".env","internal",".pytest_cache",".mypy_cache","sessions",".ruff_cache")
+$Excludes = @(".git",".github",".codex",".venv","venv","__pycache__","logs","cache","local-runs","dist",".env","llm.env","lab.env","internal",".pytest_cache",".mypy_cache","sessions",".ruff_cache")
 
 Step "staging repo -> $Staging"
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
@@ -106,10 +106,13 @@ Get-ChildItem -LiteralPath $Staging -Recurse -Directory -ErrorAction SilentlyCon
         $_.Name -like ".pytest-*"
     } |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-foreach ($nested in @("docs\internal")) {
+foreach ($nested in @("docs\internal", "config\llm.env", "config\lab.env")) {
     $np = Join-Path $Staging $nested
     if (Test-Path $np) { Remove-Item -LiteralPath $np -Recurse -Force -ErrorAction SilentlyContinue }
 }
+# Remove any local secret config/*.env files while preserving config/*.template
+Get-ChildItem -LiteralPath (Join-Path $Staging "config") -Filter "*.env" -File -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
 $dest = "$User@$FlareHost`:$($RemoteRoot.Replace('\','/'))"
 Step "scp -> $dest over VMnet2"

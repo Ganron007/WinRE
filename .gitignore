@@ -23,6 +23,8 @@ ops/_smoke_pycompile.py
 # Secrets / license keys (MALCAT_KEY etc.)
 .env
 .env.*
+config/*.env
+config/*.env.*
 !*.env.template
 
 # Detonation logs and artifact packs

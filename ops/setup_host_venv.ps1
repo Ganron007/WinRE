@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     setup_host_venv.ps1 - create and provision an isolated Python virtual environment on the control plane.
@@ -60,10 +60,18 @@ if ($pyVer -ne "3.13") {
     Write-Host "           (3.14+ emits langchain-core pydantic-v1 compatibility warnings; staged floss wheels are cp313)" -ForegroundColor Yellow
 }
 
-$venvPython = Join-Path $VenvDir "Scripts\python.exe"
-if (-not (Test-Path $venvPython)) {
-    $venvPython = Join-Path $VenvDir "bin/python"
+$isWin = ($env:OS -eq "Windows_NT") -or ([IO.Path]::DirectorySeparatorChar -eq '\')
+function Resolve-VenvPython([string]$dir) {
+    $winPy = Join-Path $dir "Scripts\python.exe"
+    $posixPy = Join-Path $dir "bin/python"
+    if ($isWin) {
+        if (Test-Path $winPy) { return $winPy }
+        return $winPy
+    }
+    if (Test-Path $posixPy) { return $posixPy }
+    return $posixPy
 }
+$venvPython = Resolve-VenvPython $VenvDir
 
 if ($CheckOnly) {
     if (Test-Path $venvPython) {
@@ -80,8 +88,10 @@ if ($CheckOnly) {
 if (-not (Test-Path $venvPython)) {
     Write-Host "  .... creating virtual environment at $VenvDir"
     & $pyExe -m venv $VenvDir
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $venvPython)) {
-        Write-Host "  [FAIL]   Failed to create virtual environment at $VenvDir" -ForegroundColor Red
+    $createRc = $LASTEXITCODE
+    $venvPython = Resolve-VenvPython $VenvDir
+    if ($createRc -ne 0 -or -not (Test-Path $venvPython)) {
+        Write-Host "  [FAIL]   Failed to create virtual environment at $VenvDir (expected $venvPython)" -ForegroundColor Red
         exit 1
     }
     Ok "Virtual environment created at $VenvDir"
@@ -128,6 +138,8 @@ if ($LASTEXITCODE -eq 0) {
     Write-Host "`n  Venv is fully provisioned and ready." -ForegroundColor Green
     Write-Host "  To activate in PowerShell:" -ForegroundColor DarkGray
     Write-Host "    & '$VenvDir\Scripts\Activate.ps1'" -ForegroundColor Cyan
+    exit 0
 } else {
-    Write-Host "`n  Venv provisioned with missing modules." -ForegroundColor Yellow
+    Write-Host "`n  [FAIL]   Venv provisioned with missing required modules." -ForegroundColor Red
+    exit 1
 }

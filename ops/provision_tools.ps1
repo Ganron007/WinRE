@@ -199,7 +199,7 @@ $peOk = $true
 if (Test-Path "C:\ProgramData\chocolatey\bin\pe-sieve64.exe") {
     Write-Host "  [SKIP] pe-sieve (choco install present on VM)" -ForegroundColor DarkGray
 } else {
-    $peOk = Get-File "https://github.com/hasherezade/pe-sieve/releases/latest/download/pe_sieve64.exe" `
+    $peOk = Get-GitHubAsset "hasherezade/pe-sieve" "latest" '^pe-sieve64\.exe$' `
         (Join-Path $stage "pe-sieve64.exe")
     if (-not $peOk) {
         $peOk = Get-File "https://github.com/hasherezade/pe-sieve/releases/latest/download/pe-sieve64.exe" `
@@ -371,16 +371,19 @@ if ($vmHas["C:\Tools\yara-rules"]) {
 
 # --- SQL-first artifacts (Ghidra SQL + IDA SQL) --------------------------------
 # idasql is a FREE public release (github.com/allthingsida/idasql).
-# LibGhidraHost.zip & ghidrasql.exe check internal\reapply\sql first, then query
-# public GitHub Releases API (0xeb/ghidrasql, 0xeb/libghidra) automatically.
-# If upstream lacks a prebuilt Windows asset for your Ghidra version, follow
-# docs\SQL-GHIDRA.md (Ghidra Gradle wrapper build instructions).
+# LibGhidraHost.zip & ghidrasql.exe check internal\reapply\sql first, then download
+# PINNED Ghidra-12.1.x-compatible public release assets from 0xeb/libghidra
+# (v0.0.8 -> libghidra-extension-v0.0.8.zip) and 0xeb/ghidrasql (v0.0.7 ->
+# ghidrasql-cli-windows-v0.0.7.zip). Override tags via WINRE_LIBGHIDRA_REF /
+# WINRE_GHIDRASQL_REF. DO NOT default to v0.0.11+ (requires Ghidra 12.2/JDK 25).
+$libghidraRef = if ($env:WINRE_LIBGHIDRA_REF) { $env:WINRE_LIBGHIDRA_REF } else { "v0.0.8" }
+$ghidrasqlRef = if ($env:WINRE_GHIDRASQL_REF) { $env:WINRE_GHIDRASQL_REF } else { "v0.0.7" }
 $sqlSrc = Join-Path $repo "internal\reapply\sql"
 $sqlStage = Join-Path $stage "sql"
 New-Item -ItemType Directory -Force -Path $sqlStage | Out-Null
 $localSqlAssets = @(
-    @{ file = "LibGhidraHost.zip"; slug = "0xeb/libghidra"; pattern = 'LibGhidraHost.*\.zip$' },
-    @{ file = "ghidrasql.exe";     slug = "0xeb/ghidrasql"; pattern = 'ghidrasql.*(win|windows).*\.zip$|ghidrasql\.exe$' }
+    @{ file = "LibGhidraHost.zip"; slug = "0xeb/libghidra"; tag = $libghidraRef; pattern = '^(?:libghidra-extension-.*\.zip|LibGhidraHost.*\.zip)$' },
+    @{ file = "ghidrasql.exe";     slug = "0xeb/ghidrasql"; tag = $ghidrasqlRef; pattern = '^ghidrasql.*(win|windows).*\.zip$|^ghidrasql\.exe$' }
 )
 foreach ($spec in $localSqlAssets) {
     $f = $spec.file
@@ -393,7 +396,7 @@ foreach ($spec in $localSqlAssets) {
         Write-Host "  [OK] $f staged (from internal\reapply\sql)" -ForegroundColor Green
     } else {
         $tmpAsset = Join-Path $sqlStage ("_tmp_" + $f + ".dl")
-        if (Get-GitHubAsset $spec.slug "latest" $spec.pattern $tmpAsset) {
+        if (Get-GitHubAsset $spec.slug $spec.tag $spec.pattern $tmpAsset) {
             if ($tmpAsset -match '\.zip$' -and $f -eq "ghidrasql.exe") {
                 $gx = Join-Path $stage "_ghidrasql_x"
                 Remove-Item $gx -Recurse -Force -EA SilentlyContinue
@@ -405,11 +408,20 @@ foreach ($spec in $localSqlAssets) {
             } else {
                 Move-Item $tmpAsset $dstF -Force
             }
-            if (Test-Path $dstF) { Write-Host "  [OK] $f staged (public GitHub release $($spec.slug))" -ForegroundColor Green }
+            if (Test-Path $dstF) { Write-Host "  [OK] $f staged (public GitHub release $($spec.slug)@$($spec.tag))" -ForegroundColor Green }
+        } elseif ($f -eq "LibGhidraHost.zip") {
+            # Fallback: stage pinned 0xeb/libghidra extension source so setup-flarevm.ps1
+            # can build via Ghidra's bundled Gradle wrapper if no release asset matched.
+            $extSrcDst = Join-Path $stage "libghidra-src"
+            Remove-Item $extSrcDst -Recurse -Force -EA SilentlyContinue
+            git clone --depth 1 --branch $libghidraRef https://github.com/0xeb/libghidra.git $extSrcDst 2>$null
+            if (Test-Path (Join-Path $extSrcDst "ghidra-extension")) {
+                Write-Host "  [OK] libghidra-src@$libghidraRef staged for Gradle wrapper build" -ForegroundColor Green
+            } else {
+                Write-Host "  [WARN] $f unavailable from $($spec.slug)@$($spec.tag) - see docs\SQL-GHIDRA.md" -ForegroundColor Yellow
+            }
         } else {
-            Write-Host "  [WARN] $f has no prebuilt Windows release on $($spec.slug)." -ForegroundColor Yellow
-            Write-Host "         Build once using Ghidra's Gradle wrapper (see docs\SQL-GHIDRA.md):" -ForegroundColor DarkGray
-            Write-Host "           cd libghidra\ghidra-extension && <GHIDRA>\support\gradle\gradlew.bat installExtension -PGHIDRA_INSTALL_DIR=<GHIDRA>" -ForegroundColor DarkGray
+            Write-Host "  [WARN] $f has no prebuilt Windows release on $($spec.slug)@$($spec.tag) - see docs\SQL-GHIDRA.md" -ForegroundColor Yellow
         }
     }
 }

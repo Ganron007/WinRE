@@ -6,17 +6,13 @@
 .DESCRIPTION
     Single interactive entrypoint for first-time WinRE users (standalone or
     combined with RevAI on REMnux). Automates pre-flight checks, SSH probing,
-    host .env configuration (secrets strictly NEVER copied to FlareVM), public
-    tool provisioning, repo sync, remote setup-flarevm.ps1 execution,
-    verify-flarevm.ps1 verification, host analysis-plane setup, and smoke test.
+    canonical config\llm.env + config\lab.env setup (dual-reading legacy .env;
+    secrets strictly NEVER copied to FlareVM), public tool provisioning, repo
+    sync, remote setup-flarevm.ps1 execution, verify-flarevm.ps1 verification,
+    host analysis-plane setup, and smoke test.
 
     Snapshot creation and revert are strictly MANUAL operator actions (this
     script never invokes any hypervisor CLI).
-
-.EXAMPLE
-    powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1
-    powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1 -Mode standalone -FlareHost <FLARE_IP> -FlareSshKey <KEY_PATH> -NonInteractive
-    powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1 -CheckMode
 #>
 param(
     [ValidateSet("", "standalone", "combined")]
@@ -34,7 +30,10 @@ param(
 
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
-$envPath = Join-Path $repo ".env"
+$configDir = Join-Path $repo "config"
+$llmEnvPath = Join-Path $configDir "llm.env"
+$labEnvPath = Join-Path $configDir "lab.env"
+$legacyEnvPath = Join-Path $repo ".env"
 
 function Hdr([string]$m)  { Write-Host "`n=== $m ===" -ForegroundColor Cyan }
 function Ok([string]$m)   { Write-Host "  [OK]     $m" -ForegroundColor Green }
@@ -55,7 +54,20 @@ function Read-DotEnv([string]$path) {
     return $map
 }
 
+function Load-CombinedEnv() {
+    $merged = @{}
+    foreach ($p in @($legacyEnvPath, $labEnvPath, $llmEnvPath)) {
+        if (Test-Path $p) {
+            $m = Read-DotEnv $p
+            foreach ($k in $m.Keys) { $merged[$k] = $m[$k] }
+        }
+    }
+    return $merged
+}
+
 function Set-DotEnvValue([string]$path, [string]$key, [string]$val) {
+    $dir = Split-Path -Parent $path
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $lines = if (Test-Path $path) { @(Get-Content $path) } else { @() }
     $out = @()
     $found = $false
@@ -81,7 +93,32 @@ function Show-SshHelp([string]$pubKeyText, [int]$port) {
     Write-Host "    Ensure Windows Firewall permits inbound TCP/$port from this host."
 }
 
-$dotenv = Read-DotEnv $envPath
+function Invoke-LlmProbe([string]$baseUrl, [string]$model, [string]$apiKey) {
+    if (-not $baseUrl -or -not $model) { return }
+    try {
+        $trim = $baseUrl.TrimEnd('/')
+        $endpoint = if ($trim -match '/chat/completions$') { $trim } else { "$trim/chat/completions" }
+        $body = @{ model = $model; messages = @(@{ role = "user"; content = "ping" }); max_tokens = 1 } | ConvertTo-Json -Depth 4 -Compress
+        $headers = @{ "Content-Type" = "application/json" }
+        if ($apiKey) { $headers["Authorization"] = "Bearer $apiKey" }
+        Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers -Body $body -TimeoutSec 15 | Out-Null
+        Ok "LLM 1-token probe: PASS ($endpoint)"
+    } catch {
+        Warn "LLM 1-token probe: WARN ($($_.Exception.Message))"
+    }
+}
+
+$dotenv = Load-CombinedEnv
+if ((Test-Path $legacyEnvPath) -and -not (Test-Path $llmEnvPath) -and -not (Test-Path $labEnvPath)) {
+    Info "Legacy .env detected at $legacyEnvPath (dual-read supported; new config goes to config\llm.env + config\lab.env)"
+}
+
+if (-not $NonInteractive) {
+    Hdr "Here's What This Wizard Will Ask You"
+    Write-Host "  1. Deployment mode (WinRE Standalone vs Combined with RevAI)"
+    Write-Host "  2. FlareVM Host-Only VMnet IP, SSH user, port, and private key path"
+    Write-Host "  3. Optional 3 LLM values (base URL, model, masked API key — zero-sample setup)"
+}
 
 # =========================================================================
 Hdr "Step 1/6 — Host Pre-Flight Check"
@@ -163,6 +200,7 @@ if ($FlareSshPort -le 0) {
 $sshReady = $false
 while (-not $sshReady) {
     if (-not $NonInteractive) {
+        Write-Host "  [NOTE] If FlareVM has both NAT and Host-Only NICs during setup, enter the Host-Only VMnet IP (not NAT)." -ForegroundColor DarkGray
         $inH = Read-Host "  FlareVM host-only IP [$FlareHost]"; if ($inH) { $FlareHost = $inH }
         $inU = Read-Host "  FlareVM SSH user [$FlareUser]"; if ($inU) { $FlareUser = $inU }
         $inP = Read-Host "  FlareVM SSH port [$FlareSshPort]"; if ($inP -and [int]::TryParse($inP, [ref]$pp)) { $FlareSshPort = $pp }
@@ -175,7 +213,10 @@ while (-not $sshReady) {
     }
     if (-not $FlareSshKey -or -not (Test-Path $FlareSshKey)) {
         Warn "SSH private key not found: '$FlareSshKey'"
-        if ($NonInteractive) { exit 1 }
+        if ($NonInteractive) {
+            Show-SshHelp "<your public key>" $FlareSshPort
+            exit 1
+        }
         $gen = Read-Host "  Generate a new ed25519 key at '$env:USERPROFILE\.ssh\winre_ed25519'? [Y/n]"
         if ($gen -ne "n" -and $gen -ne "N") {
             $newKey = Join-Path $env:USERPROFILE ".ssh\winre_ed25519"
@@ -200,12 +241,14 @@ while (-not $sshReady) {
         $pubText = if (Test-Path "$FlareSshKey.pub") { (Get-Content "$FlareSshKey.pub" -Raw).Trim() } else { "<your public key>" }
         Show-SshHelp $pubText $FlareSshPort
         if ($NonInteractive) { exit 1 }
-        $retry = Read-Host "  Retry SSH connection? [Y/n]"
+        $retry = Read-Host "  Retry SSH connection (re-enter IP/user/key)? [Y/n]"
         if ($retry -eq "n" -or $retry -eq "N") { exit 1 }
     }
 }
 
 # Remote FlareVM Pre-Flight Gate
+$detectedIda = "absent"
+$detectedMalcat = "absent"
 $remoteProbe = @'
 $os = Get-CimInstance Win32_OperatingSystem
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -223,7 +266,6 @@ $idaFree = @(Get-ChildItem "C:\Program Files" -Directory -Filter "IDA Free*" -Er
   has_winre = (Test-Path "C:\WinRE\winre\pipeline.py")
   has_marker = (Test-Path "C:\WinRE\.clean_snapshot")
   defender_rtp = if ($def) { $def.RealTimeProtectionEnabled } else { $null }
-  tamper = if ($def) { $def.IsTamperProtected } else { $null }
   ida_pro = $idaPro
   ida_free = $idaFree
   malcat = (Test-Path "C:\Tools\malcat\bin\malcat.mcp.py")
@@ -241,10 +283,17 @@ if ($probeJson) {
         if ($rpObj.free_gb -ge 25) { Ok "FlareVM C: free space: $($rpObj.free_gb) GB" } else { Warn "FlareVM C: free space: $($rpObj.free_gb) GB (< 25 GB recommended)" }
         if ($rpObj.defender_rtp -eq $true) { Warn "Windows Defender Real-Time Protection is ON (may quarantine samples; disable via Tamper Protection off)" }
         else { Ok "Windows Defender Real-Time Protection off/absent" }
-        if ($rpObj.ida_pro -gt 0 -and $rpObj.ida_free -gt 0) { Warn "BOTH IDA Professional and IDA Free detected (IDA Free can shadow IDAPython/idasql!)" }
-        elseif ($rpObj.ida_pro -gt 0) { Ok "Optional IDA Professional detected (no IDA Free shadowing)" }
-        else { Info "Optional IDA Pro absent (Ghidra-primary works fully without it)" }
-        if ($rpObj.malcat) { Ok "Optional Malcat detected" } else { Info "Optional Malcat absent (capa/FLOSS fallback)" }
+        if ($rpObj.ida_pro -gt 0 -and $rpObj.ida_free -gt 0) {
+            Warn "BOTH IDA Professional and IDA Free detected (IDA Free can shadow IDAPython/idasql!)"
+            $detectedIda = "Pro + Free (shadow warning)"
+        } elseif ($rpObj.ida_pro -gt 0) {
+            Ok "Optional IDA Professional detected (no IDA Free shadowing)"
+            $detectedIda = "Pro"
+        } else {
+            Info "Optional IDA Pro absent (Ghidra-primary works fully without it)"
+        }
+        if ($rpObj.malcat) { Ok "Optional Malcat detected"; $detectedMalcat = "present" }
+        else { Info "Optional Malcat absent (capa/FLOSS fallback)" }
         if ($rpObj.has_winre) { Info "Existing C:\WinRE installation detected (idempotent upgrade/verify)" }
         if ($rpObj.has_marker) { Info "Clean snapshot marker C:\WinRE\.clean_snapshot already present" }
     } catch {
@@ -253,49 +302,67 @@ if ($probeJson) {
 }
 
 # =========================================================================
-Hdr "Step 4/6 — Host .env Configuration (NEVER copied to FlareVM)"
+Hdr "Step 4/6 — Host config\llm.env & config\lab.env (NEVER copied to FlareVM)"
 # =========================================================================
-if (-not $CheckMode) {
-    if (-not (Test-Path $envPath) -and (Test-Path (Join-Path $repo ".env.template"))) {
-        Copy-Item (Join-Path $repo ".env.template") $envPath
-        Ok "Scaffolded $envPath from .env.template"
-    }
-    Set-DotEnvValue $envPath "FLARE_HOST" $FlareHost
-    Set-DotEnvValue $envPath "FLARE_USER" $FlareUser
-    Set-DotEnvValue $envPath "FLARE_SSH_KEY" $FlareSshKey
-    Set-DotEnvValue $envPath "FLARE_SSH_PORT" "$FlareSshPort"
-    Set-DotEnvValue $envPath "WINRE_SNAPSHOT_GATE" "enforce"
-    if ($RevaiHost) { Set-DotEnvValue $envPath "REVAI_HOST" $RevaiHost }
+$llmUrlVal = $dotenv["WINRE_LLM_BASE_URL"]
+$llmModelVal = $dotenv["WINRE_LLM_MODEL"]
+$llmKeyPresent = [bool]$dotenv["WINRE_LLM_API_KEY"]
 
-    if (-not $NonInteractive) {
-        $curUrl = $dotenv["WINRE_LLM_BASE_URL"]
-        $curModel = $dotenv["WINRE_LLM_MODEL"]
-        $inUrl = Read-Host "  WINRE_LLM_BASE_URL [$curUrl]"
-        if ($inUrl) { Set-DotEnvValue $envPath "WINRE_LLM_BASE_URL" $inUrl }
-        $inModel = Read-Host "  WINRE_LLM_MODEL [$curModel]"
-        if ($inModel) { Set-DotEnvValue $envPath "WINRE_LLM_MODEL" $inModel }
-        $inKeySec = Read-Host "  WINRE_LLM_API_KEY (blank keeps existing, hidden)" -AsSecureString
+if (-not $CheckMode) {
+    if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Force -Path $configDir | Out-Null }
+    if (-not (Test-Path $labEnvPath) -and (Test-Path (Join-Path $configDir "lab.env.template"))) {
+        Copy-Item (Join-Path $configDir "lab.env.template") $labEnvPath
+    }
+    Set-DotEnvValue $labEnvPath "FLARE_HOST" $FlareHost
+    Set-DotEnvValue $labEnvPath "FLARE_USER" $FlareUser
+    Set-DotEnvValue $labEnvPath "FLARE_SSH_KEY" $FlareSshKey
+    Set-DotEnvValue $labEnvPath "FLARE_SSH_PORT" "$FlareSshPort"
+    Set-DotEnvValue $labEnvPath "WINRE_SNAPSHOT_GATE" "enforce"
+    if ($RevaiHost) { Set-DotEnvValue $labEnvPath "REVAI_HOST" $RevaiHost }
+
+    if (Test-Path $llmEnvPath) {
+        Ok "Preserving existing $llmEnvPath (not overwritten)"
+        $existingLlm = Read-DotEnv $llmEnvPath
+        $llmUrlVal = $existingLlm["WINRE_LLM_BASE_URL"]
+        $llmModelVal = $existingLlm["WINRE_LLM_MODEL"]
+        $llmKeyPresent = [bool]$existingLlm["WINRE_LLM_API_KEY"]
+        Invoke-LlmProbe $llmUrlVal $llmModelVal $existingLlm["WINRE_LLM_API_KEY"]
+    } elseif (-not $NonInteractive) {
+        if (Test-Path (Join-Path $configDir "llm.env.template")) {
+            Copy-Item (Join-Path $configDir "llm.env.template") $llmEnvPath
+        }
+        Write-Host "  Press Enter to leave any LLM value blank and edit config\llm.env later." -ForegroundColor DarkGray
+        $inUrl = Read-Host "  WINRE_LLM_BASE_URL (base or full /chat/completions) [$llmUrlVal]"
+        if ($inUrl) { $llmUrlVal = $inUrl; Set-DotEnvValue $llmEnvPath "WINRE_LLM_BASE_URL" $inUrl }
+        $inModel = Read-Host "  WINRE_LLM_MODEL [$llmModelVal]"
+        if ($inModel) { $llmModelVal = $inModel; Set-DotEnvValue $llmEnvPath "WINRE_LLM_MODEL" $inModel }
+        $inKeySec = Read-Host "  WINRE_LLM_API_KEY (hidden; blank OK for local Ollama/vLLM)" -AsSecureString
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($inKeySec)
         try {
             $plainKey = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-            if ($plainKey) { Set-DotEnvValue $envPath "WINRE_LLM_API_KEY" $plainKey }
+            if ($plainKey) { Set-DotEnvValue $llmEnvPath "WINRE_LLM_API_KEY" $plainKey; $llmKeyPresent = $true }
+            Invoke-LlmProbe $llmUrlVal $llmModelVal $plainKey
         } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-        $inVtSec = Read-Host "  Optional WINRE_VT_API_KEY (blank skips, hidden)" -AsSecureString
-        $vbstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($inVtSec)
-        try {
-            $plainVt = [Runtime.InteropServices.Marshal]::PtrToStringAuto($vbstr)
-            if ($plainVt) { Set-DotEnvValue $envPath "WINRE_VT_API_KEY" $plainVt }
-        } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($vbstr) }
     }
-    Ok "Host .env updated at $envPath (kept strictly on Host; never synced to FlareVM)"
+    Ok "Config saved strictly on Host ($labEnvPath, $llmEnvPath); never synced to FlareVM"
 } else {
-    Info "CheckMode: skipping .env write"
+    Info "CheckMode: skipping config write"
 }
 
 if ($CheckMode) {
     Hdr "CheckMode Complete"
     Ok "Pre-flight and FlareVM SSH probe succeeded without modifying either machine."
     exit 0
+}
+
+if (-not $NonInteractive) {
+    Hdr "Confirmation Summary"
+    Write-Host "  Mode:     $Mode"
+    Write-Host "  FlareVM:  ${FlareUser}@${FlareHost}:${FlareSshPort} (key: $FlareSshKey)"
+    Write-Host "  Optional: IDA=$detectedIda | Malcat=$detectedMalcat"
+    Write-Host "  LLM:      url=$(if ($llmUrlVal) { $llmUrlVal } else { '(blank)' }) | model=$(if ($llmModelVal) { $llmModelVal } else { '(blank)' }) | key=$(if ($llmKeyPresent) { 'set' } else { 'blank' })"
+    $go = Read-Host "  Proceed with installation? [Y/n]"
+    if ($go -eq "n" -or $go -eq "N") { Info "Aborted by user before modifying either machine."; exit 0 }
 }
 
 # =========================================================================
@@ -305,7 +372,10 @@ $setupVenv = Join-Path $repo "ops\setup_host_venv.ps1"
 if (Test-Path $setupVenv) {
     Write-Host "`n  [5.1] Setting up Host Python venv ..." -ForegroundColor Cyan
     & powershell -ExecutionPolicy Bypass -File $setupVenv
-    if ($LASTEXITCODE -ne 0) { Warn "setup_host_venv.ps1 exited $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) {
+        Fail "setup_host_venv.ps1 failed ($LASTEXITCODE) — aborting before staging/syncing with a broken venv."
+        exit 1
+    }
 }
 
 if (-not $SkipProvision) {
@@ -315,7 +385,7 @@ if (-not $SkipProvision) {
     if ($LASTEXITCODE -ne 0) { Warn "provision_tools.ps1 reported gaps (review DOWNLOAD FAILURES above)" }
 }
 
-Write-Host "`n  [5.3] Syncing WinRE repo -> C:\WinRE (excluding .env, internal/, docs/internal/) ..." -ForegroundColor Cyan
+Write-Host "`n  [5.3] Syncing WinRE repo -> C:\WinRE (excluding .venv, .env, config\*.env, internal/) ..." -ForegroundColor Cyan
 & powershell -ExecutionPolicy Bypass -File (Join-Path $repo "ops\sync_to_flare.ps1") `
     -FlareHost $FlareHost -User $FlareUser -SshKey $FlareSshKey -SshPort $FlareSshPort
 if ($LASTEXITCODE -ne 0) { Fail "sync_to_flare.ps1 failed ($LASTEXITCODE)"; exit 1 }
@@ -347,7 +417,7 @@ if ($LASTEXITCODE -ne 0) { Warn "smoke_flare.py exited $LASTEXITCODE" }
 Hdr "Step 6/6 — Manual Operator Checklist (Final Safety Gate)"
 # =========================================================================
 Step "1. Disconnect FlareVM NAT / external internet adapter (keep ONLY the isolated host-only adapter)."
-Step "2. Confirm C:\WinRE\.env does NOT exist on FlareVM."
+Step "2. Confirm C:\WinRE\.env and C:\WinRE\config\*.env do NOT exist on FlareVM."
 Step "3. In your hypervisor, take a clean snapshot named e.g. CLEAN-GOLD (snapshot management is strictly manual)."
 Step "4. Attest the clean snapshot on the Host:"
 Write-Host "       .venv\Scripts\python.exe -m winre.snapshot_gate attest --action restored"

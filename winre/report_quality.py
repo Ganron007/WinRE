@@ -639,8 +639,7 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                 return
             request_timeout = max(1, min(request_timeout,
                                          int(max(1.0, r_budget.remaining()))))
-            review_max_tokens = llm_client.max_output_tokens(
-                os.environ.get("WINRE_LLM_MAX_OUTPUT_TOKENS") or 8192)
+            review_max_tokens = llm_client.default_max_output_tokens()
             request_payload = llm_client.chat_request_payload(
                 messages, model=reviewer_model, max_tokens=review_max_tokens,
                 tools=[_CLAIM_REVIEW_TOOL],
