@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -50,6 +51,150 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_HEX_VA_DLL_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{5,16}\.(?:dll|exe)$")
+_FRIDA_PDB_MARKERS = ("libfrida-agent", "frida-agent", "frida-gadget")
+_FRIDA_BYTE_MARKERS = (
+    b"frida:rpc",
+    b"frida-core/lib/agent",
+    b"frida_agent_main",
+    b"libfrida-agent-raw.pdb",
+    b"gum-js-loop",
+)
+_SYMBOLIZER_PDB_NAMES = frozenset({"dbghelp.pdb", "symsrv.pdb", "dbgcore.pdb"})
+_SYMBOLIZER_BYTE_MARKERS = (
+    b"dktools\\debuggers\\symsrv\\pdbreader.cpp",
+    b"symsrv.pdb",
+    b"dbghelp.pdb",
+    b"dbgcore.pdb",
+)
+
+
+def _is_hex_va_module_filename(name: str) -> bool:
+    """True when pe-sieve saved an unmapped module by bare hex VA (e.g. c80000.dll)."""
+    return bool(_HEX_VA_DLL_RE.match(Path(str(name or "")).name))
+
+
+def _pe_pdb_names(path: Path) -> list[str]:
+    """Read CodeView PDB filenames from a PE debug directory without loading the whole file."""
+    pdbs: list[str] = []
+    try:
+        import pefile  # type: ignore
+    except Exception:
+        return pdbs
+    try:
+        pe = pefile.PE(str(path), fast_load=True)
+        try:
+            pe.parse_data_directories(
+                directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]]
+            )
+            for dbg in (getattr(pe, "DIRECTORY_ENTRY_DEBUG", None) or []):
+                entry = getattr(dbg, "entry", None)
+                raw = getattr(entry, "PdbFileName", None) if entry is not None else None
+                if raw:
+                    if isinstance(raw, (bytes, bytearray)):
+                        s = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+                    else:
+                        s = str(raw).split("\x00", 1)[0]
+                    if s:
+                        pdbs.append(s)
+        finally:
+            try:
+                pe.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return pdbs
+
+
+def _inspect_pe_origin(path: Path) -> str | None:
+    """Identify Frida agent DLLs and Windows symbolizer DLLs mapped alongside Frida.
+
+    Returns:
+      * ``"frida_agent"`` for Frida's own injected agent/gadget DLLs.
+      * ``"frida_symbolizer_os"`` for ``dbghelp.dll`` / ``symsrv.dll`` /
+        ``dbgcore.dll`` (only excluded when Frida is present AND the dump is
+        an anonymous hex-VA mapped module).
+      * ``None`` otherwise (never matches bare ``"frida"`` so words like
+        ``"Friday"`` in real malware are never misclassified).
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None
+    low_name = p.name.lower()
+    if any(tok in low_name for tok in _FRIDA_PDB_MARKERS):
+        return "frida_agent"
+    pdbs = _pe_pdb_names(p)
+    for pdb in pdbs:
+        pdb_low = pdb.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if any(tok in pdb_low for tok in _FRIDA_PDB_MARKERS):
+            return "frida_agent"
+    for pdb in pdbs:
+        pdb_low = pdb.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if pdb_low in _SYMBOLIZER_PDB_NAMES:
+            return "frida_symbolizer_os"
+    # Bounded chunk scan fallback for stripped/unusual CodeView entries (e.g.
+    # Windows dbgcore.dll carrying dktools\debuggers\symsrv\pdbreader.cpp).
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return None
+    if size < 16 or size > 64 * 1024 * 1024:
+        return None
+    try:
+        chunk_size = 4 * 1024 * 1024
+        frida_hits = 0
+        sym_hit = False
+        overlap = 128
+        tail = b""
+        with p.open("rb") as fh:
+            while True:
+                buf = fh.read(chunk_size)
+                if not buf:
+                    break
+                window = tail + buf
+                low = window.lower()
+                for marker in _FRIDA_BYTE_MARKERS:
+                    if marker in low:
+                        frida_hits += 1
+                if frida_hits >= 2:
+                    return "frida_agent"
+                if not sym_hit:
+                    for marker in _SYMBOLIZER_BYTE_MARKERS:
+                        if marker in low:
+                            sym_hit = True
+                            break
+                tail = window[-overlap:]
+        if sym_hit:
+            return "frida_symbolizer_os"
+    except OSError:
+        return None
+    return None
+
+
+def _norm_va(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    return s.lstrip("0") or "0"
+
+
+def _effective_implanted_pe_for_pid(
+    raw_implanted: int,
+    pe_vas: set[str],
+    excluded_vas: set[str],
+) -> int:
+    """Subtract ONLY workingset-reported PEs proven to be OS/Frida modules."""
+    if raw_implanted <= 0:
+        return 0
+    if not excluded_vas:
+        return raw_implanted
+    if pe_vas:
+        proven = len(pe_vas & excluded_vas)
+        return max(0, raw_implanted - proven)
+    return max(0, raw_implanted - len(excluded_vas))
 
 
 def _magic(path: Path) -> bytes:
@@ -648,9 +793,13 @@ def discover_artifacts(
     mem_root = dyn_p / "memory"
     pe_sieve_summary: dict[str, Any] = {
         "scanned": 0, "modified": 0, "patched": 0, "iat_hooked": 0,
-        "implanted_pe": 0, "implanted_shc": 0,
+        "implanted_pe": 0, "raw_implanted_pe": 0, "effective_implanted_pe": 0,
+        "frida_excluded_pe_count": 0, "non_frida_unpacked_pe_count": 0,
+        "implanted_shc": 0,
         "scan_reports_count": 0, "sources": [], "pids_scanned": [],
     }
+    raw_implanted_by_pid: dict[int, int] = {}
+    workingset_pe_vas_by_pid: dict[int, set[str]] = {}
     frida_present = False
     if mem_root.is_dir():
         # 1) pe-sieve / hollows report files (root and process_<pid> dirs).
@@ -731,6 +880,20 @@ def discover_artifacts(
                 pe_sieve_summary["implanted_pe"] = max(
                     int(pe_sieve_summary.get("implanted_pe") or 0),
                     int(mod.get("implanted_pe") or 0))
+                pe_sieve_summary["raw_implanted_pe"] = pe_sieve_summary["implanted_pe"]
+                if isinstance(_spid, int):
+                    raw_implanted_by_pid[_spid] = max(
+                        raw_implanted_by_pid.get(_spid, 0),
+                        int(mod.get("implanted_pe") or 0))
+                    for _scan_entry in (sr.get("scans") or []):
+                        if not isinstance(_scan_entry, dict):
+                            continue
+                        _ws = _scan_entry.get("workingset_scan")
+                        if isinstance(_ws, dict) and int(_ws.get("has_pe") or 0) == 1:
+                            _mva = _ws.get("module")
+                            if _mva:
+                                workingset_pe_vas_by_pid.setdefault(_spid, set()).add(
+                                    _norm_va(_mva))
                 pe_sieve_summary["implanted_shc"] = max(
                     int(pe_sieve_summary.get("implanted_shc") or 0),
                     int(mod.get("implanted_shc") or 0))
@@ -846,6 +1009,46 @@ def discover_artifacts(
             if kept is not None:
                 rec["dup_of"] = kept.get("path")
 
+    # Content/PDB origin pass for dumped PE modules (pe-sieve saves unmapped
+    # modules by bare hex VA such as c80000.dll / 103000000.dll / 180000000.dll,
+    # so filename matching alone misses Frida's own agent + Gum symbolizer DLLs).
+    for rec in records:
+        if rec.get("extension") not in (".dll", ".exe") or not rec.get("is_pe"):
+            continue
+        p_full = root_p / str(rec.get("path") or "")
+        if not p_full.is_file():
+            continue
+        origin = _inspect_pe_origin(p_full)
+        if origin:
+            rec["pe_origin"] = origin
+            if origin == "frida_agent":
+                frida_present = True
+
+    frida_present_final = bool(
+        frida_present or any("frida-agent" in str(r.get("path") or "").lower()
+                             for r in records))
+    for rec in records:
+        # Frida's 64-bit agent DLL exceeds PE_AUTO_EXPORT_CEILING_BYTES (25 MB),
+        # so its initial reason is "exceeds_pe_size_cap"; still reclassify it
+        # as os_or_frida_module so effective_implanted_pe excludes it cleanly.
+        if rec.get("excluded_reason") not in (None, "exceeds_pe_size_cap"):
+            continue
+        origin = rec.get("pe_origin")
+        if origin == "frida_agent":
+            rec["artifact_class"] = EXCLUDED_FRIDA_OR_OS
+            rec["excluded_reason"] = "os_or_frida_module"
+            rec["exportable"] = False
+            rec["is_shellcode"] = False
+        elif (
+            origin == "frida_symbolizer_os"
+            and frida_present_final
+            and _is_hex_va_module_filename(str(rec.get("path") or ""))
+        ):
+            rec["artifact_class"] = EXCLUDED_FRIDA_OR_OS
+            rec["excluded_reason"] = "frida_symbolizer_os_module"
+            rec["exportable"] = False
+            rec["is_shellcode"] = False
+
     unpacked_pe_dumps = [r for r in records
                          if r.get("artifact_class") == UNPACKED_PE
                          and not r.get("excluded_reason")
@@ -857,9 +1060,41 @@ def discover_artifacts(
                         if r.get("artifact_class") == MEMORY_MINIDUMP
                         and not r.get("excluded_reason")]
     excluded_artifacts = [r for r in records if r.get("excluded_reason")]
-    pe_sieve_summary["frida_present"] = bool(
-        frida_present or any("frida-agent" in str(r.get("path") or "").lower()
-                             for r in records))
+    excluded_pe_vas_by_pid: dict[int, set[str]] = {}
+    frida_excluded_unique: set[str] = set()
+    for rec in excluded_artifacts:
+        if rec.get("excluded_reason") not in (
+            "os_or_frida_module", "frida_symbolizer_os_module"
+        ):
+            continue
+        if rec.get("pe_origin") not in ("frida_agent", "frida_symbolizer_os"):
+            continue
+        rpid = _safe_int(rec.get("pid"))
+        rva = rec.get("va") or rec.get("module")
+        if rva:
+            nva = _norm_va(rva)
+            frida_excluded_unique.add(f"{rpid}:{nva}" if rpid is not None else nva)
+            if rpid is not None:
+                excluded_pe_vas_by_pid.setdefault(rpid, set()).add(nva)
+    pe_sieve_summary["frida_present"] = frida_present_final
+    pe_sieve_summary["frida_excluded_pe_count"] = len(frida_excluded_unique)
+    pe_sieve_summary["non_frida_unpacked_pe_count"] = len(unpacked_pe_dumps)
+    if raw_implanted_by_pid:
+        eff_by_pid = {
+            pid: _effective_implanted_pe_for_pid(
+                raw_cnt,
+                workingset_pe_vas_by_pid.get(pid, set()),
+                excluded_pe_vas_by_pid.get(pid, set()),
+            )
+            for pid, raw_cnt in raw_implanted_by_pid.items()
+        }
+        pe_sieve_summary["effective_implanted_pe"] = max(eff_by_pid.values()) if eff_by_pid else 0
+    else:
+        raw_imp = int(pe_sieve_summary.get("raw_implanted_pe") or 0)
+        pe_sieve_summary["effective_implanted_pe"] = (
+            max(0, raw_imp - len(frida_excluded_unique))
+            if frida_present_final else raw_imp
+        )
     out = {
         "schema": SCHEMA,
         "artifacts": records if include_reports else [

@@ -1088,6 +1088,31 @@ $task = Get-ScheduledTask -TaskName "WinRE-X64dbg-Once" -ErrorAction SilentlyCon
 if ($task) { Ok "scheduled task WinRE-X64dbg-Once present" }
 else { Warn "scheduled task WinRE-X64dbg-Once absent - x64dbg MCP needs a console-session kick; create it per docs\X64DBG-MCP.md or let the on-demand manager launch x64dbg." }
 
+# Ensure x64dbg-MCP-Server mcp_config.json binds 0.0.0.0 with a persistent token
+# (the Zig plugin defaults to 127.0.0.1 and generates a random token every launch).
+foreach ($dbgSpec in @(
+    @{ Dir = "C:\Tools\x64dbg\release\x64"; Port = 9094 },
+    @{ Dir = "C:\Tools\x64dbg\release\x32"; Port = 9095 }
+)) {
+    if (Test-Path -LiteralPath $dbgSpec.Dir) {
+        $cfgPath = Join-Path $dbgSpec.Dir "mcp_config.json"
+        if ($CheckMode) {
+            if (Test-Path -LiteralPath $cfgPath) { Ok "x64dbg mcp_config.json present -> $cfgPath" }
+            else { Act "write $cfgPath (0.0.0.0:$($dbgSpec.Port) + persistent AuthToken)" }
+        } else {
+            $cur = $null
+            if (Test-Path -LiteralPath $cfgPath) {
+                try { $cur = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json } catch { $cur = $null }
+            }
+            $tok = if ($cur -and $cur.AuthToken -and "$($cur.AuthToken)".Length -ge 8) { "$($cur.AuthToken)" } else { [Guid]::NewGuid().ToString("N") }
+            $ip = if ($cur -and $cur.IpAddress -and "$($cur.IpAddress)" -ne "127.0.0.1") { "$($cur.IpAddress)" } else { "0.0.0.0" }
+            $obj = [ordered]@{ IpAddress = $ip; Port = $dbgSpec.Port; AutoStart = $true; AuthToken = $tok }
+            $obj | ConvertTo-Json -Compress | Set-Content -LiteralPath $cfgPath -Encoding ASCII
+            Ok "x64dbg mcp_config.json configured -> $cfgPath (0.0.0.0:$($dbgSpec.Port))"
+        }
+    }
+}
+
 # --- 4b. logon hygiene (idempotent) -------------------------------------------
 # FlareVM's BinDiff installer leaves a machine Run entry (BinDiffPerUserSetup)
 # that HANGS at every logon (GUI-ish setup, observed >20s) and produces

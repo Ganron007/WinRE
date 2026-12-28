@@ -76,8 +76,12 @@ def enrich_pcap(dyn_dir: Path, budget=None) -> dict:
         return {"ok": False, "status": "budget_exhausted",
                 "reason_code": "wall_clock_budget", "error": str(exc)}
     try:
-        r = run_bounded([sys.executable, str(script), str(dyn_dir)],
-                        timeout=timeout)
+        repo_root = Path(__file__).resolve().parents[1]
+        r = run_bounded(
+            [sys.executable, "-m", "winre.enrich_pcap_tshark", str(dyn_dir)],
+            timeout=timeout,
+            cwd=str(repo_root),
+        )
         try:
             intel = json.loads((dyn_dir / "network_intel.json").read_text(
                 encoding="utf-8"))

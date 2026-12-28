@@ -438,15 +438,23 @@ def _rule_severity_for_verdict(verdict_label: str | None) -> str:
 
 def _yara_body(rule_id: str, strings: list[str], imports: list[str],
                *, verdict_label: str | None = None) -> str:
-    """Build a YARA rule body: imports-first, then unique strings."""
+    """Build a YARA rule body: stub for benign/clean, else imports + unique strings."""
     severity = _rule_severity_for_verdict(verdict_label)
     desc = "Generated deterministically from WinRE evidence"
-    if severity == "informational":
+    is_benign_stub = severity == "informational"
+    if is_benign_stub:
         desc += " (informational: benign/legitimate sample — not a malware hunt rule)"
+    quality = "stub" if is_benign_stub else "detection"
     lines = [f'rule {rule_id} {{', "    meta:", "        author = \"WinRE pipeline\"",
              f"        description = \"{desc}\"",
              "        source = \"evidence-pack\"",
+             f"        quality = \"{quality}\"",
              f"        severity = \"{severity}\""]
+    if is_benign_stub:
+        lines.append("    condition:")
+        lines.append("        false")
+        lines.append("}")
+        return "\n".join(lines)
     cond: list[str] = []
     use_strings = len(strings) >= 2
     if imports and use_strings:
@@ -755,6 +763,7 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
         "sigma_status": "empty" if sigma_empty else "populated",
         "sigma_selection_count": sigma_selections,
         "severity": _rule_severity_for_verdict(verdict_label),
+        "quality": "stub" if _rule_severity_for_verdict(verdict_label) == "informational" else "detection",
         "verdict_basis": verdict_label or "unknown",
         "curation": curation,
         "honesty": "rules are deterministic; no LLM-authored content",

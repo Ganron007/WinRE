@@ -1380,11 +1380,15 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
                               or rep.get("sigma_valid") is False)
             yara_ok = not compile_failed
             err = None
+            is_benign_stub = (
+                rep.get("quality") == "stub"
+                and rep.get("severity") == "informational"
+            )
             if compile_failed:
                 err = ("YARA compile failed: " + str(rep.get("compile_error"))[:200]
                        if rep.get("compiled") is False else
                        "Sigma YAML invalid: " + str(rep.get("sigma_error"))[:200])
-            elif rep.get("empty_rule"):
+            elif rep.get("empty_rule") and not is_benign_stub:
                 err = "empty rule (no evidence)"
             # mirror the local path: an evidence-free rule is a fallback, so the
             # audit can see it (the remote writer previously omitted it entirely,
@@ -1392,7 +1396,9 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
             pack.write("yara", "META.json", stage_result(
                 "yara", yara_ok, summary=f"rule={rep.get('rule_id')}",
                 rule_id=rep.get("rule_id"),
-                fallback=bool(rep.get("empty_rule")),
+                fallback=bool(rep.get("empty_rule")) and not is_benign_stub,
+                quality=rep.get("quality"),
+                severity=rep.get("severity"),
                 compiled=rep.get("compiled"),
                 compile_error=rep.get("compile_error"),
                 sigma_valid=rep.get("sigma_valid"),
@@ -1433,6 +1439,22 @@ def run_remote_pipeline(sample: Path, *, max_seconds: int = 150,
         (pack.root / "composite.json").write_text(
             json.dumps(results["composite"], indent=2, default=str) + "\n",
             encoding="utf-8")
+
+        # Refresh YARA once findings/composite settle on benign/clean (static
+        # mode runs _r_yara before _r_report writes findings.json, which would
+        # otherwise emit severity=low + MSVC prologues on clean OS binaries).
+        _final_lvl = str(
+            (results["findings"].get("verdict") or {}).get("level")
+            or results["composite"].get("level")
+            or ""
+        ).strip().lower()
+        if _final_lvl in ("benign", "clean", "legitimate"):
+            try:
+                _y_prev = pack.read("yara", "META.json") or {}
+                if _y_prev.get("severity") != "informational" or _y_prev.get("quality") != "stub":
+                    _r_yara()
+            except Exception:
+                pass
 
         # report + audit + RevAI-contract reporting chain (local)
         results["report"] = _report(pack, sha, results["quick"],

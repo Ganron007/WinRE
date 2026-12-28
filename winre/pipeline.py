@@ -559,18 +559,24 @@ def _yara(pack: EvidencePack, quick: dict, dynamic: dict | None) -> dict:
                           or rep.get("sigma_valid") is False)
         yara_ok = not compile_failed
         err = None
+        is_benign_stub = (
+            rep.get("quality") == "stub"
+            and rep.get("severity") == "informational"
+        )
         if compile_failed:
             err = ("YARA compile failed: " + str(rep.get("compile_error"))[:200]
                    if rep.get("compiled") is False else
                    "Sigma YAML invalid: " + str(rep.get("sigma_error"))[:200])
-        elif rep.get("empty_rule"):
+        elif rep.get("empty_rule") and not is_benign_stub:
             err = "empty rule (no evidence)"
         # honesty: a rule with no evidence (condition: false) is a fallback,
         # not a success - the audit must see it
         pack.write("yara", "META.json", stage_result(
             "yara", yara_ok, summary=f"rule={rep.get('rule_id')}",
             rule_id=rep.get("rule_id"),
-            fallback=bool(rep.get("empty_rule")),
+            fallback=bool(rep.get("empty_rule")) and not is_benign_stub,
+            quality=rep.get("quality"),
+            severity=rep.get("severity"),
             compiled=rep.get("compiled"),
             compile_error=rep.get("compile_error"),
             sigma_valid=rep.get("sigma_valid"),

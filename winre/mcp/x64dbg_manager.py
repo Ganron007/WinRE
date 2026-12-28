@@ -197,6 +197,45 @@ def xdbg_arch(sample: str | os.PathLike | None = None,
     return bits if bits in (32, 64) else DEFAULT_ARCH
 
 
+def _ensure_mcp_config_vm(cfg: dict, arch: int) -> None:
+    """Ensure mcp_config.json beside x64dbg/x32dbg binds 0.0.0.0 with a persistent token.
+
+    duty1g/x64dbg-mcp-server defaults to 127.0.0.1 and generates a fresh random
+    AuthToken on every launch when mcp_config.json is absent, causing remote
+    WinError 10061 / HTTP 401 failures on clean base VMs.
+    """
+    exe = XDBG_BIN.get(arch, XDBG_BIN[DEFAULT_ARCH])
+    port = 9094 if arch == 64 else 9095
+    cfg_dir = exe.rsplit("\\", 1)[0]
+    cfg_path = f"{cfg_dir}\\mcp_config.json".replace("'", "''")
+    ps = (
+        f"$p='{cfg_path}'; $d='{cfg_dir.replace(chr(39), chr(39)*2)}'; "
+        "if (Test-Path -LiteralPath $d) { "
+        "$j=$null; if (Test-Path -LiteralPath $p) { "
+        "try { $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { $j = $null } }; "
+        "$tok = if ($j -and $j.AuthToken -and \"$($j.AuthToken)\".Length -ge 8) "
+        "{ \"$($j.AuthToken)\" } else { [Guid]::NewGuid().ToString('N') }; "
+        "$ip = if ($j -and $j.IpAddress) { \"$($j.IpAddress)\" } else { '0.0.0.0' }; "
+        "if ($ip -eq '127.0.0.1') { $ip = '0.0.0.0' }; "
+        "$obj = [ordered]@{ IpAddress=$ip; Port=" + str(port) + "; AutoStart=$true; AuthToken=$tok }; "
+        "$obj | ConvertTo-Json -Compress | Set-Content -LiteralPath $p -Encoding ASCII; "
+        "Write-Output ('WINRE_XDBG_TOK=' + $tok) }"
+    )
+    try:
+        r = remote_driver.ssh_ps(cfg, ps, timeout=30)
+        for line in (r.stdout or "").splitlines():
+            if "WINRE_XDBG_TOK=" in line:
+                tok = line.split("WINRE_XDBG_TOK=", 1)[1].strip()
+                if tok:
+                    host = str(cfg.get("host") or "").strip()
+                    if host:
+                        X64DbgClient.set_token(host, tok)
+                        X64DbgClient.set_token(f"http://{host}:{port}", tok)
+                break
+    except Exception:
+        pass
+
+
 def _launch_on_vm(cfg: dict, arch: int = DEFAULT_ARCH) -> bool:
     """Start the right x64dbg on the VM via scheduled task (interactive
     session). `arch` picks x64dbg.exe (64) or x32dbg.exe (32).
@@ -216,12 +255,18 @@ def _launch_on_vm(cfg: dict, arch: int = DEFAULT_ARCH) -> bool:
     ps = (
         f'powershell -NoProfile -Command "Stop-ScheduledTask -TaskName '
         f'\'{task}\' -ErrorAction SilentlyContinue; '
+        f'$hasDesktop = (@(Get-Process explorer -ErrorAction SilentlyContinue).Count -gt 0); '
         f'$a = New-ScheduledTaskAction -Execute '
         f'\'{exe}\'; '
-        f'$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive '
-        f'-RunLevel Highest; $s = New-ScheduledTaskSettingsSet; '
+        f'if ($hasDesktop) {{ '
+        f'$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest '
+        f'}} else {{ '
+        f'$p = New-ScheduledTaskPrincipal -UserId \'SYSTEM\' -LogonType ServiceAccount -RunLevel Highest '
+        f'}}; '
+        f'$s = New-ScheduledTaskSettingsSet; '
         f'Register-ScheduledTask -TaskName \'{task}\' -Action $a -Principal $p '
-        f'-Settings $s -Force | Out-Null; Start-ScheduledTask -TaskName \'{task}\'"'
+        f'-Settings $s -Force | Out-Null; Start-ScheduledTask -TaskName \'{task}\'; '
+        f'Write-Output (\'WINRE_DBG_INTERACTIVE=\' + [int]$hasDesktop)"'
     )
     r = remote_driver.ssh_run(cfg, ps, timeout=60)
     return r.returncode == 0
@@ -417,6 +462,10 @@ def ensure_mcp(base: str | None = None, wait_s: int = 90,
         cfg = cfg or remote_driver.flare_cfg()
         host = cfg["host"]
         arch = xdbg_arch(sample, cfg)
+        # Ensure mcp_config.json binds 0.0.0.0 and cache its bearer token before
+        # probing or launching (prevents 127.0.0.1 / 401 failures on fresh VMs).
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            _ensure_mcp_config_vm(cfg, arch)
         heal = _heal_firewall_vm(cfg)
         X64DbgClient.forget_port()
         xc = X64DbgClient(base=base, host=host, default_timeout=10)
@@ -464,8 +513,13 @@ def ensure_mcp(base: str | None = None, wait_s: int = 90,
                 info["launch_retried"] = True
                 _heal_firewall_vm(cfg)
                 _launch_on_vm(cfg, arch)
+        ps_arch = _running_arch_vm(cfg)
+        info["process_running_arch"] = ps_arch
+        err_msg = _not_up(wait_s, arch)
+        if ps_arch is None:
+            err_msg += " [process did not stay running; check interactive desktop/AutoAdminLogon or plugin load]"
         return False, {**info, "ports_tried": list(X64DbgClient.MCP_PORTS),
-                       "error": _not_up(wait_s, arch)}
+                       "error": err_msg}
 
 
 def restart_mcp(wait_s: int = 90,

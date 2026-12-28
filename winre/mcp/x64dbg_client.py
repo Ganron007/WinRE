@@ -74,14 +74,39 @@ class X64DbgClient:
     MCP_PORTS: tuple[int, ...] = (9094, 9095)
 
     _port_cache: dict[str, int | None] = {}
+    _token_cache: dict[str, str] = {}
 
     def __init__(self, base: str | None = None, default_timeout: int = 60,
-                 *, host: str | None = None):
+                 *, host: str | None = None, token: str | None = None):
         h = host or "127.0.0.1"
+        self.host = h
         self.base = (base or self.resolve_base(h)).rstrip("/")
         self.default_timeout = default_timeout
+        self.token = (
+            token
+            if token is not None
+            else (
+                os.environ.get("X64DBG_MCP_TOKEN", "").strip()
+                or self._token_cache.get(h.strip().lower(), "")
+                or self._token_cache.get(self.base.lower(), "")
+            )
+        )
         # monotonic id; x64dbg-MCP doesn't validate, but JSON-RPC wants one
         self._id = 0
+
+    @classmethod
+    def set_token(cls, key: str, token: str) -> None:
+        k = (key or "").strip().lower()
+        if k and token:
+            cls._token_cache[k] = token.strip()
+        elif k:
+            cls._token_cache.pop(k, None)
+
+    def _headers(self) -> dict[str, str]:
+        hdrs = {"Content-Type": "application/json"}
+        if self.token:
+            hdrs["Authorization"] = f"Bearer {self.token}"
+        return hdrs
 
     # --- port discovery ----------------------------------------------------
 
@@ -153,7 +178,7 @@ class X64DbgClient:
         req = urllib.request.Request(
             f"{self.base}/",
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=self._headers(),
             method="POST",
         )
         try:
@@ -195,7 +220,7 @@ class X64DbgClient:
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base}/", data=data,
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers=self._headers(), method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=10) as r:

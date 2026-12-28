@@ -16,7 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .process_util import run_bounded
+try:
+    from .process_util import run_bounded
+except ImportError:
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from winre.process_util import run_bounded
 
 
 def tshark_available() -> str | None:

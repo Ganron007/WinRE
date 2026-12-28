@@ -660,20 +660,31 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         pss = memory_manifest.get("pe_sieve_summary") if isinstance(
             memory_manifest, dict) else None
         if isinstance(pss, dict) and int(pss.get("scan_reports_count") or 0) > 0:
+            _raw_imp = int(pss.get("raw_implanted_pe")
+                           if pss.get("raw_implanted_pe") is not None
+                           else (pss.get("implanted_pe") or 0))
+            _eff_imp = int(pss.get("effective_implanted_pe")
+                           if pss.get("effective_implanted_pe") is not None
+                           else _raw_imp)
+            _frida_excl = int(pss.get("frida_excluded_pe_count") or 0)
             pe_sieve_findings = {
                 "pids_scanned": list(pss.get("pids_scanned") or []),
                 "modified_total": int(pss.get("modified") or 0),
                 "patched": int(pss.get("patched") or 0),
                 "iat_hooked": int(pss.get("iat_hooked") or 0),
-                "implanted_pe": int(pss.get("implanted_pe") or 0),
+                "implanted_pe": _eff_imp,
+                "raw_implanted_pe": _raw_imp,
+                "effective_implanted_pe": _eff_imp,
+                "frida_excluded_pe_count": _frida_excl,
                 "implanted_shc": int(pss.get("implanted_shc") or 0),
                 "frida_present": bool(pss.get("frida_present")),
                 "scan_reports_count": int(pss.get("scan_reports_count") or 0),
                 "sources": pss.get("sources") or [],
                 "note": ("classified pe-sieve/hollows_hunter summary"
                          if not pss.get("frida_present") else
-                         "frida-agent.dll detected in scanned process; API hook "
-                         "trampolines account for patched/shellcode artifacts unless correlated"),
+                         "frida-agent detected in scanned process; Frida agent/symbolizer "
+                         f"modules excluded ({_frida_excl} PE(s)) and API hook trampolines "
+                         "account for patched/shellcode artifacts unless correlated"),
             }
         else:
             scan_reports = sorted(mem_dir.rglob("scan_report.json"))
@@ -708,6 +719,9 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
                     "patched": patched,
                     "iat_hooked": iat_hooked,
                     "implanted_pe": implanted_pe,
+                    "raw_implanted_pe": implanted_pe,
+                    "effective_implanted_pe": implanted_pe,
+                    "frida_excluded_pe_count": 0,
                     "implanted_shc": implanted_shc,
                     "frida_present": frida_present,
                     "note": ("frida-agent.dll detected in scanned process; API hook "
@@ -790,12 +804,17 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         "policy": ("family-distinctive curated YARA cannot be cleared by "
                    "dynamic evidence"),
     }
-    # A PE that pe-sieve found loaded in the sample process without a backing
-    # file (implanted_pe) is in-memory code execution, not a mere file write.
-    # Frida's own agent is a normally loaded module and is NOT counted as
-    # implanted_pe (verified on the benign control: frida_present=True,
-    # implanted_pe=0). Keep this separate from the file-write-only cap.
-    implanted_pe_total = int((pe_sieve_findings or {}).get("implanted_pe") or 0)
+    # A non-Frida PE that pe-sieve found loaded in the sample process without
+    # a backing file (effective_implanted_pe) is in-memory code execution, not
+    # a mere file write. Frida's own agent + Gum symbolizer DLLs (dbghelp /
+    # symsrv / dbgcore) are excluded by memory_classifier while raw_implanted_pe
+    # stays preserved for audit telemetry.
+    _psf = pe_sieve_findings or {}
+    implanted_pe_total = int(
+        _psf.get("effective_implanted_pe")
+        if _psf.get("effective_implanted_pe") is not None
+        else (_psf.get("implanted_pe") or 0)
+    )
     if implanted_pe_total > 0:
         basis.append(f"pe-sieve:implanted_pe={implanted_pe_total}")
     if not dumps:

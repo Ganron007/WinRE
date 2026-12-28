@@ -96,7 +96,7 @@ def build_items(dyn: Path, sha: str, meta: dict[str, Any]) -> dict[str, Any]:
                     # the control-plane runner executes winre/enrich_pcap_tshark.py
                     # from the repo (analysis.py) — the /opt/scripts path was a
                     # RevAI leftover (2026-11-07 review)
-                    f"python winre/enrich_pcap_tshark.py {dyn}",
+                    f"python -m winre.enrich_pcap_tshark {dyn}",
                 ],
                 "analyst_only": False,
             }
