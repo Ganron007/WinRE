@@ -955,15 +955,23 @@ if ($CheckMode) {
         )) {
             Remove-NetFirewallRule -DisplayName $legacyRuleName -ErrorAction SilentlyContinue
         }
+    } catch {
+        Fail "VMnet2 network restoration failed: $($_.Exception.Message)"
+    }
+}
+
+# --- Host-only firewall-off policy + SSH :22 + x64dbg MCP :9094/:9095 --------
+# Always enforce FLARE-VM's firewall-off policy and defense-in-depth LocalSubnet
+# allow rules even when -LegacyAnalysisGatewayAddress is empty (default on fresh installs).
+if ($CheckMode) {
+    Act "disable Windows Firewall on every profile and pin policy (FLARE-VM default)"
+} else {
+    try {
         # FLARE-VM ships with Windows Firewall OFF, and this lab needs it off:
         # a Public-profile adapter makes Windows prompt "allow x64dbg access?"
         # and, when nobody answers, silently create a per-program inbound
         # BLOCK rule that overrides our allow rules (measured 2026-10-23: the
         # debugger MCP bound 0.0.0.0:9095 and the driver could not reach it).
-        # The guest is air-gapped on VMnet2 by design, so the firewall adds no
-        # security here - it only breaks the lab plane. Disable it on every
-        # profile AND pin the policy so a refresh cannot re-enable it, and
-        # turn the notifications off so no prompt can ever appear.
         $policyRoot = "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall"
         foreach ($profileName in @("DomainProfile", "PrivateProfile", "PublicProfile", "StandardProfile")) {
             $profilePath = Join-Path $policyRoot $profileName
@@ -977,13 +985,10 @@ if ($CheckMode) {
             -NotifyOnListen False -ErrorAction Stop
         Ok "Windows Firewall disabled on every profile and pinned by policy (FLARE-VM default); no allow/block prompt can shadow the lab rules"
     } catch {
-        Fail "VMnet2 network restoration failed: $($_.Exception.Message)"
+        Warn "could not enforce Windows Firewall-off policy: $($_.Exception.Message)"
     }
 }
 
-# --- Host-only SSH :22 + x64dbg MCP :9094/:9095 exposure --------------------
-# Always ensure defense-in-depth LocalSubnet allow rules exist even when
-# -LegacyAnalysisGatewayAddress is empty (default on fresh installs).
 $sshRuleName = "WinRE SSH (VMnet2 LocalSubnet)"
 if ($CheckMode) {
     Act "allow TCP 22 from VMnet2 LocalSubnet"

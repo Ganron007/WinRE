@@ -76,14 +76,29 @@ function Bad($m)  { Write-Host "  [MISS]   $m" -ForegroundColor Red; $script:fai
 "  === control-plane provisioning $($(if ($Check) { '(CHECK MODE - no changes)' } else { '' })) ==="
 
 # ---------------------------------------------------------------- python
-$py = (Get-Command python -EA SilentlyContinue).Source
+# Prefer the repo's isolated Python 3.13 venv, then `py -3.13`, before falling
+# back to system python/python3 (avoids picking Python 3.14 on hosts that have it).
+$py = $null
+$pyArgs = @()
+$isWin = ($env:OS -eq "Windows_NT" -or [IO.Path]::DirectorySeparatorChar -eq '\')
+$venvCand = if ($isWin) { Join-Path $repo ".venv\Scripts\python.exe" } else { Join-Path $repo ".venv/bin/python" }
+if (Test-Path -LiteralPath $venvCand) {
+    $py = $venvCand
+} elseif ($isWin -and (Get-Command py -EA SilentlyContinue)) {
+    & py -3.13 -c "import sys" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $py = (Get-Command py -EA SilentlyContinue).Source
+        $pyArgs = @("-3.13")
+    }
+}
+if (-not $py) { $py = (Get-Command python -EA SilentlyContinue).Source }
 if (-not $py) { $py = (Get-Command python3 -EA SilentlyContinue).Source }
 if (-not $py) { Bad "python not on PATH - the analysis plane is Python"; exit 1 }
-Ok "python -> $py"
+Ok "python -> $py$(if ($pyArgs.Count) { ' ' + ($pyArgs -join ' ') })"
 # The tested host interpreter is 3.13: langchain-core still imports the
 # pydantic.v1 shim (incompatible with 3.14+) and the staged floss wheel set
 # is cp313. Warn — do not block — so the drift is visible (2026-11-07 review).
-$pyVer = & $py -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+$pyVer = & $py @pyArgs -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
 if ($pyVer -ne "3.13") {
     Write-Host "  [WARN]   host python is $pyVer; the tested interpreter is 3.13" -ForegroundColor Yellow
     Write-Host "           (langchain-core emits a pydantic-v1 warning on 3.14+; floss/binary2strings wheels are cp313)" -ForegroundColor Yellow
@@ -103,7 +118,7 @@ $pipPkgs = @(
 )
 
 foreach ($p in $pipPkgs) {
-    $have = & $py -c "import $($p.imp)" 2>$null
+    $have = & $py @pyArgs -c "import $($p.imp)" 2>$null
     if ($LASTEXITCODE -eq 0) {
         Ok "$($p.name) already importable"
         continue
@@ -111,11 +126,11 @@ foreach ($p in $pipPkgs) {
     if ($Check) { Bad "$($p.name) not importable"; continue }
     "  .... installing $($p.name)"
     if (Test-Path $reqHost) {
-        & $py -m pip install --quiet -r $reqHost 2>&1 | Out-Null
+        & $py @pyArgs -m pip install --quiet -r $reqHost 2>&1 | Out-Null
     } else {
-        & $py -m pip install --quiet --upgrade $p.name 2>&1 | Out-Null
+        & $py @pyArgs -m pip install --quiet --upgrade $p.name 2>&1 | Out-Null
     }
-    & $py -c "import $($p.imp)" 2>$null
+    & $py @pyArgs -c "import $($p.imp)" 2>$null
     if ($LASTEXITCODE -eq 0) { Ok "$($p.name) installed" }
     else { Bad "$($p.name) failed to install - $($p.why)" }
 }
@@ -170,7 +185,7 @@ if ($cdb) { Ok "cdb -> $cdb" } else {
 }
 
 "  === what the analysis plane will now find on this host ==="
-& $py -c @"
+& $py @pyArgs -c @"
 import shutil, sys
 need = {
     'yara (python)':  lambda: __import__('yara'),

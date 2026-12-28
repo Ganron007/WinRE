@@ -87,3 +87,40 @@ def test_smoke_flare_advisory_llm_check_is_warn_with_detail_and_nonfatal(monkeyp
     help_out = capsys.readouterr().out
     assert "--strict" in help_out
     assert "advisory warnings do not fail" in help_out
+
+
+def test_provision_host_prefers_venv_then_py313_and_firewall_off_always_runs():
+    ph = (REPO_ROOT / "ops/provision_host.ps1").read_text(encoding="utf-8")
+    idx_venv = ph.index('Join-Path $repo ".venv\\Scripts\\python.exe"')
+    idx_py313 = ph.index("elseif ($isWin -and (Get-Command py ")
+    idx_sys = ph.index("if (-not $py) { $py = (Get-Command python ")
+    assert idx_venv < idx_py313 < idx_sys
+    assert "& $py @pyArgs -m pip install" in ph
+
+    sf = (REPO_ROOT / "install/setup-flarevm.ps1").read_text(encoding="utf-8")
+    idx_legacy_catch = sf.index('Fail "VMnet2 network restoration failed:')
+    idx_fw_off = sf.index("Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled False")
+    idx_ssh_rule = sf.index('$sshRuleName = "WinRE SSH (VMnet2 LocalSubnet)"')
+    assert idx_legacy_catch < idx_fw_off < idx_ssh_rule
+
+
+def test_llm_client_empty_retry_logs_one_line_without_secrets(monkeypatch, capsys):
+    from winre import llm_client
+
+    secret = "sk-test-super-secret-value-12345"
+    monkeypatch.setattr(llm_client, "API_KEY", secret)
+    calls = []
+
+    def fake_post(path, payload, timeout=120):
+        calls.append(1)
+        if len(calls) == 1:
+            return {"choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(llm_client, "_post", fake_post)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda *_a: None)
+    out = llm_client.chat_result([{"role": "user", "content": "ping"}])
+    assert out["content"] == "OK"
+    stdout = capsys.readouterr().out
+    assert "[llm_client] attempt 1 returned neither text nor tool calls; retrying" in stdout
+    assert secret not in stdout
