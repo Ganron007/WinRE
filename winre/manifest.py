@@ -74,6 +74,7 @@ _PATH_MAP: dict[str, tuple[str, str, str]] = {
     "debug_monitor/process_summary.json": ("debug_monitor", DERIVED, "derived_summary"),
     # ---- memory: procdump of the live process, in-guest ---------------------
     "post_mortem.json":             ("memory", IN_GUEST, "raw_observation"),
+    "memory_triage.json":           ("memory", DERIVED, "derived_analysis"),
     # ---- network: guest FakeNet plus optional passive off-box capture -------
     "network.json":                 ("network", IN_GUEST, "raw_observation"),
     "network_intel.json":           ("network_enrichment", DERIVED, "derived_summary"),
@@ -81,6 +82,7 @@ _PATH_MAP: dict[str, tuple[str, str, str]] = {
     "emu_diff.json":                ("network", DERIVED, "derived_comparison"),
     # ---- WinDbg: cdb on the control plane over the pulled dump -------------
     "windbg_analysis.json":         ("windbg", DERIVED, "derived_analysis"),
+    "ntdll_integrity.json":         ("windbg", DERIVED, "derived_analysis"),
     # ---- process snapshots: psutil, in-guest -------------------------------
     "process_snapshot.json":        ("process_snapshot", IN_GUEST, "raw_observation"),
     "process_snapshot_pre.json":    ("process_snapshot", IN_GUEST, "raw_observation"),
@@ -95,6 +97,9 @@ _PATH_MAP: dict[str, tuple[str, str, str]] = {
     "post_analysis.json":           ("host_analysis", DERIVED, "derived_analysis"),
     # ---- the VM job's own record of what ran -------------------------------
     "meta.job.json":                ("job", IN_GUEST, "run_metadata"),
+    "summarize_dynamic.stdout.txt": ("job", IN_GUEST, "collector_log"),
+    "summarize_dynamic.stderr.txt": ("job", IN_GUEST, "collector_log"),
+    "pesieve_resume_go":            ("pe_sieve", IN_GUEST, "run_metadata"),
     "pe_sieve_report.json":         ("pe_sieve", IN_GUEST, "raw_observation"),
     "pe_sieve.stdout.txt":          ("pe_sieve", IN_GUEST, "collector_log"),
     "pe_sieve.stderr.txt":          ("pe_sieve", IN_GUEST, "collector_log"),
@@ -165,6 +170,11 @@ _PRODUCER_BY_FILE = {
     "procmon_summary.json": ("winre.summarize_dynamic", None),
     "network_intel.json": ("winre.enrich_pcap_tshark", "tshark_version"),
     "META.job.json": ("winre.flare_dynamic_job", None),
+    "summarize_dynamic.stdout.txt": ("winre.summarize_dynamic", None),
+    "summarize_dynamic.stderr.txt": ("winre.summarize_dynamic", None),
+    "pesieve_resume_go": ("winre.flare_dynamic_job", None),
+    "memory_triage.json": ("winre.finding_parts.static_dbg", None),
+    "ntdll_integrity.json": ("winre.windbg_post", None),
     "process_snapshot_pre.json": ("winre.flare_dynamic_job", None),
     "process_snapshot_post.json": ("winre.flare_dynamic_job", None),
     "process_snapshot_post_mortem.json": ("winre.post_mortem", None),
@@ -181,6 +191,8 @@ _DERIVED_FROM = {
     "emu_diff.json": ("frida_summary.json", "speakeasy.json"),
     "post_analysis.json": ("frida_summary.json", "procmon.csv", "network_raw/"),
     "windbg_analysis.json": ("memory/",),
+    "ntdll_integrity.json": ("memory/",),
+    "memory_triage.json": ("memory/",),
     "findings.json": ("frida_summary.json", "network_intel.json", "procmon_summary.json"),
 }
 

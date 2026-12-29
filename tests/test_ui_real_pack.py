@@ -140,12 +140,16 @@ def test_the_pack_page_shows_the_evidence_not_an_empty_shell(client):
     asserted the presence of evidence the run never produced.
     """
     body = client.get(f"/packs/{NEWEST['sha']}").get_data(as_text=True)
+    for probe in ("REPORT-TECHNICAL", "capa", "verdict"):
+        assert probe in body, f"the default pack page does not show {probe!r}"
     if "dynamic" in NEWEST["modes"]:
-        probes = ("Procmon", "Frida", "procmon.csv")
-    else:
-        probes = ("REPORT-TECHNICAL", "capa", "verdict")
-    for probe in probes:
-        assert probe in body, f"the pack page does not show {probe!r}"
+        dyn_body = client.get(
+            f"/packs/{NEWEST['sha']}?mode=dynamic"
+        ).get_data(as_text=True)
+        for probe in ("Procmon", "Frida", "procmon.csv"):
+            assert probe in dyn_body, (
+                f"the dynamic pack page does not show {probe!r}"
+            )
 
 
 @requires_pack

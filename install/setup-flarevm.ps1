@@ -446,6 +446,16 @@ if (-not $ghidra) {
 }
 if ($ghidra) {
     Ok "Ghidra -> $($ghidra.FullName)"
+    $curGhidraEnv = [Environment]::GetEnvironmentVariable("GHIDRA_INSTALL_DIR", "Machine")
+    if ($curGhidraEnv -ne $ghidra.FullName) {
+        Act "set Machine GHIDRA_INSTALL_DIR -> $($ghidra.FullName) (pyghidra fast-path)"
+        if (-not $CheckMode) {
+            [Environment]::SetEnvironmentVariable("GHIDRA_INSTALL_DIR", $ghidra.FullName, "Machine")
+            $env:GHIDRA_INSTALL_DIR = $ghidra.FullName
+        }
+    } else {
+        Ok "GHIDRA_INSTALL_DIR set ($curGhidraEnv)"
+    }
     # Ghidra headless needs a SUPPORTED JDK. FlareVM 2026 ships OpenJDK 25,
     # which hangs Ghidra 12's launcher (batch lands on 'Press any key').
     # Pin a Ghidra-supported JDK (21) via support\launch.properties.

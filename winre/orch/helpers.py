@@ -331,7 +331,7 @@ def _acquire_lock(force: bool = False) -> bool:
             age = time.time() - LOCK_PATH.stat().st_mtime
             pid = _lock_pid()
             alive = _pid_alive(pid) if pid else None  # None = unknown
-            if alive is True and age < 7200 and not force:
+            if alive is True and not force:
                 return False
             if alive is None and age < 7200 and not force:
                 return False  # unparseable but fresh — respect it
