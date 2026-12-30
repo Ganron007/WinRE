@@ -263,17 +263,30 @@ def test_polish_xor_speakeasy_wer_decoded_strings():
     assert len(s["api_calls"]) == 2
     assert s["api_calls"][0]["api_name"] == "kernel32.VirtualAlloc"
 
-    # xor_string_search rejects synthetic sequential '4.3.2.1' octets
+    # Speakeasy 3.x / report_version 7.2.0 `runs[].events[]` API traces
+    s7 = _extract_speakeasy_summary({
+        "report_version": "7.2.0",
+        "runs": [{"start_address": "0x4010fc", "api_call_count": 2, "events": [
+            {"event": "api", "api_name": "kernel32.GetModuleHandleA", "args": [{"name": "lpModuleName", "value": "0x0"}]},
+            {"event": "api", "api_name": "advapi32.CreateServiceW", "args": []},
+        ]}],
+    })
+    assert s7["api_call_count"] == 2
+    assert len(s7["api_calls"]) == 2
+    assert s7["api_calls"][0]["api_name"] == "kernel32.GetModuleHandleA"
+
+    # xor_string_search rejects synthetic sequential '4.3.2.1' / '4.3.2.12' octets
     from tools.flare_static_tools import xor_string_search
     import tempfile
-    with tempfile.NamedTemporaryFile(delete=False) as tf:
-        tf.write(bytes(b ^ 0x6F for b in b"4.3.2.1.02" * 4))
-        tmp_p = Path(tf.name)
-    try:
-        xr = xor_string_search(str(tmp_p), timeout=5)
-        assert not any("4.3.2.1" in str(c.get("string") or "") for c in xr.get("candidates") or [])
-    finally:
-        tmp_p.unlink(missing_ok=True)
+    for payload in (b"4.3.2.1.02" * 4, b"\x5b\x41\x5c\x41\x5d\x41\x5e\x5d\xc3\x66\x0f\x1f"):
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(payload if payload.startswith(b"\x5b") else bytes(b ^ 0x6F for b in payload))
+            tmp_p = Path(tf.name)
+        try:
+            xr = xor_string_search(str(tmp_p), timeout=5)
+            assert not any("4.3.2." in str(c.get("string") or "") for c in xr.get("candidates") or [])
+        finally:
+            tmp_p.unlink(missing_ok=True)
 
 
 def test_ui_routes_404_slim_export_mode_root_mcp_help_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

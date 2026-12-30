@@ -1634,11 +1634,15 @@ def xor_string_search(sample: str, max_results: int = 30,
                 continue
             if nums[0] == 172 and 16 <= nums[1] <= 31:
                 continue
-            # Reject monotonic synthetic octet sequences (e.g. '4.3.2.1' / '1.2.3.4'
-            # from XORed x64 'pop r12..r15' epilogue bytes like key=111 on ELF).
+            # Reject monotonic synthetic octet sequences (e.g. '4.3.2.1', '4.3.2.12',
+            # '1.2.3.4' from XORed x64 'pop r12..r15; pop rbp' epilogues like key=111 on ELF).
             diffs = [nums[i + 1] - nums[i] for i in range(3)]
             if all(d == 1 for d in diffs) or all(d == -1 for d in diffs):
                 continue
+            if (diffs[0] == 1 and diffs[1] == 1) or (diffs[0] == -1 and diffs[1] == -1):
+                # Reject e.g. '4.3.2.12' unless anchored with an explicit URL/port
+                if not re.search(r"(?i)(?:https?://|:\d{1,5}\b)", text):
+                    continue
             if nums == [nums[0]] * 4:
                 continue
             return True
@@ -2122,18 +2126,25 @@ def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
         r0 = runs[0]
         entry_point = entry_point or r0.get("start_address") or r0.get("start_addr")
     for r in runs:
+        events = r.get("events") if isinstance(r.get("events"), list) else []
+        api_events = [
+            ev for ev in events
+            if isinstance(ev, dict) and str(ev.get("event") or "").lower() == "api"
+        ]
         apis = (
             _collect_api_items(r.get("apis"))
             or _collect_api_items(r.get("api_calls"))
             or _collect_api_items(r.get("api_trace"))
             or _collect_api_items(r.get("calls"))
+            or api_events
         )
         total_api_count += int(r.get("api_call_count") or len(apis) or 0)
         for a in apis:
             if len(api_calls) < 100:
                 api_calls.append(_norm_api(a))
         for ek in ("network", "file_access", "registry", "registry_access",
-                   "network_events", "process_events", "injection"):
+                   "network_events", "process_events", "injection",
+                   "dropped_files", "dynamic_code"):
             vals = r.get(ek)
             if isinstance(vals, list) and vals:
                 for v in vals[:5]:
