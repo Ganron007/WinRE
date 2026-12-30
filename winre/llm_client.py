@@ -14,9 +14,14 @@ Reads configuration from the environment, which is loaded from <repo>/.env
 Role separation (RevAI handoff 2026-09-27, item 7) — OPTIONAL pins, each
 defaulting to WINRE_LLM_MODEL:
 
-    WINRE_LLM_PLANNER_MODEL   the 36-tool ReAct loop (tool selection: the
-                              token-heavy, call-heavy role)
+    WINRE_LLM_PLANNER_MODEL   the 38-tool static (+ 6 dynamic = 44 total) ReAct loop
+                              (tool selection: the token-heavy, call-heavy role)
     WINRE_LLM_VERDICT_MODEL   the final judge (verdict JSON + finalize pass)
+
+    WINRE_LLM_REVIEWER_MODEL     optional independent claim-review model
+    WINRE_LLM_REVIEWER_BASE_URL  optional independent reviewer endpoint
+                                 (alias: WINRE_LLM_REVIEWER_API_URL)
+    WINRE_LLM_REVIEWER_API_KEY   optional independent reviewer API key
 
     WINRE_LLM_MODEL           the DEFAULT for any role that is not pinned
 
@@ -229,12 +234,78 @@ def request_temperature(default: float = 0.1) -> float:
     return value
 
 
-def _post(path: str, payload: dict, timeout: int = DEFAULT_REQUEST_TIMEOUT) -> dict:
-    url = _chat_completions_url(BASE_URL, path)
+def _norm_endpoint(url: str | None) -> str:
+    raw = str(url or "").strip().rstrip("/").lower()
+    if raw.endswith("/chat/completions"):
+        raw = raw[: -len("/chat/completions")].rstrip("/")
+    return raw
+
+
+def reviewer_config() -> dict:
+    """Resolve optional independent claim-reviewer configuration.
+
+    Falls back cleanly to the configured judgment model/endpoint/key when
+    WINRE_LLM_REVIEWER_* variables are unset or blank. `is_independent` is
+    True ONLY when the normalized reviewer model differs from the judgment
+    model OR the normalized reviewer base URL differs from the main base URL.
+    """
+    judge_model = model_for("judgment")
+    main_base = (os.environ.get("WINRE_LLM_BASE_URL") or BASE_URL or "").strip()
+    main_key = os.environ.get("WINRE_LLM_API_KEY")
+    if main_key is None:
+        main_key = API_KEY
+
+    rev_model_raw = (os.environ.get("WINRE_LLM_REVIEWER_MODEL") or "").strip()
+    rev_base_raw = (
+        os.environ.get("WINRE_LLM_REVIEWER_BASE_URL")
+        or os.environ.get("WINRE_LLM_REVIEWER_API_URL")
+        or ""
+    ).strip()
+    rev_key_raw = (os.environ.get("WINRE_LLM_REVIEWER_API_KEY") or "").strip()
+
+    eff_model = rev_model_raw or judge_model
+    eff_base = rev_base_raw or main_base
+    eff_key = rev_key_raw if rev_key_raw else (main_key or "")
+
+    model_diff = eff_model.strip().lower() != judge_model.strip().lower()
+    base_diff = _norm_endpoint(eff_base) != _norm_endpoint(main_base)
+    is_independent = bool(model_diff or base_diff)
+    if is_independent:
+        reasons = []
+        if model_diff:
+            reasons.append("model")
+        if base_diff:
+            reasons.append("endpoint")
+        note = (
+            f"Independent reviewer configured (differs from judgment role by "
+            f"{' and '.join(reasons)})."
+        )
+    else:
+        note = (
+            "The configured WinRE judgment role reviews in a separate call; "
+            "it is not an independent provider or model."
+        )
+    return {
+        "model": eff_model,
+        "base_url": eff_base,
+        "api_key": eff_key,
+        "key_set": bool(eff_key),
+        "judge_model": judge_model,
+        "is_independent": is_independent,
+        "independence_note": note,
+        "configured_override": bool(rev_model_raw or rev_base_raw or rev_key_raw),
+    }
+
+
+def _post(path: str, payload: dict, timeout: int = DEFAULT_REQUEST_TIMEOUT,
+          *, base_url: str | None = None, api_key: str | None = None) -> dict:
+    eff_base = (base_url or BASE_URL)
+    eff_key = API_KEY if api_key is None else api_key
+    url = _chat_completions_url(eff_base, path)
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if API_KEY:
-        headers["Authorization"] = f"Bearer {API_KEY}"
+    if eff_key:
+        headers["Authorization"] = f"Bearer {eff_key}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -303,16 +374,17 @@ def chat_request_payload(messages: list[dict[str, str]], *, model: str | None = 
                          temperature: float | None = None,
                          max_tokens: int = 4000,
                          tools: list[dict[str, Any]] | None = None,
-                         tool_choice: str | dict[str, Any] | None = None) -> dict[str, Any]:
+                         tool_choice: str | dict[str, Any] | None = None,
+                         base_url: str | None = None) -> dict[str, Any]:
     """Build the exact credential-free JSON payload sent by ``chat_result``."""
     payload: dict[str, Any] = {
         "model": model or MODEL,
         "messages": messages,
         "temperature": (request_temperature(default=0.1)
                         if temperature is None else temperature),
-        "max_tokens": max_output_tokens(max_tokens),
+        "max_tokens": max_output_tokens(max_tokens, base_url),
     }
-    payload.update(_reasoning_field())
+    payload.update(_reasoning_field(base_url))
     if tools is not None:
         payload["tools"] = tools
     if tool_choice is not None:
@@ -358,7 +430,9 @@ def chat_result(messages: list[dict[str, str]], *, model: str | None = None,
                 timeout: int | None = None, temperature: float | None = None,
                 max_tokens: int = 4000,
                 tools: list[dict[str, Any]] | None = None,
-                tool_choice: str | dict[str, Any] | None = None) -> dict[str, Any]:
+                tool_choice: str | dict[str, Any] | None = None,
+                base_url: str | None = None,
+                api_key: str | None = None) -> dict[str, Any]:
     """One chat completion with usage/finish metadata for auditable callers.
 
     A response carrying NEITHER text NOR tool calls is retried at the same
@@ -372,11 +446,16 @@ def chat_result(messages: list[dict[str, str]], *, model: str | None = None,
     """
     payload = chat_request_payload(messages, model=model,
                                    temperature=temperature, max_tokens=max_tokens,
-                                   tools=tools, tool_choice=tool_choice)
+                                   tools=tools, tool_choice=tool_choice,
+                                   base_url=base_url)
     timeout_s = request_timeout(timeout)
     out: dict[str, Any] = {}
     for attempt in range(_EMPTY_RESPONSE_MAX_RETRIES + 1):
-        out = _post("/chat/completions", payload, timeout=timeout_s)
+        if base_url is not None or api_key is not None:
+            out = _post("/chat/completions", payload, timeout=timeout_s,
+                        base_url=base_url, api_key=api_key)
+        else:
+            out = _post("/chat/completions", payload, timeout=timeout_s)
         problem = _response_problem(out)
         if problem is None:
             break

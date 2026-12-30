@@ -801,6 +801,10 @@ def _coverage_v2(seen: dict[str, list[str]], requested: dict, meta: dict,
         missing = [e for e in expected
                    if not any(_matches(p, e) for p in present)
                    and not _expected_directory_exists(stage_dir, e)]
+        if source == "hollows_hunter" and terminal.get("status") == "completed":
+            # A valid JSON report (e.g. scanned_count=0, failed_count=0) is complete
+            # even when HollowsHunter created no per-process dump subdirectory.
+            missing = [e for e in missing if e != "memory/hollows_hunter/"]
         if missing:
             out[source] = {**base, "status": "partial",
                            "reason": f"missing primary output: {', '.join(missing)}",

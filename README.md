@@ -4,11 +4,13 @@
   <img src="assets/winre-logo.svg" alt="WinRE logo" width="620">
 </p>
 
-> **Project status:** Public release. WinRE is an automated Windows
+> **Project status:** Public release (`v4.0.0`). WinRE is an automated Windows
 > malware-analysis pipeline with autonomous standalone operation and remote-driver
 > support for external control planes (such as RevAI). It combines
-> deterministic static analysis, optional LLM-assisted investigation, controlled
-> dynamic detonation, and debugger inspection under an audited quality contract.
+> deterministic static analysis (**38 static + 6 dynamic/debugger = 44 tools**),
+> optional LLM-assisted investigation and optional independent claim review
+> (`WINRE_LLM_REVIEWER_*`), controlled dynamic detonation, and debugger
+> inspection under an audited quality contract.
 
 WinRE is a Windows malware-analysis pipeline built around FlareVM. It combines
 deterministic static analysis, optional LLM-assisted investigation, controlled

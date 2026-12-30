@@ -19,11 +19,22 @@
           <div class="stat-value {{ 'accent' if health.mcp.get('x64dbg') else 'danger' }}" data-mcp="x64dbg" data-mcp-text
                style="font-size:var(--tx-md)">
             {{ 'UP' if health.mcp.get('x64dbg') else 'DOWN' }}</div>
-          <p class="muted" style="font-size:var(--tx-xs); margin-top:6px">71 tools · debugger control</p>
+          <p class="muted" style="font-size:var(--tx-xs); margin-top:6px">71 tools · 64-bit debugger</p>
           {% if not health.mcp.get('x64dbg') %}
           <p class="muted" style="font-size:var(--tx-xs)">on-demand: launched by the
             pipeline via <span class="mono">WinRE-X64dbg-Once</span>, or
             <span class="mono">python -m winre.mcp.x64dbg_manager ensure</span></p>
+          {% endif %}
+        </div>
+        <div class="stat" style="flex:1; min-width:200px">
+          <div class="stat-label">x32dbg-MCP · :9095</div>
+          <div class="stat-value {{ 'accent' if health.mcp.get('x32dbg') else 'danger' }}" data-mcp="x32dbg" data-mcp-text
+               style="font-size:var(--tx-md)">
+            {{ 'UP' if health.mcp.get('x32dbg') else 'DOWN' }}</div>
+          <p class="muted" style="font-size:var(--tx-xs); margin-top:6px">71 tools · 32-bit debugger</p>
+          {% if not health.mcp.get('x32dbg') %}
+          <p class="muted" style="font-size:var(--tx-xs)">on-demand: launched for
+            32-bit PE targets via <span class="mono">x64dbg_manager</span></p>
           {% endif %}
         </div>
         <div class="stat" style="flex:1; min-width:200px">
@@ -65,7 +76,7 @@
   </div>
 
   <div class="notice ok" style="max-width:840px">
-    <b>Exposure &amp; engines.</b> <span class="mono">:9094</span> is the only
+    <b>Exposure &amp; engines.</b> <span class="mono">:9094</span> / <span class="mono">:9095</span> are the only
     MCP port bound beyond loopback and it is scoped to the lab subnet by a
     Windows Firewall rule installed by setup; the plugin ships both arches
     (<span class="mono">x64dbg-MCP-Server.dp64</span> for x64dbg,

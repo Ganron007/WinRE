@@ -1615,7 +1615,15 @@ def xor_string_search(sample: str, max_results: int = 30,
 
     def _has_valid_public_ipv4(text: str) -> bool:
         for m in _ipv4_re.finditer(text):
-            nums = [int(m.group(i)) for i in range(1, 5)]
+            # Reject matches embedded in longer dotted tuples like '4.3.2.1.02'
+            if m.start() > 0 and text[m.start() - 1] == ".":
+                continue
+            if m.end() < len(text) and text[m.end()] == ".":
+                continue
+            raw_parts = [m.group(i) for i in range(1, 5)]
+            if any(len(p) > 1 and p.startswith("0") for p in raw_parts):
+                continue
+            nums = [int(p) for p in raw_parts]
             if not all(0 <= n <= 255 for n in nums):
                 continue
             if nums[0] in (0, 10, 127) or nums[0] >= 224:
@@ -1625,6 +1633,13 @@ def xor_string_search(sample: str, max_results: int = 30,
             if nums[0] == 192 and nums[1] == 168:
                 continue
             if nums[0] == 172 and 16 <= nums[1] <= 31:
+                continue
+            # Reject monotonic synthetic octet sequences (e.g. '4.3.2.1' / '1.2.3.4'
+            # from XORed x64 'pop r12..r15' epilogue bytes like key=111 on ELF).
+            diffs = [nums[i + 1] - nums[i] for i in range(3)]
+            if all(d == 1 for d in diffs) or all(d == -1 for d in diffs):
+                continue
+            if nums == [nums[0]] * 4:
                 continue
             return True
         return False
@@ -2079,17 +2094,40 @@ def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
     module_base = report.get("module_base") or fallback_base
     entry_points_run = 0
 
-    # Speakeasy v2/3+ schema: top-level `runs` (and optional `processes`)
+    def _collect_api_items(obj) -> list:
+        if isinstance(obj, list):
+            return obj
+        if isinstance(obj, dict):
+            flat: list = []
+            for k, v in obj.items():
+                if isinstance(v, list):
+                    for row in v:
+                        if isinstance(row, dict):
+                            flat.append({"api_name": row.get("api_name") or row.get("name") or k, **row})
+                        else:
+                            flat.append({"api_name": k, "detail": row})
+                elif isinstance(v, dict):
+                    flat.append({"api_name": v.get("api_name") or v.get("name") or k, **v})
+            return flat
+        return []
+
+    # Speakeasy v2/3+ schema: top-level `runs` (and optional `entry_points`/`processes`)
     runs = [r for r in (report.get("runs") or []) if isinstance(r, dict)]
+    entry_points = [e for e in (report.get("entry_points") or []) if isinstance(e, dict)]
     if not runs:
-        runs = [e for e in (report.get("entry_points") or []) if isinstance(e, dict)]
+        runs = entry_points
     procs = [pr for pr in (report.get("processes") or []) if isinstance(pr, dict)]
     entry_points_run = len(runs)
     if runs:
         r0 = runs[0]
         entry_point = entry_point or r0.get("start_address") or r0.get("start_addr")
     for r in runs:
-        apis = r.get("apis") or r.get("api_calls") or []
+        apis = (
+            _collect_api_items(r.get("apis"))
+            or _collect_api_items(r.get("api_calls"))
+            or _collect_api_items(r.get("api_trace"))
+            or _collect_api_items(r.get("calls"))
+        )
         total_api_count += int(r.get("api_call_count") or len(apis) or 0)
         for a in apis:
             if len(api_calls) < 100:
@@ -2109,9 +2147,25 @@ def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
                 errors_out.append(er)
         _flatten_strings(r.get("strings"), strings_out, 40)
 
+    # Also inspect `entry_points` if `runs` reported a count with no inline API items.
+    if not api_calls and entry_points and runs is not entry_points:
+        for ep in entry_points:
+            ep_apis = (
+                _collect_api_items(ep.get("apis"))
+                or _collect_api_items(ep.get("api_calls"))
+                or _collect_api_items(ep.get("api_trace"))
+            )
+            for a in ep_apis:
+                if len(api_calls) < 100:
+                    api_calls.append(_norm_api(a))
+
     # Speakeasy 3.x also places API traces on `processes[].apis[]` / `processes[].api_calls[]`
     for pr in procs:
-        p_apis = pr.get("apis") or pr.get("api_calls") or []
+        p_apis = (
+            _collect_api_items(pr.get("apis"))
+            or _collect_api_items(pr.get("api_calls"))
+            or _collect_api_items(pr.get("api_trace"))
+        )
         if not runs:
             total_api_count += int(pr.get("api_call_count") or len(p_apis) or 0)
         for a in p_apis:
@@ -2120,7 +2174,9 @@ def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
         _flatten_strings(pr.get("strings"), strings_out, 40)
 
     # Top-level legacy / supplemental fields
-    for item in (report.get("api_calls") or report.get("apis") or []):
+    for item in (_collect_api_items(report.get("api_calls"))
+                 or _collect_api_items(report.get("apis"))
+                 or _collect_api_items(report.get("api_trace"))):
         total_api_count += 1
         if len(api_calls) < 100:
             api_calls.append(_norm_api(item))

@@ -7,11 +7,11 @@ WinRE uses deterministic tools to produce evidence. The agentic engine can
 interpret that evidence through an OpenAI-compatible LLM. It does not ask the
 LLM to execute samples or replace deterministic collection.
 
-## Current validation boundary — 2026-12-22
+## Current validation boundary — 2026-12-30
 
-WinRE `v2.0.0` decomposes the 6 former monoliths into cohesive submodules (`winre/{transport,tools_agent,report,debug,finding_parts,orch}/`) behind slim script-safe facades, retires legacy v1.x shims (`dynamic_META.json`, `--adaptive`, `--idle-stop-seconds`, `--mode ssh`, `REVENG_LOGS_DIR`/`REVENG_SESSIONS_DIR`), and passes the full local contract suite (**1,089 passed, 10 skipped**, zero SSH hangs, `57.43s` fixture gate). All four standalone modes (`static` `64/64`, `agentic` `65/65`, `dbg` `71/71` via `x64dbg_unpack` OEP `0x401130`, `dynamic` `95/95` with `384` Frida events + `pe-sieve` + FakeNet PCAP + `37.1 MB` casepack) plus `DLL` (`64/64`) and Confuser `.NET` (`67/67`) were verified live on `GOLD-2026-11-30` against `2a02b50282ab…` (`virussign.com_01f676d3…`).
+WinRE `v4.0.0` completes Track 1 (all static/dynamic tool, parser, SQL engine, IDA Hex-Rays `pseudocode`, `ghidra_decompile`, `Malcat`, `Speakeasy` 3.x, `GoReSym`, `hollows_hunter`, `Procmon`, `Frida`, `WinDbg`, `memory_classifier`, and `revai_leads_v2` fixes) and Track 2 (`yara_gen` Go/UPX/CRT/Sigma benign-stub hardening, `iocs.py` version-tuple IP filtering, `audit.py` benign-stub parity, `builder.py` dirty-guest honesty + notable imports, optional independent `WINRE_LLM_REVIEWER_*`, full `:5001` Console UI parity incl. `x32dbg` `:9095`, slim `/api/packs`, `/help` fallback, `/packs/<sha>` `404` safety, and `/settings` reviewer probe). Reference FlareVM snapshot: `GOLD-2026-12-28`. Tool surface: **38 static tools + 6 dynamic/debugger tools = 44 total**.
 
-The reference FlareVM (`GOLD-2026-11-30`, with `43/43` required tools and `0 FAIL` in `verify-flarevm.ps1`) was captured cleanly prior to `P1`–`P6`; re-sync via `ops/sync_to_flare.ps1 -Prune` brings the guest inline whenever the VM is online.
+Prior baseline (`v2.0.0`, 2026-12-22): decomposed the 6 former monoliths into cohesive submodules (`winre/{transport,tools_agent,report,debug,finding_parts,orch}/`) behind slim script-safe facades and retired legacy v1.x shims (`dynamic_META.json`, `--adaptive`, `--idle-stop-seconds`, `--mode ssh`, `REVENG_LOGS_DIR`/`REVENG_SESSIONS_DIR`). All four standalone modes (`static`, `agentic`, `agentic --agentic-dbg`, `agentic --dynamic`) plus `DLL` and `.NET` remain supported.
 
 All four standalone modes (`static`, `agentic`, `agentic --agentic-dbg`, and `agentic --dynamic`) were verified live through the WinRE Web UI (`:5001`) against `GOLD-2026-11-10` prior to `W12`–`W16` and capturing `GOLD-2026-11-30` (including FakeNet SSH-drop recovery and `100%` supported claim-review passes on `static` `73/73`, `agentic` `60/60`, `dbg` `57/57`, and `dynamic` `85/85`).
 

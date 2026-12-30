@@ -487,6 +487,40 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
                                 if scanned is not None else "")
                 A(f"- Imports: {imp_dll_count} DLLs (detailed import table "
                   f"exceeds review excerpt limit{scanned_note})")
+    # Notable high-signal imports (e.g. CreateServiceW) surfaced with exact per-DLL locators
+    _notable_import_re = re.compile(
+        r"(?i)^(?:CreateService[AW]?|StartService[AW]?|OpenSCManager[AW]?|"
+        r"RegSetValueEx[AW]?|RegCreateKeyEx[AW]?|VirtualAllocEx|WriteProcessMemory|"
+        r"CreateRemoteThread|SetWindowsHookEx[AW]?|ShellExecuteEx?[AW]?|"
+        r"URLDownloadToFile[AW]?|InternetOpen[AW]?|WinHttpOpen|CryptEncrypt|"
+        r"BCryptEncrypt|SetFileTime|NtCreateThreadEx)$"
+    )
+    notable_hits: list[tuple[str, int, str]] = []
+    for dll_idx, entry in enumerate((pe.get("imports") or []) if isinstance(pe, dict) else []):
+        if not isinstance(entry, dict):
+            continue
+        dll_name = str(entry.get("dll") or "")
+        for fn in (entry.get("functions") or []):
+            fn_s = str(fn.get("name") if isinstance(fn, dict) else fn or "").strip()
+            if fn_s and _notable_import_re.match(fn_s):
+                notable_hits.append((fn_s, dll_idx, dll_name))
+    if notable_hits:
+        dedup_notable = []
+        seen_fn = set()
+        for fn_s, dll_idx, dll_name in notable_hits:
+            if fn_s not in seen_fn:
+                seen_fn.add(fn_s)
+                dedup_notable.append((fn_s, dll_idx, dll_name))
+            if len(dedup_notable) >= 12:
+                break
+        n_refs = list(dict.fromkeys(
+            f"quick/quick.json#$.evidence.pe.imports[{d_i}]"
+            for _, d_i, _ in dedup_notable
+        ))
+        set_evidence(*n_refs)
+        if active_refs:
+            A("- Notable imports: " + ", ".join(
+                f"`{fn_s}` (`{d_n}`)" for fn_s, _, d_n in dedup_notable))
     gh = ev.get("ghidra") or {}
     if gh and gh.get("error") and gh.get("func_rows") is None:
         set_evidence("quick/quick.json#$.evidence.ghidra.error",
@@ -507,7 +541,7 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
     if ida.get("func_count") is not None:
         set_evidence("quick/quick.json#$.evidence.ida.func_count",
                      "quick/quick.json#$.evidence.ida")
-        A(f"- IDA: {ida.get('func_count')} functions (.i64 created at quick stage)")
+        A(f"- IDA: {ida.get('func_count')} functions recorded in quick evidence")
     sink_scan = ev.get("sink_sites") or {}
     if isinstance(sink_scan, dict) and sink_scan:
         sink_refs = history_refs_by_tool.get("sink_sites") or []
@@ -1123,14 +1157,27 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
     if isinstance(ys, dict) and ys:
         ys_hist = history_refs_by_tool.get("yarascan") or []
         set_evidence("quick/quick.json#$.evidence.yarascan", *ys_hist)
-        A(f"- **Curated `yarascan`:** total={ys.get('total', 0)} hits "
-          f"(rules_scanned={ys.get('rules_scanned', 0)}, rules_failed={ys.get('rules_failed', 0)})")
-        if ys.get("high_signal"):
-            A("  - high_signal: " + ", ".join(f"`{h}`" for h in ys["high_signal"][:10]))
-        if ys.get("packer_signal"):
-            A("  - packer_signal: " + ", ".join(f"`{h}`" for h in ys["packer_signal"][:8]))
-        if ys.get("auto_generated"):
-            A("  - auto_generated: " + ", ".join(f"`{h}`" for h in ys["auto_generated"][:8]))
+        _ys_blocked = (
+            ys.get("status") == "blocked"
+            or ys.get("blocked") is True
+            or "dirty_guest" in str(ys.get("reason") or ys.get("error") or "").lower()
+            or "dirty guest" in str(ys.get("reason") or ys.get("error") or "").lower()
+        )
+        if _ys_blocked:
+            _why = str(ys.get("reason") or ys.get("error") or "dirty_guest_after_execution")
+            A(f"- **Curated `yarascan`:** blocked ({_why[:120]}) — did not run")
+        elif ys.get("ok") is False or (ys.get("error") and not ys.get("rules_scanned")):
+            A(f"- **Curated `yarascan`:** unavailable/failed "
+              f"({str(ys.get('error') or ys.get('reason') or 'error')[:120]})")
+        else:
+            A(f"- **Curated `yarascan`:** total={ys.get('total', 0)} hits "
+              f"(rules_scanned={ys.get('rules_scanned', 0)}, rules_failed={ys.get('rules_failed', 0)})")
+            if ys.get("high_signal"):
+                A("  - high_signal: " + ", ".join(f"`{h}`" for h in ys["high_signal"][:10]))
+            if ys.get("packer_signal"):
+                A("  - packer_signal: " + ", ".join(f"`{h}`" for h in ys["packer_signal"][:8]))
+            if ys.get("auto_generated"):
+                A("  - auto_generated: " + ", ".join(f"`{h}`" for h in ys["auto_generated"][:8]))
     A("")
 
     A("## 8. Execution evidence")

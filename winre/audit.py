@@ -745,8 +745,15 @@ def audit(evidence: Path, *, stages: tuple[str, ...] = ("intake", "quick",
             + (f": {str(yara_meta.get('sigma_error') or yara_report.get('sigma_error'))[:200]}"
                if (yara_meta.get("sigma_error") or yara_report.get("sigma_error"))
                else ""))
-    if yara_meta.get("fallback") or yara_report.get("empty_rule") or \
-            str(_match_cond or "").strip().lower() == "false":
+    _yara_basis = str(yara_meta.get("verdict_basis") or yara_report.get("verdict_basis") or "").strip().lower()
+    _yara_quality = str(yara_meta.get("quality") or yara_report.get("quality") or "").strip().lower()
+    _yara_sev = str(yara_meta.get("severity") or yara_report.get("severity") or "").strip().lower()
+    _is_benign_stub = (
+        (_yara_quality == "stub" or _yara_sev == "informational")
+        and any(tok in _yara_basis for tok in ("benign", "clean", "legitimate"))
+    )
+    if (yara_meta.get("fallback") or yara_report.get("empty_rule")
+            or str(_match_cond or "").strip().lower() == "false") and not _is_benign_stub:
         unmet.append("generated YARA rule is empty/unsatisfiable")
 
     # Classified dump-triage timeout/absence is an unmet expectation when the

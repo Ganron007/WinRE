@@ -52,11 +52,32 @@ def _sanitize_hex(s: str) -> str:
 
 
 def _is_url_or_host(s: str) -> bool:
-    s = s.lower().strip()
-    return bool("://" in s or s.startswith("http") or s.startswith("www.")
-            or ".onion" in s
-            or re.match(r"^\d{1,3}(\.\d{1,3}){3}(:\d+)?$", s)
-            or re.match(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.[a-z]{2,12}(:\d+)?$", s))
+    t = str(s or "").strip()
+    low = t.lower()
+    if "://" in low or low.startswith("http") or low.startswith("www.") or ".onion" in low:
+        return True
+    if re.match(r"^\d{1,3}(\.\d{1,3}){3}(:\d+)?$", low):
+        parts = low.split(":", 1)[0].split(".")
+        return all(0 <= int(p) <= 255 and (p == "0" or not p.startswith("0")) for p in parts)
+    m = re.match(r"^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*)\.([a-z]{2,12})(?::\d+)?$", low)
+    if not m:
+        return False
+    tld = m.group(2)
+    # Reject COFF/ELF section names, truncated/mangled DLL suffixes (e.g.
+    # 'B.symtab', 'ntdll.dlH', 'winmm.dlH', 'runtime.H9'), and non-public pseudo-TLDs.
+    _non_host_tlds = frozenset({
+        "symtab", "strtab", "shstrtab", "text", "data", "rdata", "bss",
+        "pdata", "xdata", "idata", "edata", "reloc", "rsrc", "tls", "debug",
+        "dlh", "dll", "exe", "sys", "cpl", "ocx", "drv", "pdb", "obj", "lib",
+        "cpp", "hpp", "cxx", "inl", "bat", "cmd", "ps1", "vbs", "scr", "tmp",
+        "dat", "log", "ini", "cfg", "txt", "xml", "json", "yml", "yaml",
+    })
+    if tld in _non_host_tlds or len(tld) > 8:
+        return False
+    # Reject single-uppercase-prefix section/Go tokens like 'B.symtab' or 'A.text'
+    if re.match(r"^[A-Z]\.[a-z]", t):
+        return False
+    return True
 
 
 # ── YARA curation pass (Z2A 8_ Hunting: sound rules, meta, review gate) ─────
@@ -186,6 +207,15 @@ _CRT_SUBSTRINGS = (
     "multipart/form-data",
     "content-disposition:",
     "/etc/ssl/certs/ca-certificates.crt",
+    "assertion failed:",
+    "handles.c, line",
+    "streams.c, line",
+    "bad_alloc",
+    "std::bad_typeid",
+    "std::bad_cast",
+    "std::exception",
+    "borland c++",
+    "codegear",
 )
 
 _CRT_EXACT = {
@@ -196,6 +226,15 @@ _CRT_EXACT = {
     "advapi32.dll",
     "ntdll.dll",
     "ws2_32.dll",
+    "wsprintfa",
+    "wsprintfw",
+    "exception",
+    "description",
+    "impersonate",
+    "asynchronous",
+    "threadingmodel",
+    "inprocserver32",
+    "localserver32",
     "abcdefghijklmnopqrstuvwxyz",
     "e+000",
     "(null)",
@@ -207,6 +246,25 @@ def _is_packed_or_opcode_garbage(s: str) -> bool:
     'VSQRPh 0', 'QQj jg.F', 'Conto-Type:Rpart/', 'MwCookie:', 'GGw} }B`'."""
     t = str(s or "").strip()
     if len(t) < 6:
+        return True
+    # Reject Go runtime / x64 REX.W opcode-suffixed fragments
+    # (e.g. 'B.symtab', 'debugCal', 'runtime.H9', 'runtime H', 'W0H9P0tK',
+    #  'kernel32H', 'advapi32H', 'ntdll.dlH', 'winmm.dlH', 'G0I9F0t9', 'X0H;CPtTH').
+    if re.search(r"(?:^[A-Z]\.symtab$|^debug[Cc]al\b|^runtime[.\s]?H\d?$|\.(?:dl|ex|sy)H$)", t):
+        return True
+    if re.search(r"(?i)^(?:kernel32|advapi32|user32|ntdll|ws2_32|wininet|winmm|ole32|shell32|gdi32|crypt32|psapi)(?:\.dl)?h$", t):
+        return True
+    # x64 instruction-stream chunks with REX.W 'H'/'I' register-encoding patterns
+    if (len(t) <= 16 and not any(ch in t for ch in ("://", "\\", " "))
+            and re.search(r"[A-Z0-9]{1,3}[HI][0-9;][A-Z0-9]{1,3}", t)):
+        return True
+    # UPX-mangled API/CRT fragments (e.g. 'LoadLibra#', 'l*rcmpiA', 'GetEDLL,',
+    # 'unsigned char>6', 'AEAEmcs,', 'opyright 2002', 'wodaUCd,', 'CPPrbugHo',
+    # 'NnQOPFT;').
+    if re.search(r"(?i)(?:unsigned char\s*[><]|opyright\s+20\d\d|loadlibra#|l\*rcmpia|getedll,)", t):
+        return True
+    if (len(t) <= 16 and not any(ch in t for ch in ("://", "\\", " "))
+            and re.search(r"[,;#*]$", t) and re.search(r"[A-Za-z]{4,}", t)):
         return True
     # Repeated character runs (4+) outside simple dividers
     if not any(ch in t for ch in ("://", "\\")) and re.search(r"(.)\1{3,}", t):
@@ -480,8 +538,21 @@ def _yara_body(rule_id: str, strings: list[str], imports: list[str],
     return "\n".join(lines)
 
 
-def _sigma_body(rule_id: str, dynamic: dict | None, sha: str = "") -> str:
+def _sigma_body(rule_id: str, dynamic: dict | None, sha: str = "",
+                *, verdict_label: str | None = None) -> str:
     """Build Sigma rule(s) from filtered dynamic network and process/behavior evidence."""
+    if _rule_severity_for_verdict(verdict_label) == "informational":
+        rid_hex = hashlib.sha256(rule_id.encode()).hexdigest()[:16]
+        return f"""title: {rule_id} informational (benign)
+id: {rid_hex}
+status: unsupported
+description: Benign/clean sample stub — no detection rule emitted.
+author: WinRE pipeline
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  condition: false"""
     net = (dynamic or {}).get("network_intel") or {}
     domains: set[str] = set()
     for cap in (net.get("captures") or []):
@@ -663,13 +734,16 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
     verdict_label = None
     for _vp in (
         evidence / "META.json",
+        evidence / "composite.json",
         evidence / "findings.json",
         evidence / "deep" / "deep.json",
     ):
         if _vp.is_file():
             try:
                 _vd = json.loads(_vp.read_text(encoding="utf-8")) or {}
-                _vv = _vd.get("verdict")
+                _vv = _vd.get("verdict") or _vd.get("level")
+                if not _vv and isinstance(_vd.get("agent"), dict):
+                    _vv = _vd["agent"].get("verdict")
                 if isinstance(_vv, dict):
                     _vv = _vv.get("level") or _vv.get("verdict")
                 if isinstance(_vv, str) and _vv.strip() and _vv.strip().lower() != "unknown":
@@ -690,14 +764,16 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
     yara_body = _yara_body(rule_id, strings, imports, verdict_label=verdict_label)
     yara_path.write_text(yara_body, encoding="utf-8")
     sigma_path = out_dir / f"{rule_id}.yml"
-    sigma_body = _sigma_body(rule_id, dynamic, sha=sha)
+    is_benign_stub = _rule_severity_for_verdict(verdict_label) == "informational"
+    sigma_body = _sigma_body(rule_id, dynamic, sha=sha, verdict_label=verdict_label)
     sigma_path.write_text(sigma_body, encoding="utf-8")
     sigma_empty = (
         ('- "null"' in sigma_body or 'Hashes|contains:' in sigma_body)
         and ("selection_proc:" not in sigma_body)
         and ("selection_file:" not in sigma_body)
     )
-    sigma_selections = sigma_body.count("\n  selection")
+    sigma_selections = 0 if is_benign_stub else sigma_body.count("\n  selection")
+    sigma_status = "stub" if is_benign_stub else ("empty" if sigma_empty else "populated")
 
     # honesty: a rule with no evidence can never match - say so loudly
     match_condition = ""
@@ -760,7 +836,7 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
         "rule_sha256": rule_sha256,
         "sigma_valid": sigma_valid,
         "sigma_error": sigma_error,
-        "sigma_status": "empty" if sigma_empty else "populated",
+        "sigma_status": sigma_status,
         "sigma_selection_count": sigma_selections,
         "severity": _rule_severity_for_verdict(verdict_label),
         "quality": "stub" if _rule_severity_for_verdict(verdict_label) == "informational" else "detection",

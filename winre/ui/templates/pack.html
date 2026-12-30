@@ -50,6 +50,15 @@
           static_yara_wins={{ 'true' if v.audit.static_yara_wins else 'false' }}
         </span>
       {% endif %}
+      {% if v.composite and v.composite.level %}
+        <span class="badge flat" title="composite deciding mode: {{ v.composite.deciding_mode or '?' }}">composite: {{ v.composite.level }}{% if v.composite.confidence %} ({{ v.composite.confidence }}){% endif %}</span>
+      {% endif %}
+      {% if v.revai_leads %}
+        <span class="badge flat" title="winre-revai-leads/v2 summary">leads: {{ v.revai_leads.unpacked_pe_dumps }} PE · {{ v.revai_leads.shellcode_blobs }} sc · {{ v.revai_leads.dropped_files }} drop · {{ v.revai_leads.registry_persistence }} reg · {{ v.revai_leads.c2_endpoints }} c2</span>
+      {% endif %}
+      {% if v.hollows_hunter %}
+        <span class="badge {{ 'warn' if (v.hollows_hunter.suspicious_count or 0) > 0 else 'flat' }}" title="hollows_hunter report summary">hh: {{ v.hollows_hunter.scanned_count or 0 }} scan / {{ v.hollows_hunter.suspicious_count or 0 }} susp</span>
+      {% endif %}
       <a href="/packs/{{ pack.sha }}/report/ANALYST-NEXT.md{% if pack.mode %}?mode={{ pack.mode }}{% endif %}" style="margin-left:auto; font-size:var(--tx-xs)">analyst-next →</a>
     </div>
   </div>

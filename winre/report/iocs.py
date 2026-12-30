@@ -88,6 +88,45 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
         categories[category].add(value)
         provenance.setdefault((category, value), set()).add(source_ref)
 
+    def _is_plausible_ipv4(ip: str, *, context_text: str = "") -> bool:
+        raw_ip = str(ip or "").strip()
+        host = raw_ip.split(":", 1)[0]
+        parts = host.split(".")
+        if len(parts) != 4:
+            return False
+        # Reject leading-zero octets (e.g. '4.01.1.1' — version/float tuple, never IPv4)
+        if any(len(p) > 1 and p.startswith("0") for p in parts):
+            return False
+        try:
+            a, b, c, d = (int(p) for p in parts)
+        except ValueError:
+            return False
+        if not all(0 <= n <= 255 for n in (a, b, c, d)):
+            return False
+        if a in (0, 10, 127) or a >= 224:
+            return False
+        if a == 169 and b == 254:
+            return False
+        if (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31):
+            return False
+        if c == 0 and d == 0:
+            return False
+        # Check explicit network context (scheme, port, or C2/DNS hint)
+        has_net_ctx = bool(
+            re.search(rf"(?i)(?:https?://|hxxps?://|tcp://|udp://){re.escape(host)}\b", context_text)
+            or re.search(rf"\b{re.escape(host)}:\d{{1,5}}\b", context_text)
+        )
+        if not has_net_ctx:
+            # Reject version/build tuples common in Go/PE/CRT binaries
+            # (e.g. '1.0.9.0', '1.1.3.5', '6.6.7.0', '83.0.1.0', '16.6.0.0').
+            if d == 0 and (c == 0 or c <= 20):
+                return False
+            if a <= 20 and b <= 30 and (c <= 20 or d == 0):
+                return False
+            if re.search(rf"(?i)(?:version|ver|build|v|schema|asn|oid)\s*[:=]?\s*{re.escape(host)}\b", context_text):
+                return False
+        return True
+
     def scan_text(text: str, source_ref: str) -> None:
         # Preserve conventional digest indicators found in sample-derived
         # static text. Accept only common digest lengths; arbitrary 33–63
@@ -99,7 +138,7 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
             if not is_background_host(url):
                 add("urls", url, source_ref)
         for value in IP_RE.findall(text):
-            if not value.startswith(("0.", "127.", "255.")):
+            if _is_plausible_ipv4(value, context_text=text):
                 add("ips", value, source_ref)
         for value in EMAIL_RE.findall(text):
             email = value.lower()
@@ -154,18 +193,7 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
         return True
 
     def _ioc_ip_ok(ip: str) -> bool:
-        parts = ip.split(":")[0].split(".")
-        if len(parts) != 4:
-            return False
-        try:
-            a, b, c, d = (int(p) for p in parts)
-        except ValueError:
-            return False
-        if a in (0, 10, 127) or a >= 224 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31):
-            return False
-        if (c == 0 and d == 0) or (a <= 20 and b <= 30 and c == 0):
-            return False
-        return True
+        return _is_plausible_ipv4(ip)
 
     mal = q.get("malcat") or {}
     for index, value in enumerate(mal.get("strings") or []):

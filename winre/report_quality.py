@@ -474,12 +474,27 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                              "locator_failures": failures})
 
     reviewer_model = None
+    reviewer_base_url = None
+    reviewer_api_key = None
+    reviewer_is_independent = False
+    independence_note = (
+        "The configured WinRE judgment role reviews in a separate call; "
+        "it is not an independent provider or model."
+    )
     review_error = None
     try:
         from . import llm_client
-        reviewer_model = llm_client.model_for("judgment")
-        if not llm_client.API_KEY and not llm_client.BASE_URL.startswith(("http://127.0.0.1", "http://localhost")):
-            raise RuntimeError("WINRE_LLM_API_KEY is not configured for the report reviewer")
+        rev_cfg = llm_client.reviewer_config()
+        reviewer_model = rev_cfg["model"]
+        reviewer_base_url = rev_cfg["base_url"]
+        reviewer_api_key = rev_cfg["api_key"]
+        reviewer_is_independent = bool(rev_cfg["is_independent"])
+        independence_note = rev_cfg["independence_note"]
+        if not reviewer_api_key and not str(reviewer_base_url or "").startswith(
+                ("http://127.0.0.1", "http://localhost")):
+            raise RuntimeError(
+                "WINRE_LLM_REVIEWER_API_KEY / WINRE_LLM_API_KEY is not configured "
+                "for the report reviewer")
     except Exception as exc:
         review_error = f"reviewer initialization failed: {type(exc).__name__}: {exc}"
 
@@ -525,7 +540,8 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                 "report_sha256": report_digest,
                 "locators_sha256": _sha256(locator_path),
                 "reviewer_model": reviewer_model,
-                "reviewer_is_independent": False,
+                "reviewer_is_independent": reviewer_is_independent,
+                "independence_note": independence_note,
                 "methodology": methodology,
                 "claims_total": len(checkpoint_rows),
                 "reviewed_claims": sum(
@@ -639,12 +655,13 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                 return
             request_timeout = max(1, min(request_timeout,
                                          int(max(1.0, r_budget.remaining()))))
-            review_max_tokens = llm_client.default_max_output_tokens()
+            review_max_tokens = llm_client.default_max_output_tokens(reviewer_base_url)
             request_payload = llm_client.chat_request_payload(
                 messages, model=reviewer_model, max_tokens=review_max_tokens,
                 tools=[_CLAIM_REVIEW_TOOL],
                 tool_choice={"type": "function", "function": {
-                    "name": "submit_claim_reviews"}})
+                    "name": "submit_claim_reviews"}},
+                base_url=reviewer_base_url)
             try:
                 response_meta = llm_client.chat_result(
                     messages,
@@ -652,7 +669,9 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
                     max_tokens=review_max_tokens,
                     tools=[_CLAIM_REVIEW_TOOL],
                     tool_choice={"type": "function", "function": {
-                        "name": "submit_claim_reviews"}})
+                        "name": "submit_claim_reviews"}},
+                    base_url=reviewer_base_url,
+                    api_key=reviewer_api_key)
                 response_text = response_meta.get("content") or ""
                 tool_calls = response_meta.get("tool_calls") or []
                 finish_reason = response_meta.get("finish_reason")
@@ -874,8 +893,8 @@ def review_report(pack_root: Path, *, report_path: Path | None = None,
         "report_sha256": report_digest,
         "locators_sha256": _sha256(locator_path),
         "reviewer_model": reviewer_model,
-        "reviewer_is_independent": False,
-        "independence_note": "The configured WinRE judgment role reviews in a separate call; it is not an independent provider.",
+        "reviewer_is_independent": reviewer_is_independent,
+        "independence_note": independence_note,
         "methodology": methodology,
         "claims_total": len(results),
         "by_status": by_status,

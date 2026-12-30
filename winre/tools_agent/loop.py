@@ -563,8 +563,8 @@ signature_match: crypto/stdlib/winapi function signature DBs (pass the
 crypto_constants: crypto magic constants + AES S-box in exec sections ->
   crypto_identified tags (RC4/XTEA/SHA256/... leads for config extraction).
 decrypt_gate: analysis-readiness gate — import-stripped + sparse strings +
-  packer taxonomy. status='gate' means capa/string evidence is UNRELIABLE:
-  do NOT lean a malicious verdict on capa clusters when gated.
+  packer taxonomy. gate_decision='gate' (status='completed') means capa/string
+  evidence is UNRELIABLE: do NOT lean a malicious verdict on capa clusters when gated.
 The pipeline runs decrypt_gate deterministically before the planner and
 supplies its result in the opening evidence brief. Treat that result as
 authoritative; do not assume the gate passed if its output is missing or failed.
@@ -573,11 +573,11 @@ string_decode_emulate: encoded-config recovery (xor/add/sub/rol 1-2-byte +
 rolling_xor: known-plaintext-guided rolling/date-seeded XOR keys (nested PE,
   compile-date seeds) — beats fixed-key bruteforce on loader-class samples.
 mitigations: PE hardening catalog (ASLR/DEP/SEH/CFG). Weak signal only.
-sink_sites: dangerous-API call sites with caller-function provenance (r2).
+sink_sites: dangerous-API call sites with caller-function provenance (r2 + pefile IAT).
 script_decode: script-stage deobfuscation (base64/deflate/fromcharcode) +
   embedded PE/shellcode flags for PS/JS/VBS/HTA delivery.
 ioc_extract: wallets + defanged URLs + domains/IPs/emails from strings.
-goresym_analyze: Go symbol recovery (honest skip when not Go).
+goresym_analyze: Go symbol recovery (fast 0.2s; invoke early on Go PEs, honest skip when not Go).
 rtf_predecode: RTF container decode; embedded OLE2 -> then olevba.
 z3_solve / angr_analyze: deobfuscation solvers — only for confirmed
   obfuscation (MBA/CFF), never first-line.
@@ -596,6 +596,11 @@ Your job:
    functions/strings, floss/xor_string_search when strings are garbage or CRT/compiler boilerplate,
    ghidra_decompile on the most suspicious function, speakeasy_emulate
    for behavioral confirmation.
+   For Go PEs, invoke goresym_analyze + ida_decompile early for user symbols.
+   DBG ORDERING: in agentic-dbg runs, invoke ALL needed static tools
+   (yarascan, malcat_analyze, threat_intel, ioc_extract, ghidra_query,
+   ida_decompile) BEFORE calling x64dbg_unpack or x64dbg_run_window, because
+   execution locks the guest (dirty_guest_after_execution).
    Do not repeat identical calls — reuse earlier outputs.
 2. When done, reply with a FINAL flat JSON object ONLY (no markdown, no extra
    prose) with keys: verdict (malicious/unknown/benign), confidence

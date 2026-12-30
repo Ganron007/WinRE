@@ -15,6 +15,11 @@
     {% for st, n in a.claim_review.by_status.items() %}
       <span class="badge {{ 'up' if st == 'supported' else ('warn' if st == 'insufficient' else 'down') }}">{{ st }} {{ n }}</span>
     {% endfor %}
+    {% if a.claim_review.reviewer_is_independent %}
+      <span class="badge up" title="{{ a.claim_review.independence_note or 'independent reviewer model/endpoint' }}">independent reviewer: {{ a.claim_review.reviewer_model }}</span>
+    {% elif a.claim_review.reviewer_model %}
+      <span class="badge flat" title="{{ a.claim_review.independence_note or 'same model/endpoint as judgment role' }}">self-review: {{ a.claim_review.reviewer_model }}</span>
+    {% endif %}
   </p>
   {% endif %}
   <div class="table-wrap"><table>

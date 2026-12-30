@@ -4,7 +4,7 @@
 <div class="page">
   <div class="page-head">
     <h1>Settings</h1>
-    <span class="sub">control-plane config · read-only · secrets masked</span>
+    <span class="sub">WinRE v{{ winre_version }} · control-plane config · read-only · secrets masked</span>
   </div>
 
   <div class="board" style="max-width:760px">
@@ -54,7 +54,7 @@
         (recorded per run in <span class="mono">deep.json → llm_roles</span>,
          <span class="mono">report.json</span> and <span class="mono">audit.json</span>):</p>
       <div class="table-wrap"><table><tbody>
-        <tr><td class="mono">planner — 36-tool ReAct loop</td><td class="mono">{{ cfg.llm.roles.planner }}
+        <tr><td class="mono">planner — 38 static + 6 dynamic tools</td><td class="mono">{{ cfg.llm.roles.planner }}
           {%- if cfg.llm.roles.reachable is defined %}
           {%- if cfg.llm.roles.reachable.planner %} <span class="badge up">answers</span>
           {%- else %} <span class="badge warn">no answer</span>{% endif %}{% endif %}</td></tr>
@@ -76,6 +76,43 @@
         <span class="mono">deterministic_fallback</span> — the spine still runs.</p>
     </div>
   </div>
+
+  {% if cfg.reviewer %}
+  <div class="board" style="max-width:760px">
+    <div class="board-head"><h3>Independent Claim Reviewer (optional)</h3>
+      <span style="margin-left:auto">
+        {% if cfg.reviewer.is_independent %}<span class="badge up">independent</span>
+        {% else %}<span class="badge flat">inherits judgment role</span>{% endif %}
+      </span>
+    </div>
+    <div class="board-body">
+      <div class="table-wrap"><table><tbody>
+        <tr><td class="mono">WINRE_LLM_REVIEWER_MODEL</td><td class="mono">{{ cfg.reviewer.model or '—' }}</td></tr>
+        <tr><td class="mono">WINRE_LLM_REVIEWER_BASE_URL</td><td class="mono">{{ cfg.reviewer.base_url or '—' }}</td></tr>
+        <tr><td class="mono">WINRE_LLM_REVIEWER_API_KEY</td><td>{% if cfg.reviewer.key_set %}
+          <span class="badge up">set (masked)</span>{% else %}<span class="badge warn">not set</span>{% endif %}</td></tr>
+        <tr><td class="mono">reviewer_is_independent</td><td class="mono">{{ cfg.reviewer.is_independent }}</td></tr>
+      </tbody></table></div>
+      <p class="muted" style="font-size:var(--tx-xs); margin-top:6px">{{ cfg.reviewer.independence_note }}</p>
+      <button class="btn ghost" style="font-size:var(--tx-xs); margin-top:6px" id="testRevBtn"
+              onclick="testReviewer()">Test reviewer connection</button>
+      <span id="testRevOut" class="muted" style="font-size:var(--tx-xs); margin-left:8px"></span>
+      <script>
+        async function testReviewer() {
+          const out = document.getElementById('testRevOut');
+          out.textContent = 'probing…';
+          try {
+            const r = await fetch('/api/settings/reviewer/test', {method: 'POST'});
+            const j = await r.json();
+            out.textContent = j.ok ? ('OK · ' + j.model + (j.is_independent ? ' (independent)' : ' (same as judge)')) : ('FAIL · ' + (j.error || r.status));
+          } catch (e) {
+            out.textContent = 'FAIL · ' + e;
+          }
+        }
+      </script>
+    </div>
+  </div>
+  {% endif %}
 
   <div class="board" style="max-width:760px">
     <div class="board-head"><h3>Snapshot gate</h3>

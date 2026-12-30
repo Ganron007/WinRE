@@ -536,6 +536,11 @@ def _build_revai_leads(
         "attributed_writes": attributed_writes,
         "registry_persistence": sorted(_registry_persistence)[:40],
         "frida_decoded_strings_count": len(decoded_strings),
+        "frida_raw_decoded_strings_count": int(
+            fr.get("raw_decoded_strings_count")
+            or fr.get("decoded_paths_total")
+            or len(fr.get("decoded_paths") or decoded_strings)
+        ),
     }
 
 

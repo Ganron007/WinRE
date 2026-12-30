@@ -230,6 +230,13 @@ def _newest_section_mode(sha: str) -> str | None:
     return max(sections, key=_stamp)["mode"]
 
 
+def _section_root_or_none(sha: str, mode: str | None) -> Path | None:
+    try:
+        return _section_root(sha, mode)
+    except FileNotFoundError:
+        return None
+
+
 def _pack_detail(sha: str, mode: str | None = None) -> dict | None:
     if not _valid_sha(sha):
         return None
@@ -242,8 +249,8 @@ def _pack_detail(sha: str, mode: str | None = None) -> dict | None:
     # offers an explicit switcher for the rest.
     if mode not in MODES:
         mode = _newest_section_mode(sha)
-    d = _section_root(sha, mode)
-    if not d.is_dir():
+    d = _section_root_or_none(sha, mode)
+    if d is None or not d.is_dir():
         return None
     detail = {"sha": sha, "short": sha[:16], "mode": mode,
               "sections": [{"mode": sec["mode"],
@@ -555,9 +562,41 @@ def _pack_views(root: Path, files: dict) -> dict:
     v["report"] = {"report": rep if isinstance(rep, dict) else None,
                    "analyst_next_html": md_html}
 
+    # composite / revai_leads_v2 / hollows_hunter summaries for UI parity
+    comp_doc = _read_json(root / "composite.json") or _mode_composite(root.parent.name) or {}
+    v["composite"] = {
+        "level": comp_doc.get("level"),
+        "confidence": comp_doc.get("confidence"),
+        "deciding_mode": comp_doc.get("deciding_mode"),
+    } if comp_doc else None
+    leads_doc = (_read_json(root / "dynamic" / "revai_leads.json")
+                 or _read_json(root / "revai_leads.json")
+                 or (findings_doc.get("revai_leads") if isinstance(findings_doc, dict) else None)
+                 or {})
+    if isinstance(leads_doc, dict) and leads_doc:
+        v["revai_leads"] = {
+            "schema": leads_doc.get("schema"),
+            "unpacked_pe_dumps": len(leads_doc.get("unpacked_pe_dumps") or []),
+            "shellcode_blobs": len(leads_doc.get("shellcode_blobs") or []),
+            "dropped_files": len(leads_doc.get("dropped_files") or []),
+            "registry_persistence": len(leads_doc.get("registry_persistence") or []),
+            "c2_endpoints": len(leads_doc.get("c2_endpoints") or []),
+            "frida_decoded_strings_count": leads_doc.get("frida_decoded_strings_count", 0),
+        }
+    else:
+        v["revai_leads"] = None
+    hh_doc = _read_json(root / "dynamic" / "memory" / "hollows_hunter_report.json") or {}
+    v["hollows_hunter"] = {
+        "scanned_count": hh_doc.get("scanned_count", hh_doc.get("total_scanned")),
+        "suspicious_count": hh_doc.get("suspicious_count", hh_doc.get("total_suspicious")),
+        "failed_count": hh_doc.get("failed_count", 0),
+    } if hh_doc else None
+
     # audit — gate checklist
     audit = _read_json(root / "audit.json") or {}
     rcr = audit.get("report_claim_review") or {}
+    if not rcr:
+        rcr = _read_json(root / "report" / "claim-review.json") or {}
     from winre.evidence import read_verdict_contract
     vc = read_verdict_contract(audit)
     v["verdict_contract"] = vc
@@ -580,13 +619,16 @@ def _pack_views(root: Path, files: dict) -> dict:
         "snapshot_gate": audit.get("snapshot_gate"),
         # the audit's actual value, not a fixed caption (2026-11-07 review F15)
         "static_yara_wins": audit.get("static_yara_wins"),
-        # the independent claim review's outcome at a glance (2026-11-07
-        # review F6: the histogram lived two clicks deep in a stage file)
+        # claim-level evidence review (independent only when WINRE_LLM_REVIEWER_*
+        # differs from the judgment model/endpoint)
         "claim_review": {
             "status": rcr.get("status"),
             "ok": rcr.get("ok"),
             "claims_total": rcr.get("claims_total"),
             "by_status": rcr.get("by_status") or {},
+            "reviewer_model": rcr.get("reviewer_model"),
+            "reviewer_is_independent": bool(rcr.get("reviewer_is_independent")),
+            "independence_note": rcr.get("independence_note"),
         },
     }
     return v
@@ -683,18 +725,18 @@ def _vm_health() -> dict:
 
     def _probe_x64dbg():
         cfg = flare_cfg()
-        up = False
-        for port in (9094, 9095):
+        status = {"x64dbg": False, "x32dbg": False}
+        for key, port in (("x64dbg", 9094), ("x32dbg", 9095)):
             try:
                 req = urllib.request.Request(f"http://{cfg['host']}:{port}/",
                                              data=b"{}", method="POST")
                 with urllib.request.urlopen(req, timeout=1.5) as resp:
                     if resp.status == 200:
-                        up = True
-                        break
+                        status[key] = True
             except Exception:
                 continue
-        results["x64dbg"] = up
+        results["x64dbg"] = status["x64dbg"]
+        results["x32dbg"] = status["x32dbg"]
 
     def _probe_llm():
         results["llm"] = _llm_cached()
@@ -709,6 +751,7 @@ def _vm_health() -> dict:
     vm_ports = results.pop("vm_ports", set())
     results["mcp"] = {
         "x64dbg": bool(results.pop("x64dbg", False)),
+        "x32dbg": bool(results.pop("x32dbg", False)),
         "malcat": "9009" in vm_ports,
         "windbg": "9097" in vm_ports,
     }
@@ -736,8 +779,8 @@ def _current_stage(sha: str | None, mode: str | None = None) -> str | None:
     """Which stage is the running pipeline currently in (from landed META)."""
     if not sha:
         return None
-    root = _section_root(sha, mode)
-    if not root.is_dir():
+    root = _section_root_or_none(sha, mode)
+    if root is None or not root.is_dir():
         return "intake"
     landed = {s for s in STAGE_ORDER
               if (root / s / "META.json").is_file()
@@ -1431,23 +1474,40 @@ def create_app() -> "Flask":
 
     @app.route("/api/packs")
     def api_packs():
-        """JSON: pack list + phase/source/truly_green for each."""
+        """Slim JSON summary list for each pack (full detail lives on /packs/<sha>)."""
         out = []
         for p in _packs():
             sha = p["sha"]
             mode = p.get("mode")
+            sect = _section_root_or_none(sha, mode)
             rep = None
-            rp = _section_root(sha, mode) / "report" / "report.json"
-            if rp.is_file():
-                try:
-                    rep = json.loads(rp.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    pass
+            meta = None
+            if sect is not None:
+                rep = _read_json(sect / "report" / "report.json")
+                meta = _read_json(sect / "META.json")
+            audit = p.get("audit") or {}
+            verdicts = p.get("verdicts") or {}
+            findings_v = verdicts.get("findings") or {}
+            stage_counts = {}
+            if sect is not None and sect.is_dir():
+                for st in ("intake", "quick", "deep", "dynamic", "yara", "report"):
+                    sd = sect / st
+                    if sd.is_dir():
+                        stage_counts[st] = sum(1 for x in sd.iterdir() if x.is_file())
             out.append({
-                "sha": sha, "short": p["short"], "mode": mode,
-                "audit": p["audit"],
+                "sha": sha,
+                "short": p["short"],
+                "mode": mode,
+                "sample_name": (meta or {}).get("sample_name") or (rep or {}).get("sample_name"),
+                "verdict": findings_v.get("level") or verdicts.get("deep"),
+                "confidence": findings_v.get("confidence"),
+                "truly_green": audit.get("truly_green"),
+                "all_green": audit.get("all_green"),
+                "quality_green": audit.get("quality_green"),
+                "mtime": p.get("mtime"),
                 "phase": (rep or {}).get("phase", "static"),
                 "source": (rep or {}).get("source", "?"),
+                "stage_counts": stage_counts,
             })
         return jsonify(out)
 
@@ -1493,9 +1553,29 @@ def create_app() -> "Flask":
         if not _valid_sha(sha):
             abort(400, "invalid sha")
         mode = request.args.get("mode")
-        root = (_section_root(sha, mode) if mode else (LOGS_DIR / sha)).resolve()
+        if mode:
+            root = (_section_root_or_none(sha, mode) or (LOGS_DIR / sha / mode)).resolve()
+        else:
+            root = (LOGS_DIR / sha).resolve()
         if not root.is_dir():
             return jsonify({"error": "not found"}), 404
+        if request.args.get("format", "").strip().lower() == "json":
+            target_sec = _section_root_or_none(sha, mode) or root
+            manifest = _read_json(target_sec / "artifact-manifest.json") or {}
+            audit_doc = _read_json(target_sec / "audit.json") or {}
+            findings_doc = _read_json(target_sec / "findings.json") or {}
+            comp_doc = _read_json(target_sec / "composite.json") or {}
+            return jsonify({
+                "sha": sha,
+                "mode": mode or (target_sec.name if target_sec.name in MODES else None),
+                "artifact_count": manifest.get("artifact_count"),
+                "verdict": comp_doc.get("level") or (findings_doc.get("verdict") or {}).get("level"),
+                "confidence": comp_doc.get("confidence") or (findings_doc.get("verdict") or {}).get("confidence"),
+                "truly_green": audit_doc.get("truly_green"),
+                "all_green": audit_doc.get("all_green"),
+                "quality_green": audit_doc.get("quality_green"),
+                "manifest": manifest,
+            })
         cap = EXPORT_SIZE_CAP
         buf = io.BytesIO()
         skipped: list[tuple[str, int]] = []
@@ -1580,11 +1660,23 @@ def create_app() -> "Flask":
         for seg in (sha, stage, fname):
             if not seg or seg in (".", "..") or "/" in seg or "\\" in seg:
                 abort(400, "invalid path segment")
-        section = _section_root(sha, request.args.get("mode")).resolve()
-        # "_pack" = the section root itself (root-level artifacts:
-        # audit.json, composite.json, execution_plan.json — 2026-11-07
-        # review F6). The containment check below still applies.
-        base = section if stage == "_pack" else (section / stage).resolve()
+        if not _valid_sha(sha):
+            abort(400, "invalid sha")
+        section = _section_root_or_none(sha, request.args.get("mode"))
+        if stage in MODES and (LOGS_DIR / sha / stage).is_dir():
+            # Allow direct mode-root reads like /packs/<sha>/dynamic/findings.json
+            # or /packs/<sha>/agentic/findings.json while keeping traversal airtight.
+            base = (LOGS_DIR / sha / stage).resolve()
+            if section is not None and stage == section.name and (section / stage / fname).is_file():
+                base = (section / stage).resolve()
+        else:
+            if section is None:
+                return jsonify({"error": "not found"}), 404
+            section = section.resolve()
+            # "_pack" = the section root itself (root-level artifacts:
+            # audit.json, composite.json, execution_plan.json — 2026-11-07
+            # review F6). The containment check below still applies.
+            base = section if stage == "_pack" else (section / stage).resolve()
         d = (base / fname).resolve()
         try:
             d.relative_to(base)
@@ -1632,7 +1724,10 @@ def create_app() -> "Flask":
                 abort(400, "invalid path segment")
         if not fname or fname in (".", "..") or ".." in fname.replace("\\", "/").split("/"):
             abort(400, "invalid path segment")
-        section = _section_root(sha, request.args.get("mode")).resolve()
+        section_raw = _section_root_or_none(sha, request.args.get("mode"))
+        if section_raw is None:
+            return jsonify({"error": "not found"}), 404
+        section = section_raw.resolve()
         base = (section / "previous_runs" / archive).resolve()
         d = (base / fname).resolve()
         try:
@@ -1703,6 +1798,7 @@ def create_app() -> "Flask":
                 "max_output_tokens": _llm.default_max_output_tokens(),
                 "key_set": bool(_os.environ.get("WINRE_LLM_API_KEY")),
             },
+            "reviewer": _llm.reviewer_config(),
             "gate": {
                 "mode": _sg.mode(),
                 "marker_path": _sg.MARKER,
@@ -1712,6 +1808,14 @@ def create_app() -> "Flask":
             "logs_dir": str(LOGS_DIR),
             "ghidra_heap": _os.environ.get("GHIDRA_HEADLESS_MAXMEM", "(ghidra default 2G)"),
         }
+        cfg["reviewer"] = {
+            "model": cfg["reviewer"]["model"],
+            "base_url": cfg["reviewer"]["base_url"],
+            "key_set": bool(cfg["reviewer"]["key_set"]),
+            "is_independent": bool(cfg["reviewer"]["is_independent"]),
+            "independence_note": cfg["reviewer"]["independence_note"],
+            "configured_override": bool(cfg["reviewer"]["configured_override"]),
+        }
         llm_ok = False
         try:
             from winre import llm_client
@@ -1720,16 +1824,50 @@ def create_app() -> "Flask":
             pass
         return render_template("settings.html", cfg=cfg, llm_ok=llm_ok)
 
+    @app.route("/api/settings/reviewer/test", methods=["POST"])
+    def test_reviewer():
+        """Non-destructive 1-token ping to the configured claim reviewer."""
+        from winre import llm_client as _llm
+        rc = _llm.reviewer_config()
+        try:
+            _llm._post("/chat/completions", {
+                "model": rc["model"],
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+                **_llm._reasoning_field(rc["base_url"]),
+            }, timeout=15, base_url=rc["base_url"], api_key=rc["api_key"])
+            return jsonify({
+                "ok": True,
+                "model": rc["model"],
+                "is_independent": bool(rc["is_independent"]),
+                "independence_note": rc["independence_note"],
+            })
+        except Exception as exc:
+            return jsonify({
+                "ok": False,
+                "model": rc["model"],
+                "is_independent": bool(rc["is_independent"]),
+                "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+            }), 502
+
     @app.route("/help")
     def help_page():
-        """Render the pipeline doc as HTML."""
+        """Render the pipeline doc as HTML with a stdlib fallback."""
+        src_path = REPO / "docs" / "PIPELINE.md"
+        try:
+            src = src_path.read_text(encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            return render_template("help.html", body=f"<p class='muted'>docs unavailable: {e}</p>")
         try:
             import markdown as _md
-            src = (REPO / "docs" / "PIPELINE.md").read_text(encoding="utf-8")
-            html = _md.markdown(src)
-        except Exception as e:  # noqa: BLE001
-            html = f"<p class='muted'>docs unavailable: {e}</p>"
+            html = _md.markdown(src, extensions=["tables", "fenced_code"])
+        except ImportError:
+            html = _render_markdown_fallback(src)
         return render_template("help.html", body=html)
+
+    @app.context_processor
+    def _inject_globals():
+        return {"winre_version": _winre_version()}
 
     # ── Error pages (no stack traces, no raw paths) ─────────────────────
     @app.errorhandler(404)
@@ -1749,6 +1887,64 @@ def create_app() -> "Flask":
     return app
 
 
+def _render_markdown_fallback(src: str) -> str:
+    """Minimal safe HTML renderer for docs/PIPELINE.md when markdown is absent."""
+    import html as _html
+    import re as _re
+    out: list[str] = []
+    in_code = False
+    in_ul = False
+    for raw in src.splitlines():
+        line = raw.rstrip()
+        if line.strip().startswith("```"):
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
+            if in_code:
+                out.append("</code></pre>")
+                in_code = False
+            else:
+                out.append("<pre><code>")
+                in_code = True
+            continue
+        if in_code:
+            out.append(_html.escape(line))
+            continue
+        if not line.strip():
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
+            continue
+        if line.startswith("#"):
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
+            lvl = min(4, len(line) - len(line.lstrip("#")))
+            txt = _html.escape(line[lvl:].strip())
+            out.append(f"<h{lvl}>{txt}</h{lvl}>")
+            continue
+        if line.lstrip().startswith(("- ", "* ")):
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            item = _html.escape(line.lstrip()[2:])
+            item = _re.sub(r"`([^`]+)`", r"<code>\1</code>", item)
+            out.append(f"<li>{item}</li>")
+            continue
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+        para = _html.escape(line)
+        para = _re.sub(r"`([^`]+)`", r"<code>\1</code>", para)
+        para = _re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", para)
+        out.append(f"<p>{para}</p>")
+    if in_ul:
+        out.append("</ul>")
+    if in_code:
+        out.append("</code></pre>")
+    return "\n".join(out)
+
+
 def _winre_version() -> str:
     try:
         from .. import __version__
@@ -1758,7 +1954,7 @@ def _winre_version() -> str:
             from winre import __version__
             return __version__
         except ImportError:
-            return "1.1.0"
+            return "4.0.0"
 
 
 def main() -> int:

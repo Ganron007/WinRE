@@ -246,6 +246,7 @@ def summarize_frida(trace: Path) -> dict:
         "decoded_paths": unique_paths[:80],
         "decoded_strings": unique_paths[:80],
         "decoded_strings_count": len(unique_paths[:80]),
+        "raw_decoded_strings_count": total_paths,
         "sockaddrs": sorted(set(sockaddrs))[:40],
         "network_endpoints": endpoints,
         "network_endpoint_count": endpoint_count,
