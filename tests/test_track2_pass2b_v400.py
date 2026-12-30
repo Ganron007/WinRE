@@ -452,3 +452,13 @@ def test_pass2c_yara_rexw_unpacked_iocs_sub_and_builder_locators(tmp_path: Path)
     assert "deep/deep.json#$.agent.history[1].result.api_calls[0].api_name" in el_txt
     assert "deep/deep.json#$.agent.history[2].result.address" in el_txt
     assert "deep/deep.json#$.agent.history[0].result.address" not in el_txt
+
+    # Single high-entropy Go build ID emits valid detection rule (never condition: false)
+    y_go = yara_gen._yara_body(
+        "CADRE_testgo",
+        ['Go build ID: "za5dQUEsLJi8dX3aUsdy/sk-1L2HZ8pflXi4ueBG8/tbxvTvPN8NYWIldkmQ7g/q8NPtMplMU8I3mpFUiZL"'],
+        [],
+        verdict_label="malicious",
+    )
+    assert "any of ($s*)" in y_go
+    assert "condition:\n        false" not in y_go

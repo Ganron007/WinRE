@@ -892,20 +892,32 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
         if isinstance(dec_ev, dict) and dec_ev.get("ok"):
             d_hist = history_refs_by_tool.get(dec_key) or []
             d_ref = d_hist[-1] if d_hist else None
-            if d_ref:
-                set_evidence(
-                    f"{d_ref}.requested",
-                    f"{d_ref}.function",
-                    f"{d_ref}.address",
-                    f"{d_ref}.ok",
-                    f"{d_ref}.status",
-                    f"{d_ref}.engine",
-                )
             sel = dec_ev.get("selector") or dec_ev.get("requested") or dec_ev.get("function") or "?"
-            fn_name = dec_ev.get("function") or "?"
-            addr = dec_ev.get("address") or "?"
+            fn_name = dec_ev.get("function") or dec_ev.get("func") or ""
+            addr = dec_ev.get("address") or dec_ev.get("addr") or ""
             status = dec_ev.get("status") or "completed"
-            A(f"- **{dec_label}:** `{sel}` (function `{fn_name}`, address `{addr}`, status `{status}`)")
+            if d_ref:
+                leaf_refs = [f"{d_ref}.ok", f"{d_ref}.status"]
+                if dec_ev.get("selector") is not None:
+                    leaf_refs.append(f"{d_ref}.selector")
+                if dec_ev.get("requested") is not None:
+                    leaf_refs.append(f"{d_ref}.requested")
+                if fn_name:
+                    leaf_refs.append(f"{d_ref}.function")
+                if addr:
+                    leaf_refs.append(f"{d_ref}.address")
+                if dec_ev.get("line_count") is not None:
+                    leaf_refs.append(f"{d_ref}.line_count")
+                set_evidence(*leaf_refs)
+            parts = []
+            if fn_name:
+                parts.append(f"function `{fn_name}`")
+            if addr:
+                parts.append(f"address `{addr}`")
+            if dec_ev.get("line_count") is not None:
+                parts.append(f"{dec_ev.get('line_count')} lines")
+            parts.append(f"status `{status}`")
+            A(f"- **{dec_label}:** `{sel}` ({', '.join(parts)})")
     if isinstance(mal, dict) and (mal.get("carved") or mal.get("virtual_files") or mal.get("script_decompile")):
         mc_parts = []
         if mal.get("carved"):

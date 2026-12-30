@@ -532,8 +532,12 @@ def _yara_body(rule_id: str, strings: list[str], imports: list[str],
         cond.append("any of ($imp*)")
     elif use_strings:
         cond.append("2 of ($s*)")
+    elif len(strings) == 1 and len(strings[0]) >= 24:
+        # A single high-entropy unique identifier (e.g. a full Go build ID) is safe to match.
+        use_strings = True
+        cond.append("any of ($s*)")
     else:
-        # 0 or 1 string with no imports can never satisfy "2 of ($s*)".
+        # 0 or 1 short string with no imports can never satisfy "2 of ($s*)".
         cond.append("false")
     if imports or use_strings:
         lines.append("    strings:")
@@ -740,6 +744,20 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
 
     strings = _strings_from_evidence(quick or {}, dynamic or None, deep=deep)
     imports = _imports_from_evidence(quick or {})
+    # Enrich Go samples with recovered non-generic GoReSym user symbols
+    if len(strings) < 4:
+        _seen_gs = {s.lower() for s in strings}
+        for _h in ((deep or {}).get("agent") or {}).get("history") or []:
+            if _h.get("tool") == "goresym_analyze" and isinstance(_h.get("result"), dict):
+                for _uf in (_h["result"].get("user_functions") or []):
+                    _ufs = str(_uf or "").strip()
+                    if (len(_ufs) >= 10 and _ufs.lower() not in _seen_gs
+                            and not re.search(r"(?i)(?:\.init\.\d+$|garbageFunc)", _ufs)
+                            and not _is_crt_or_noise_string(_ufs)):
+                        strings.append(_ufs)
+                        _seen_gs.add(_ufs.lower())
+                        if len(strings) >= 16:
+                            break
     # For packed samples unpacked by x64dbg_unpack, enrich YARA candidates from
     # the pulled unpacked PE dump on the control-plane host (zero execution)
     # when the packed stub yielded fewer than 2 clean strings.
