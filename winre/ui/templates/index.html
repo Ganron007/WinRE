@@ -41,7 +41,7 @@
             <span class="pathway-icon">⌁</span>
             <span class="pathway-body">
               <span class="pathway-title">MCP servers</span>
-              <span class="pathway-desc">x64dbg · Malcat · WinDbg — the FlareVM tool plane.</span>
+              <span class="pathway-desc">x64dbg · x32dbg · Malcat · WinDbg — the FlareVM tool plane.</span>
             </span>
             <span class="pathway-arrow">→</span>
           </button>
@@ -120,6 +120,7 @@
           <div class="board-head"><h3>MCP plane</h3></div>
           <div class="board-body" style="display:flex; gap:6px; flex-wrap:wrap; padding:var(--sp-3)">
             <span class="badge {{ 'up' if health.mcp.get('x64dbg') else 'down' }}" data-mcp="x64dbg">x64dbg :9094</span>
+            <span class="badge {{ 'up' if health.mcp.get('x32dbg') else 'down' }}" data-mcp="x32dbg">x32dbg :9095</span>
             <span class="badge {{ 'up' if health.mcp.get('malcat') else 'down' }}" data-mcp="malcat">Malcat :9009</span>
             <span class="badge {{ 'up' if health.mcp.get('windbg') else 'down' }}" data-mcp="windbg">WinDbg :9097</span>
           </div>

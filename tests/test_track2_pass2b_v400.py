@@ -462,3 +462,50 @@ def test_pass2c_yara_rexw_unpacked_iocs_sub_and_builder_locators(tmp_path: Path)
     )
     assert "any of ($s*)" in y_go
     assert "condition:\n        false" not in y_go
+
+
+def test_pass2d_ui_polish_and_markdown_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from winre.ui import app as ui_app
+
+    # Markdown fallback renders tables, joined paragraphs, blockquotes, links, and clean <pre>
+    md_src = (
+        "# Heading\n\n"
+        "> Scope: test\n\n"
+        "Line one\nline two.\n\n"
+        "| Col A | Col B |\n"
+        "|---|---|\n"
+        "| `foo` | **bar** |\n\n"
+        "See [OpenAI](https://example.com) and [Local](OTHER.md).\n\n"
+        "```\n\nfirst line\n```\n"
+    )
+    html = ui_app._render_markdown_fallback(md_src)
+    assert "<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>" in html
+    assert "<td><code>foo</code></td><td><b>bar</b></td>" in html
+    assert "<blockquote><p>Scope: test</p></blockquote>" in html
+    assert "<p>Line one line two.</p>" in html
+    assert '<a href="https://example.com"' in html
+    assert "<pre><code>first line</code></pre>" in html
+
+    monkeypatch.setattr(ui_app, "LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(ui_app, "_llm_cached", lambda: False)
+    monkeypatch.setattr(
+        ui_app,
+        "_vm_health_cached",
+        lambda: {"ssh": False, "mcp": {"x64dbg": False, "x32dbg": False, "malcat": False, "windbg": False}},
+    )
+    client = ui_app.create_app().test_client()
+
+    home_html = client.get("/").get_data(as_text=True)
+    assert "x32dbg :9095" in home_html
+
+    mcp_html = client.get("/mcp").get_data(as_text=True)
+    assert 'class="mcp-grid"' in mcp_html
+    assert "MCP ports bound beyond loopback and they are scoped" in mcp_html
+
+    run_html = client.get("/run").get_data(as_text=True)
+    assert 'type="text" name="sample"' in run_html
+    assert "cap if adaptive" not in run_html
+
+    # Confirm CSS styles bare inputs too
+    css = (REPO / "winre" / "ui" / "static" / "winre.css").read_text(encoding="utf-8")
+    assert "input:not([type=checkbox]):not([type=radio])" in css

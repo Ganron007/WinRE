@@ -1888,60 +1888,154 @@ def create_app() -> "Flask":
 
 
 def _render_markdown_fallback(src: str) -> str:
-    """Minimal safe HTML renderer for docs/PIPELINE.md when markdown is absent."""
+    """Safe HTML renderer for docs/PIPELINE.md when python-markdown is absent.
+
+    Handles headings, paragraphs (joining single-newline wraps), blockquotes,
+    unordered lists, fenced code blocks (no leading blank line), pipe tables,
+    inline code, bold, and safe links.
+    """
     import html as _html
     import re as _re
+
+    def _inline(text: str) -> str:
+        s = _html.escape(text)
+        # Protect inline code first so markdown inside backticks stays literal.
+        codes: list[str] = []
+
+        def _save_code(m: _re.Match) -> str:
+            codes.append(f"<code>{m.group(1)}</code>")
+            return f"\x00CODE{len(codes) - 1}\x00"
+
+        s = _re.sub(r"`([^`]+)`", _save_code, s)
+        s = _re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
+
+        def _mk_link(m: _re.Match) -> str:
+            label, href = m.group(1), m.group(2).strip()
+            if href.startswith(("http://", "https://", "/")):
+                return f'<a href="{href}" target="_blank" rel="noopener">{label}</a>'
+            return f'<span class="tx1">{label}</span>'
+
+        s = _re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _mk_link, s)
+        for idx, tag in enumerate(codes):
+            s = s.replace(f"\x00CODE{idx}\x00", tag)
+        return s
+
+    def _split_table_row(row: str) -> list[str]:
+        return [c.strip() for c in row.strip().strip("|").split("|")]
+
+    lines = src.splitlines()
     out: list[str] = []
+    para_buf: list[str] = []
+    quote_buf: list[str] = []
+    code_buf: list[str] = []
     in_code = False
     in_ul = False
-    for raw in src.splitlines():
-        line = raw.rstrip()
-        if line.strip().startswith("```"):
-            if in_ul:
-                out.append("</ul>")
-                in_ul = False
-            if in_code:
-                out.append("</code></pre>")
-                in_code = False
-            else:
-                out.append("<pre><code>")
-                in_code = True
-            continue
-        if in_code:
-            out.append(_html.escape(line))
-            continue
-        if not line.strip():
-            if in_ul:
-                out.append("</ul>")
-                in_ul = False
-            continue
-        if line.startswith("#"):
-            if in_ul:
-                out.append("</ul>")
-                in_ul = False
-            lvl = min(4, len(line) - len(line.lstrip("#")))
-            txt = _html.escape(line[lvl:].strip())
-            out.append(f"<h{lvl}>{txt}</h{lvl}>")
-            continue
-        if line.lstrip().startswith(("- ", "* ")):
-            if not in_ul:
-                out.append("<ul>")
-                in_ul = True
-            item = _html.escape(line.lstrip()[2:])
-            item = _re.sub(r"`([^`]+)`", r"<code>\1</code>", item)
-            out.append(f"<li>{item}</li>")
-            continue
+    i = 0
+
+    def _flush_para() -> None:
+        if para_buf:
+            out.append(f"<p>{_inline(' '.join(para_buf))}</p>")
+            para_buf.clear()
+
+    def _flush_quote() -> None:
+        if quote_buf:
+            out.append(f"<blockquote><p>{_inline(' '.join(quote_buf))}</p></blockquote>")
+            quote_buf.clear()
+
+    def _flush_ul() -> None:
+        nonlocal in_ul
         if in_ul:
             out.append("</ul>")
             in_ul = False
-        para = _html.escape(line)
-        para = _re.sub(r"`([^`]+)`", r"<code>\1</code>", para)
-        para = _re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", para)
-        out.append(f"<p>{para}</p>")
-    if in_ul:
-        out.append("</ul>")
+
+    while i < len(lines):
+        raw = lines[i]
+        line = raw.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            _flush_para()
+            _flush_quote()
+            _flush_ul()
+            if in_code:
+                # Strip leading blank line inside code fences
+                while code_buf and not code_buf[0].strip():
+                    code_buf.pop(0)
+                out.append("<pre><code>" + "\n".join(code_buf) + "</code></pre>")
+                code_buf.clear()
+                in_code = False
+            else:
+                in_code = True
+            i += 1
+            continue
+        if in_code:
+            code_buf.append(_html.escape(line))
+            i += 1
+            continue
+        if not stripped:
+            _flush_para()
+            _flush_quote()
+            _flush_ul()
+            i += 1
+            continue
+        # Pipe table detection (header row + separator row)
+        if (stripped.startswith("|") and i + 1 < len(lines)
+                and _re.match(r"^\s*\|[\s:\-|]+\|\s*$", lines[i + 1])):
+            _flush_para()
+            _flush_quote()
+            _flush_ul()
+            headers = _split_table_row(stripped)
+            i += 2
+            rows: list[list[str]] = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            thtml = ['<div class="table-wrap"><table><thead><tr>']
+            thtml.extend(f"<th>{_inline(h)}</th>" for h in headers)
+            thtml.append("</tr></thead><tbody>")
+            for r in rows:
+                thtml.append("<tr>")
+                for c in r:
+                    thtml.append(f"<td>{_inline(c)}</td>")
+                thtml.append("</tr>")
+            thtml.append("</tbody></table></div>")
+            out.append("".join(thtml))
+            continue
+        if stripped.startswith(">"):
+            _flush_para()
+            _flush_ul()
+            quote_buf.append(stripped.lstrip(">").strip())
+            i += 1
+            continue
+        if stripped.startswith("#"):
+            _flush_para()
+            _flush_quote()
+            _flush_ul()
+            lvl = min(4, len(stripped) - len(stripped.lstrip("#")))
+            txt = _inline(stripped[lvl:].strip())
+            out.append(f"<h{lvl}>{txt}</h{lvl}>")
+            i += 1
+            continue
+        if stripped.startswith(("- ", "* ")):
+            _flush_para()
+            _flush_quote()
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            out.append(f"<li>{_inline(stripped[2:].strip())}</li>")
+            i += 1
+            continue
+        _flush_quote()
+        _flush_ul()
+        para_buf.append(stripped)
+        i += 1
+
+    _flush_para()
+    _flush_quote()
+    _flush_ul()
     if in_code:
-        out.append("</code></pre>")
+        while code_buf and not code_buf[0].strip():
+            code_buf.pop(0)
+        out.append("<pre><code>" + "\n".join(code_buf) + "</code></pre>")
     return "\n".join(out)
 
 

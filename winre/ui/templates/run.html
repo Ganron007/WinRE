@@ -132,22 +132,22 @@
     <div class="board-body">
       <form method="post" action="/run">
         <label>Sample path (this host — uploaded to FlareVM)</label>
-        <input name="sample" placeholder="C:\samples\foo.exe" required>
+        <input type="text" name="sample" placeholder="C:\samples\foo.exe" required>
 
-        <div class="row" style="margin-top:10px">
-          <div>
-            <label>Detonation seconds (dynamic; cap if adaptive)</label>
+        <div class="row" style="margin-top:10px; align-items:start">
+          <div style="max-width:240px">
+            <label>Detonation seconds (dynamic)</label>
             <input name="max_seconds" type="number" value="150" min="10" max="600">
           </div>
           <div>
             <label>Deep-dive mode</label>
-            <div style="display:flex; gap:14px; align-items:center; margin-top:4px">
-              <label class="check" style="margin:0">
+            <div style="display:flex; flex-direction:column; gap:6px; margin-top:6px">
+              <label class="check" style="margin:0; align-items:baseline">
                 <input type="radio" name="mode" value="agentic" checked>
-                agentic <span class="muted" style="font-size:var(--tx-xs)">(LangGraph ReAct — RevAI agentic)</span></label>
-              <label class="check" style="margin:0">
+                <span><b>agentic</b> <span class="muted" style="font-size:var(--tx-xs)">— LangGraph ReAct investigation (default)</span></span></label>
+              <label class="check" style="margin:0; align-items:baseline">
                 <input type="radio" name="mode" value="static">
-                static <span class="muted" style="font-size:var(--tx-xs)">(fixed checklist; no agentic analysis calls, report evidence review still uses LLM — RevAI scripted)</span></label>
+                <span><b>static</b> <span class="muted" style="font-size:var(--tx-xs)">— fixed checklist; no agentic analysis calls (report claim review still runs)</span></span></label>
             </div>
           </div>
         </div>
@@ -157,12 +157,12 @@
           <label class="check"><input type="checkbox" name="dry_llm" id="dryChk" {% if not llm_ok %}checked{% endif %}>
             dry-LLM — no LLM call (deep stays deterministic)
             <span class="muted" id="llmOffNote" style="font-size:var(--tx-xs)" {% if llm_ok %}hidden{% endif %}>(LLM not reachable — see Settings)</span></label>
-          <label class="check"><input type="checkbox" name="agentic_dbg" id="dbgChk">
-            <span style="color:var(--warn)">Agentic debugging</span>
-            <span class="muted" style="font-size:var(--tx-xs)">(deep agent gets bounded debugger tools — x64dbg OEP/dump/decrypt + WinDbg dump analysis; exclusive with dynamic)</span></label>
-          <label class="check"><input type="checkbox" id="dynChk" name="dynamic">
-            <span style="color:var(--warn)">Enable dynamic detonation</span>
-            <span class="muted" style="font-size:var(--tx-xs)">(opt-in, last phase; exclusive with agentic_dbg)</span></label>
+          <label class="check" style="align-items:baseline"><input type="checkbox" name="agentic_dbg" id="dbgChk">
+            <span><span style="color:var(--warn); font-weight:600">Agentic debugging</span>
+            <span class="muted" style="font-size:var(--tx-xs)"> — bounded debugger tools (x64dbg/x32dbg OEP/dump/decrypt + WinDbg; exclusive with dynamic)</span></span></label>
+          <label class="check" style="align-items:baseline"><input type="checkbox" id="dynChk" name="dynamic">
+            <span><span style="color:var(--warn); font-weight:600">Enable dynamic detonation</span>
+            <span class="muted" style="font-size:var(--tx-xs)"> — opt-in, last phase; exclusive with agentic_dbg</span></span></label>
           <label class="check" id="pesLbl" style="margin-left:26px" hidden>
             <input type="checkbox" name="pesieve" id="pesChk"> also run pe-sieve mid-detonation</label>
           <label class="check" id="adaptLbl" style="margin-left:26px" hidden>
@@ -176,7 +176,7 @@
             <div class="row" style="gap:10px; align-items:end">
               <div>
                 <label style="font-size:var(--tx-xs)">Behaviour gate (<code>--stop-on</code>)</label>
-                <input name="stop_on" value="network,file" placeholder="network,file or api:Export"
+                <input type="text" name="stop_on" value="network,file" placeholder="network,file or api:Export"
                        style="font-size:var(--tx-xs); padding:3px 6px">
               </div>
               <div style="max-width:130px">
@@ -186,7 +186,7 @@
               </div>
               <div>
                 <label style="font-size:var(--tx-xs)">DLL entrypoint (<code>--dll-entry</code>)</label>
-                <input name="dll_entry" placeholder="DllRegisterServer or #1 (DLL only)"
+                <input type="text" name="dll_entry" placeholder="DllRegisterServer or #1 (DLL only)"
                        style="font-size:var(--tx-xs); padding:3px 6px">
               </div>
             </div>

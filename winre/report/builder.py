@@ -371,7 +371,7 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
     # it refused "static+debugger" (the pack's own META.json says "dbg") and
     # "static+agentic" ("agentic") for exactly that reason. The stages that
     # actually ran are described - and cited - in the sections below.
-    A(f"- **Phase:** {pack_mode}")
+    A(f"- **Mode:** {pack_mode}")
     set_evidence("deep/deep.json#$.agent.source",
                  "deep/deep.json#$.agent.verdict")
     A(f"- **Analysis source:** `{src}`")

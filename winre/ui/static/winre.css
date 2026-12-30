@@ -108,8 +108,8 @@ tbody tr:hover { background: var(--bg-2); }
 .copybtn:hover { color: var(--tx-0); border-color: var(--line-hi); }
 .copybtn.done { color: var(--ok); border-color: var(--ok); }
 
-/* ── Responsive: collapse grids below 1280px ───────────────────────── */
-@media (max-width: 1280px) {
+/* ── Responsive: collapse grids below 1024px (keep 2-col at 1280px laptop!) ── */
+@media (max-width: 1024px) {
   .landing-grid, .grid-2 { grid-template-columns: 1fr !important; }
 }
 
@@ -186,7 +186,8 @@ button { font-family: inherit; }
 .pathway.primary { border-color: var(--accent-dim); background: var(--accent-wash); }
 .pathway.primary:hover { border-color: var(--accent); background: var(--accent-wash-2); }
 .pathway-icon { width: 36px; height: 36px; display: grid; place-items: center;
-                border-radius: var(--r-sm); background: var(--bg-3); color: var(--accent); }
+                border-radius: var(--r-sm); background: var(--bg-3); color: var(--accent-hi);
+                font-size: 16px; line-height: 1; font-weight: 700; flex-shrink: 0; }
 .pathway-body { flex: 1; }
 .pathway-title { display: block; font-weight: 650; font-size: var(--tx-md); }
 .pathway-desc { display: block; color: var(--tx-2); font-size: var(--tx-xs); margin-top: 3px; }
@@ -276,9 +277,22 @@ code { font-family: var(--font-mono); background: var(--bg-2); padding: 1px 5px;
 /* forms */
 label { display: block; font-size: var(--tx-xs); color: var(--tx-2); font-weight: 600;
         text-transform: uppercase; letter-spacing: 0.7px; margin: var(--sp-4) 0 5px; }
-input[type=text], input[type=number], select { background: var(--bg-1); color: var(--tx-0);
+input:not([type=checkbox]):not([type=radio]), input[type=text], input[type=number], textarea, select {
+    background: var(--bg-1); color: var(--tx-0);
     border: 1px solid var(--line-hi); padding: 7px 10px; border-radius: var(--r-sm);
     font-size: var(--tx-sm); width: 100%; font-family: var(--font-mono); }
+.mcp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 680px) { .mcp-grid { grid-template-columns: 1fr; } }
+.md-body p { line-height: 1.65; margin: 0 0 10px; color: var(--tx-1); }
+.md-body blockquote { margin: 8px 0 12px; padding: 8px 14px; border-left: 3px solid var(--accent-dim);
+                      background: var(--bg-0); color: var(--tx-1); border-radius: 0 var(--r-sm) var(--r-sm) 0; }
+.md-body blockquote p { margin: 0; }
+.md-body pre { white-space: pre; margin: 10px 0 14px; }
+.md-body pre code { background: transparent; padding: 0; }
+.md-body .table-wrap { margin: 10px 0 14px; }
+.md-body ul { margin: 6px 0 12px; padding-left: 20px; color: var(--tx-1); line-height: 1.6; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { color: var(--tx-0); margin: 18px 0 8px; }
+.md-body h1:first-child { margin-top: 0; }
 input:focus { outline: none; border-color: var(--accent-dim); }
 .row { display: flex; gap: var(--sp-4); } .row > * { flex: 1; }
 .check { display: flex; align-items: center; gap: 8px; margin: var(--sp-3) 0 0;

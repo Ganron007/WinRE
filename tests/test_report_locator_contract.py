@@ -559,27 +559,27 @@ def test_the_strings_bullets_skip_fragments_and_duplicates(tmp_path):
     deep["agent"]["history"].append({
         "tool": "strings_tool",
         "result": {"ok": True, "tool": "strings_tool", "total": 9,
-                   "strings": ["D$\;D$pt", "D$\;D$pt", "L$> L$?t",
+                   "strings": [r"D$\;D$pt", r"D$\;D$pt", "L$> L$?t",
                                "!This program cannot be run in DOS mode.",
                                "<GtC<Tt?1", "GetCommandLineA",
-                               "GetCommandLineA", "Software\Classes\ms-settings",
+                               "GetCommandLineA", r"Software\Classes\ms-settings",
                                "u3<.t/<Rt"]}})
     (pack_root / "deep" / "deep.json").write_text(
         json.dumps(deep), encoding="utf-8")
     reporting.build_report_v3(pack_root, review_claims=False)
     md = (pack_root / "report" / "REPORT-TECHNICAL-v3.md").read_text(
         encoding="utf-8")
-    assert "`D$\;D$pt`" not in md, "code fragments must not become claims"
+    assert r"`D$\;D$pt`" not in md, "code fragments must not become claims"
     assert "`L$> L$?t`" not in md
     assert "`<GtC<Tt?1`" not in md
     assert "`u3<.t/<Rt`" not in md
     assert "!This program cannot be run in DOS mode." in md
     assert md.count("`GetCommandLineA`") == 1, "duplicates must be emitted once"
-    assert "Software\Classes\ms-settings" in md
+    assert r"Software\Classes\ms-settings" in md
 
 
 def test_the_strings_bullets_filter_pure_uppercase_x64_prologues(tmp_path):
-    """2026-10-29 s12 static C0023: on x64 samples the enumeration order
+    r"""2026-10-29 s12 static C0023: on x64 samples the enumeration order
     starts with function-prologue fragments that are PURE uppercase alnum
     runs ("SUVWATAUAVAWH", "\$ UWAWH") - they pass the 4-alnum filter
     and one was noise-refused as a self-quoting claim. Bullets require a
@@ -791,7 +791,7 @@ def test_the_dbg_phase_line_cites_the_pack_identity(tmp_path):
     reporting.build_report_v3(pack_root, review_claims=False)
     md = (pack_root / "report" / "REPORT-TECHNICAL-v3.md").read_text(
         encoding="utf-8")
-    line = [ln for ln in md.splitlines() if "**Phase:**" in ln]
+    line = [ln for ln in md.splitlines() if "**Mode:**" in ln or "**Phase:**" in ln]
     assert line, "the phase line must render"
     ids = re.findall(r"\[E(\d+)\]", line[0])
     assert ids, f"the phase line published with no locator: {line[0]}"
@@ -979,7 +979,7 @@ def test_the_created_files_line_distinguishes_confirmed_from_unconfirmed(tmp_pat
         "schema": "winre-findings/v1", "mode": "dynamic", "sha256": SHA,
         "ok": True, "run_id": "d" * 32,
         "findings": {"created_files": [
-            {"path": "C:\windows\test.exe", "successful_create_or_truncate": 4,
+            {"path": r"C:\windows\test.exe", "successful_create_or_truncate": 4,
              "successful_writes": 4, "bytes_written": 851968, "event_refs": []}]}
     }
     (pack_root / "findings.json").write_text(json.dumps(findings), encoding="utf-8")
@@ -989,7 +989,7 @@ def test_the_created_files_line_distinguishes_confirmed_from_unconfirmed(tmp_pat
         "confirmed-write entries must be reported accurately")
     assert "without a confirmed write" not in md, (
         "the old text contradicts the data when writes are confirmed")
-    assert "C:\windows\test.exe" in md, (
+    assert r"C:\windows\test.exe" in md, (
         "the file path must be visible so the reviewer can verify it")
 
 
@@ -1004,7 +1004,7 @@ def test_the_created_files_line_reports_unconfirmed_separately(tmp_path):
         "schema": "winre-findings/v1", "mode": "dynamic", "sha256": SHA,
         "ok": True, "run_id": "d" * 32,
         "findings": {"created_files": [
-            {"path": "C:\windows\test.exe", "successful_create_or_truncate": 2,
+            {"path": r"C:\windows\test.exe", "successful_create_or_truncate": 2,
              "successful_writes": 0, "bytes_written": 0, "event_refs": []}]}
     }
     (pack_root / "findings.json").write_text(json.dumps(findings), encoding="utf-8")
@@ -1109,7 +1109,7 @@ def test_incomplete_dynamic_phase_still_cites_pack_mode(tmp_path):
     reporting.build_report_v3(pack_root, review_claims=False)
     manifest = json.loads(
         (pack_root / "report" / "evidence-locators.json").read_text(encoding="utf-8"))
-    phase_claims = [c for c in manifest["claims"] if "**Phase:**" in c["text"]]
+    phase_claims = [c for c in manifest["claims"] if "**Mode:**" in c["text"] or "**Phase:**" in c["text"]]
     assert phase_claims
     locs = {manifest["locators"][lid]["reference"] for lid in phase_claims[0]["locators"]}
     assert "META.json#$.mode" in locs

@@ -7,7 +7,7 @@
     <span class="sub">WinRE v{{ winre_version }} · control-plane config · read-only · secrets masked</span>
   </div>
 
-  <div class="board" style="max-width:760px">
+  <div class="board" style="max-width:860px">
     <div class="board-head"><h3>Environment file</h3>
       <span style="margin-left:auto">{% if cfg.env_file.present %}
         <span class="badge up">present</span>{% else %}<span class="badge warn">missing</span>{% endif %}</span>
@@ -20,7 +20,7 @@
     </div>
   </div>
 
-  <div class="board" style="max-width:760px">
+  <div class="board" style="max-width:860px">
     <div class="board-head"><h3>FlareVM (execution plane)</h3></div>
     <div class="board-body">
       <div class="table-wrap"><table><tbody>
@@ -32,7 +32,7 @@
     </div>
   </div>
 
-  <div class="board" style="max-width:760px">
+  <div class="board" style="max-width:860px">
     <div class="board-head"><h3>LLM (control plane)</h3>
       <span style="margin-left:auto">{% if llm_ok %}<span class="badge up">reachable</span>
       {% else %}<span class="badge warn">not reachable</span>{% endif %}</span>
@@ -78,7 +78,7 @@
   </div>
 
   {% if cfg.reviewer %}
-  <div class="board" style="max-width:760px">
+  <div class="board" style="max-width:860px">
     <div class="board-head"><h3>Independent Claim Reviewer (optional)</h3>
       <span style="margin-left:auto">
         {% if cfg.reviewer.is_independent %}<span class="badge up">independent</span>
@@ -96,16 +96,24 @@
       <p class="muted" style="font-size:var(--tx-xs); margin-top:6px">{{ cfg.reviewer.independence_note }}</p>
       <button class="btn ghost" style="font-size:var(--tx-xs); margin-top:6px" id="testRevBtn"
               onclick="testReviewer()">Test reviewer connection</button>
-      <span id="testRevOut" class="muted" style="font-size:var(--tx-xs); margin-left:8px"></span>
+      <span id="testRevOut" style="font-size:var(--tx-xs); margin-left:8px"></span>
       <script>
         async function testReviewer() {
           const out = document.getElementById('testRevOut');
+          out.className = 'badge flat';
           out.textContent = 'probing…';
           try {
             const r = await fetch('/api/settings/reviewer/test', {method: 'POST'});
             const j = await r.json();
-            out.textContent = j.ok ? ('OK · ' + j.model + (j.is_independent ? ' (independent)' : ' (same as judge)')) : ('FAIL · ' + (j.error || r.status));
+            if (j.ok) {
+              out.className = 'badge up';
+              out.textContent = 'OK · ' + j.model + (j.is_independent ? ' (independent)' : ' (same as judge)');
+            } else {
+              out.className = 'badge down';
+              out.textContent = 'FAIL · ' + (j.error || r.status);
+            }
           } catch (e) {
+            out.className = 'badge down';
             out.textContent = 'FAIL · ' + e;
           }
         }
@@ -114,7 +122,7 @@
   </div>
   {% endif %}
 
-  <div class="board" style="max-width:760px">
+  <div class="board" style="max-width:860px">
     <div class="board-head"><h3>Snapshot gate</h3>
       <span style="margin-left:auto">
         {% if cfg.gate.mode == 'enforce' %}<span class="badge warn">enforce</span>
@@ -143,7 +151,7 @@
     </div>
   </div>
 
-  <div class="board" style="max-width:760px">
+  <div class="board" style="max-width:860px">
     <div class="board-head"><h3>Paths</h3></div>
     <div class="board-body">
       <div class="table-wrap"><table><tbody>

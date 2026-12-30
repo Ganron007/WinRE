@@ -13,7 +13,7 @@
             id="mcpChecked">probed at page load · auto-refreshes with header pills</span>
     </div>
     <div class="board-body">
-      <div style="display:flex; gap:10px; flex-wrap:wrap">
+      <div class="mcp-grid">
         <div class="stat" style="flex:1; min-width:200px">
           <div class="stat-label">x64dbg-MCP · :9094</div>
           <div class="stat-value {{ 'accent' if health.mcp.get('x64dbg') else 'danger' }}" data-mcp="x64dbg" data-mcp-text
@@ -77,7 +77,7 @@
 
   <div class="notice ok" style="max-width:840px">
     <b>Exposure &amp; engines.</b> <span class="mono">:9094</span> / <span class="mono">:9095</span> are the only
-    MCP port bound beyond loopback and it is scoped to the lab subnet by a
+    MCP ports bound beyond loopback and they are scoped to the lab subnet by a
     Windows Firewall rule installed by setup; the plugin ships both arches
     (<span class="mono">x64dbg-MCP-Server.dp64</span> for x64dbg,
     <span class="mono">.dp32</span> for x32dbg). SQL-first engines run
