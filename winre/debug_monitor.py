@@ -103,17 +103,57 @@ if ($start.ExitCode -ne 0) {{ throw ('logman start failed: '+$start.ExitCode) }}
     return response
 
 
+_NOISE_PROCESS_BASENAMES = frozenset({
+    "tiworker.exe", "trustedinstaller.exe", "microsoftedgeupdate.exe",
+    "mousocoreworker.exe", "searchfilterhost.exe", "apphostregistrationverifier.exe",
+    "uhssvc.exe", "sppsvc.exe", "vssvc.exe", "wmiapsrv.exe",
+    "java.exe", "ghidrasql.exe", "pe-sieve.exe", "hollows_hunter.exe",
+    "x64dbg.exe", "x32dbg.exe", "diec.exe", "logman.exe",
+    "sshd.exe", "sftp-server.exe", "conhost.exe", "backgroundtaskhost.exe",
+    "taskhostw.exe", "taskkill.exe", "wermgr.exe",
+})
+
+# Standard Windows OS binaries that services.exe legitimately hosts/launches
+_KNOWN_OS_SERVICE_BASENAMES = frozenset({
+    "svchost.exe", "dllhost.exe", "sppsvc.exe", "msiexec.exe", "vssvc.exe",
+    "trustedinstaller.exe", "tiworker.exe", "wmiapsrv.exe", "wmiprvse.exe",
+    "uhssvc.exe", "searchindexer.exe", "taskhostw.exe", "conhost.exe",
+    "vmtoolsd.exe", "vm3dservice.exe", "openssh", "sshd.exe",
+    "sftp-server.exe", "wermgr.exe", "werfault.exe", "spoolsv.exe",
+    "lsass.exe", "services.exe", "smss.exe", "csrss.exe", "wininit.exe",
+    "winlogon.exe", "fontdrvhost.exe", "dwm.exe", "ctfmon.exe",
+    "runtimebroker.exe", "sihost.exe", "explorer.exe", "audiodg.exe",
+    "alg.exe", "msdtc.exe", "mpcmdrun.exe", "msmpeng.exe", "nissrv.exe",
+    "sgrmbroker.exe", "securityhealthservice.exe", "diagtrack",
+    "googleupdate.exe", "microsoftedgeupdate.exe", "edgeupdate.exe",
+    "setup.exe", "rundll32.exe", "regsvr32.exe", "cmd.exe", "powershell.exe",
+})
+
+
+def _is_etw_noise_image(image: str) -> bool:
+    name = PureWindowsPath(image or "").name.casefold()
+    if not name:
+        return True
+    if name in _NOISE_PROCESS_BASENAMES:
+        return True
+    # Also match 14-char truncated stop basenames against known noise names
+    if len(name) >= 14 and any(n.startswith(name) for n in _NOISE_PROCESS_BASENAMES):
+        return True
+    return False
+
+
 def _parse_events(xml_path: Path, target_image: str | None = None) -> tuple[list[dict], dict]:
-    """Parse ProcessStart/ProcessStop, omit command lines, and mark descendants."""
+    """Parse ProcessStart/ProcessStop, omit command lines, resolve 14-char
+    truncated stop names, filter OS/tool noise, and attribute new non-OS
+    services.exe children when the target ran."""
     target = PureWindowsPath(target_image or "").name.casefold()
     events: list[dict] = []
     target_pids: set[int] = set()
     related_pids: set[int] = set()
-    # Track process *instances* for the duration of this trace. A PID can be
-    # reused; a historical set of related PIDs incorrectly attributes a later
-    # unrelated process (and its children) to the sample.
+    service_child_pids: set[int] = set()
     active: dict[int, dict] = {}
     q = lambda name: f"{{{_NS}}}{name}"
+    target_ever_started = False
 
     for _, elem in ET.iterparse(xml_path, events=("end",)):
         if elem.tag != q("Event"):
@@ -152,27 +192,48 @@ def _parse_events(xml_path: Path, target_image: str | None = None) -> tuple[list
         if event_id_node.text == "1":
             parent = active.get(ppid) if ppid is not None else None
             is_target = bool(target and basename == target)
-            is_related = bool(parent and
-                              (parent.get("target_process")
-                               or parent.get("descendant_of_target")))
+            if is_target:
+                target_ever_started = True
+            parent_base = PureWindowsPath(str((parent or {}).get("image_name") or "")).name.casefold()
+            is_service_spawn = bool(
+                target_ever_started
+                and parent_base == "services.exe"
+                and basename
+                and basename not in _KNOWN_OS_SERVICE_BASENAMES
+                and not _is_etw_noise_image(image)
+            )
+            is_related = bool(
+                (parent and (parent.get("target_process") or parent.get("descendant_of_target")))
+                or is_service_spawn
+            )
             if is_target:
                 target_pids.add(pid)
             if is_related:
                 related_pids.add(pid)
+            if is_service_spawn:
+                service_child_pids.add(pid)
             depth = (int(parent.get("depth", 0)) + 1
-                     if is_related and parent else 0)
+                     if (parent and (parent.get("target_process") or parent.get("descendant_of_target")))
+                     else (1 if is_service_spawn else 0))
             instance = {"process_id": pid, "parent_process_id": ppid,
                         "image_name": image, "timestamp_utc": timestamp,
                         "target_process": is_target,
                         "descendant_of_target": is_related,
+                        "service_spawned": is_service_spawn,
                         "depth": depth}
             active[pid] = instance
+        # Resolve 14-char truncated stop names back to the full start path
+        resolved_image = image
+        if event_id_node.text == "2":
+            instance = active.get(pid)
+            if instance and _stop_matches_active_image(str(instance.get("image_name") or ""), image):
+                resolved_image = str(instance.get("image_name") or image)
         events.append({
             "event": "process_start" if event_id_node.text == "1" else "process_stop",
             "timestamp_utc": timestamp,
             "process_id": pid,
             "parent_process_id": ppid,
-            "image_name": image,
+            "image_name": resolved_image,
             "target_process": (active.get(pid, {}).get("target_process", False)
                                if event_id_node.text == "1" else False),
             "descendant_of_target": (active.get(pid, {}).get(
@@ -181,21 +242,23 @@ def _parse_events(xml_path: Path, target_image: str | None = None) -> tuple[list
         })
         if event_id_node.text == "2":
             instance = active.get(pid)
-            if instance:
-                # Keep the active identity on a genuine image mismatch (for
-                # example, a late stop event after PID reuse), but normalize
-                # the 14-character basename truncation used by ETW stop rows.
-                if _stop_matches_active_image(
-                        str(instance.get("image_name") or ""), image):
-                    events[-1]["target_process"] = bool(
-                        instance.get("target_process"))
-                    events[-1]["descendant_of_target"] = bool(
-                        instance.get("descendant_of_target"))
-                    active.pop(pid, None)
+            if instance and _stop_matches_active_image(
+                    str(instance.get("image_name") or ""), image):
+                events[-1]["target_process"] = bool(instance.get("target_process"))
+                events[-1]["descendant_of_target"] = bool(instance.get("descendant_of_target"))
+                active.pop(pid, None)
         elem.clear()
 
     starts = sum(e["event"] == "process_start" for e in events)
     stops = len(events) - starts
+    # Exclude known OS/WinRE-tool background processes AND unmerged 14-char
+    # truncated stop stubs from unique_images while keeping full raw events.
+    raw_unique = sorted({e["image_name"] for e in events if e["image_name"]})
+    clean_unique = [
+        img for img in raw_unique
+        if not _is_etw_noise_image(img)
+        and (("\\" in img) or ("/" in img) or len(img) < 14 or img.lower().endswith(".exe"))
+    ]
     summary = {
         "provider": _PROVIDER,
         "scope": "process starts and stops only; no file, registry, network, or memory coverage",
@@ -206,6 +269,7 @@ def _parse_events(xml_path: Path, target_image: str | None = None) -> tuple[list
         "target_observed": bool(target_pids),
         "target_process_ids": sorted(target_pids),
         "related_process_ids": sorted(related_pids),
+        "service_child_process_ids": sorted(service_child_pids),
         "active_sample_processes": sorted(
             [{k: v.get(k) for k in ("process_id", "parent_process_id",
                                      "image_name", "timestamp_utc",
@@ -215,7 +279,8 @@ def _parse_events(xml_path: Path, target_image: str | None = None) -> tuple[list
              if v.get("target_process") or v.get("descendant_of_target")],
             key=lambda v: (v.get("depth", 0), v.get("process_id", 0)),
             reverse=True),
-        "unique_images": sorted({e["image_name"] for e in events if e["image_name"]})[:100],
+        "unique_images": clean_unique[:100],
+        "filtered_noise_images": len(raw_unique) - len(clean_unique),
     }
     return events, summary
 

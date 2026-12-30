@@ -220,6 +220,65 @@ def _kill_stale_local() -> None:
         pass
 
 
+_HIGH_SIGNAL_STATIC_APIS = (
+    "WinHttpOpen", "WinHttpConnect", "WinHttpSendRequest",
+    "InternetOpenW", "InternetOpenA", "InternetOpenUrlW", "InternetOpenUrlA",
+    "URLDownloadToFileW", "URLDownloadToFileA",
+    "CryptEncrypt", "CryptDecrypt", "BCryptEncrypt", "BCryptDecrypt",
+    "CreateServiceW", "CreateServiceA", "OpenSCManagerW", "StartServiceW",
+    "RegCreateKeyExW", "RegSetValueExW", "RegSetValueExA",
+    "VirtualAlloc", "VirtualAllocEx", "VirtualProtect",
+    "WriteProcessMemory", "CreateRemoteThread", "NtCreateThreadEx",
+    "SetThreadContext", "QueueUserAPC", "ShellExecuteW", "ShellExecuteExW",
+    "WinExec", "CreateProcessW", "CreateProcessA",
+)
+
+
+def augment_apis_from_static(base_apis: str, static_evidence: dict | None = None,
+                             max_total: int = 48) -> str:
+    """Merge high-signal WinAPI imports discovered during static analysis into
+    the Frida `-Apis` hook list (deduped, order-preserving, bounded)."""
+    existing = [a.strip() for a in str(base_apis or "").split(",") if a.strip()]
+    seen = {a.lower() for a in existing}
+    if not isinstance(static_evidence, dict):
+        return ",".join(existing)
+    found: list[str] = []
+    # Collect from pe_parse / pe imports
+    for k in ("pe_parse", "pe"):
+        pe_obj = static_evidence.get(k)
+        if not isinstance(pe_obj, dict):
+            continue
+        for imp_dll in (pe_obj.get("imports") or []):
+            if not isinstance(imp_dll, dict):
+                continue
+            for fn in (imp_dll.get("functions") or []):
+                if isinstance(fn, str) and fn:
+                    found.append(fn)
+    # Collect from pe_import_signals
+    pis = static_evidence.get("pe_import_signals")
+    if isinstance(pis, dict):
+        for sig in (pis.get("signals") or []):
+            if isinstance(sig, dict) and sig.get("api_match"):
+                found.append(str(sig["api_match"]))
+    # Collect from frida_static_probe hook_candidates (dll!Api)
+    fsp = static_evidence.get("frida_static_probe")
+    if isinstance(fsp, dict):
+        for hc in (fsp.get("hook_candidates") or []):
+            if isinstance(hc, str) and "!" in hc:
+                found.append(hc.split("!", 1)[1])
+
+    low_found = {f.lower() for f in found}
+    for api in _HIGH_SIGNAL_STATIC_APIS:
+        if len(existing) >= max_total:
+            break
+        if api.lower() in seen:
+            continue
+        if any(api.lower() in lf for lf in low_found):
+            existing.append(api)
+            seen.add(api.lower())
+    return ",".join(existing)
+
+
 def _run_local_windows(sha: str, sample: Path, dyn_dir: Path,
                        max_seconds: int, apis: str,
                        enable_pesieve: bool, meta: dict,
@@ -229,6 +288,14 @@ def _run_local_windows(sha: str, sample: Path, dyn_dir: Path,
                        stop_on_settle: int = 20,
                        dll_entry: str | None = None) -> dict:
     """Run flare_dynamic_job.ps1 on the local host (no SSH)."""
+    # Augment Frida hooks from static quick.json imports when available.
+    try:
+        _q_path = dyn_dir.parent / "quick" / "quick.json"
+        if _q_path.is_file():
+            _qd = json.loads(_q_path.read_text(encoding="utf-8"))
+            apis = augment_apis_from_static(apis, (_qd or {}).get("evidence"))
+    except Exception:
+        pass
     if not LOCAL_JOB_PS1.is_file():
         meta["error"] = f"job ps1 missing: {LOCAL_JOB_PS1}"
         meta["ok"] = False

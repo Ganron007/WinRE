@@ -624,6 +624,40 @@ to your final answer immediately.
                             windbg_dump=windbg_dump, dbg_ensure=dbg_ensure)
     agent = create_react_agent(llm, tools=tools, prompt=system_prompt)
     recursion_limit = max(24, int(max_steps) * 2 + 10)
+    def _build_static_to_dbg_note() -> str:
+        ev = (quick or {}).get("evidence") if isinstance(quick, dict) else {}
+        if not isinstance(ev, dict):
+            ev = {}
+        hints: list[str] = []
+        go = ev.get("goresym_analyze") or {}
+        if isinstance(go, dict) and go.get("user_function_details"):
+            items = [f"{d.get('name')}@{d.get('start')}" for d in go["user_function_details"][:8]
+                     if isinstance(d, dict) and d.get("name")]
+            if items:
+                hints.append("Go user functions for BP/crypt_dump targeting: " + ", ".join(items))
+        cc = ev.get("crypto_constants") or {}
+        if isinstance(cc, dict) and cc.get("crypto_identified"):
+            hints.append("Static crypto constants detected (" + ", ".join(cc["crypto_identified"][:6])
+                         + ") — consider x64dbg_crypt_dump / x64dbg_wpm_dump!")
+        pe = ev.get("pe") or ev.get("pe_parse") or {}
+        if isinstance(pe, dict) and int(pe.get("overlay_bytes") or 0) > 0:
+            hints.append(f"PE overlay present ({pe['overlay_bytes']} bytes at offset {pe.get('overlay_offset')}) — monitor ReadFile/unpack targets.")
+        dc = ev.get("diec") or {}
+        if isinstance(dc, dict) and dc.get("detects"):
+            hints.append("DIE detections: " + ", ".join(str(x) for x in dc["detects"][:5]))
+        if isinstance(unpack_prepass, dict):
+            cmp_obj = unpack_prepass.get("comparison") or {}
+            ut = cmp_obj.get("unpacked_triage") or {}
+            if ut.get("import_count") or ut.get("persistence_markers"):
+                hints.append(
+                    f"Host-side unpacked dump triage: imports={ut.get('import_count', 0)}, "
+                    f"strong_signals={ut.get('strong_signals') or []}, "
+                    f"persistence_markers={(ut.get('persistence_markers') or [])[:6]}, "
+                    f"unpacked_verdict={cmp_obj.get('unpacked_verdict')}"
+                )
+        return ("\nSTATIC-TO-DBG SEED HINTS:\n- " + "\n- ".join(hints) + "\n") if hints else ""
+
+    static_dbg_note = _build_static_to_dbg_note() if dynamic else ""
     try:
         brief = _quick_brief(quick)
         result = agent.invoke(
@@ -634,7 +668,7 @@ to your final answer immediately.
                 f"{json.dumps(pe_parse_preflight, default=str)[:12000]}\n"
                 f"Mandatory capa preflight result: "
                 f"{json.dumps(capa_preflight, default=str)[:12000]}\n"
-                f"{brief}{packer_note}{debug_note}{windbg_note}Use SQL + Malcat to "
+                f"{brief}{static_dbg_note}{packer_note}{debug_note}{windbg_note}Use SQL + Malcat to "
                 "deepen, then produce the final flat JSON verdict."))]},
             config={"recursion_limit": recursion_limit},
         )

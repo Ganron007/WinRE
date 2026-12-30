@@ -122,6 +122,13 @@ _RAW_GLOBAL_PATTERNS = [
     r"Procmon(?:64)?\.exe",
     r"pe-sieve.*\.exe",
     r"hollows_hunter.*\.exe",
+    r"vmtoolsd\.exe",
+    r"vm3dservice\.exe",
+    r"WerFault\.exe",
+    r"wermgr\.exe",
+    r"TiWorker\.exe",
+    r"TrustedInstaller\.exe",
+    r"python3?\d*\.exe",
 ]
 
 # 2. Command Line Approvelist (benign system process invocations)
@@ -192,6 +199,11 @@ _RAW_FILE_PATTERNS = [
     r"Microsoft\\Windows\\Explorer\\iconcache_.*",
     r"Microsoft\\Windows\\Explorer\\thumbcache_.*\.db",
     r"ProgramData\\USOPrivate\\UpdateStore\\store.*",
+    r"ProgramData\\VMware\\VMware Tools\\",
+    r"ProgramData\\Microsoft\\Windows\\WER\\ReportQueue",
+    r"ProgramData\\Microsoft\\Windows\\WER$",
+    r"%LocalAppData%\\Temp\\tmp[a-z0-9_]+",
+    r"tools(?:-global)?\.conf$",
     r"Windows\\Temporary Internet Files\\counters\.dat",
     # Read-only access masks that indicate queries rather than plant/write intent
     r"Desired Access: (?:Execute/Traverse|Synchronize|Generic Read/Execute|Read EA|Read Data/List Directory|Read Attributes)",
@@ -298,6 +310,9 @@ _RAW_REG_PATTERNS = [
     r"HKLM\\System\\CurrentControlSet\\Services\\NetBT",
     r"HKLM\\System\\CurrentControlSet\\Services\\RasMan",
     r"HKLM\\System\\CurrentControlSet\\Services\\SharedAccess\\Epoch2",
+    r"HKLM\\System\\CurrentControlSet\\Services\\SharedAccess\\Epoch",
+    r"HKLM\\System\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy",
+    r"HKLM\\System\\CurrentControlSet\\Services\\ClipSVC\\",
     r"HKLM\\System\\CurrentControlSet\\Services\\Tcpip",
     r"HKLM\\System\\CurrentControlSet\\Services\\tunnel",
     r"HKLM\\System\\CurrentControlSet\\Services\\W32Time",
@@ -332,6 +347,9 @@ _RAW_DLL_PATTERNS = [
     r"%ProgramFiles%\\",
     r"%ProgramFiles\(x86\)%\\",
     r"%WinDir%\\assembly\\NativeImages_v4\.0",
+    r"%WinDir%\\SystemApps\\MicrosoftWindows\.Client\.CBS",
+    r"Microsoft\\EdgeUpdate\\",
+    r"(?:WindowsBackup|IrisService|msvcp140_app|vcruntime140(?:_1)?_app|msedgeupdate)\.dll$",
     r"Python3\d*\\",  # Lab harness interpreter
 ]
 

@@ -200,13 +200,16 @@ def _observations(dyn: Path, fr: dict, ni: dict) -> list[dict]:
         pcap = str(capture.get("pcap") or ci)
         for field in ("dns_queries", "tls_sni"):
             for j, value in enumerate(capture.get(field) or []):
-                add("host", str(value),
+                sval = str(value).strip()
+                if not sval or _is_os_pcap_noise(sval):
+                    continue
+                add("host", sval,
                     f"dynamic/network_intel.json#$.captures[{ci}].{field}[{j}]",
                     "vm-wide-pcap", None, capture=pcap,
                     attribution="VM-wide capture; process/flow ownership unresolved")
         for j, line in enumerate(capture.get("http_requests") or []):
             host = str(line).split("\t", 1)[0].strip()
-            if host:
+            if host and not _is_os_pcap_noise(host):
                 add("host", host,
                     f"dynamic/network_intel.json#$.captures[{ci}].http_requests[{j}]",
                     "vm-wide-pcap", None, capture=pcap,
@@ -247,6 +250,22 @@ def _observations(dyn: Path, fr: dict, ni: dict) -> list[dict]:
             attribution="sample-process API only; caller/control-flow unresolved",
             successful_writes=effect.get("successful_writes"))
     return observations
+
+
+def _is_os_pcap_noise(val: str) -> bool:
+    """Filter Windows Update / Telemetry / Edge / reverse PTR noise from VM-wide PCAP."""
+    low = str(val or "").strip().lower().rstrip(".")
+    if not low:
+        return True
+    if is_background_host(low):
+        return True
+    if low in ("wpad", "isatap", "localhost"):
+        return True
+    if low.endswith((".in-addr.arpa", ".ip6.arpa", ".local", ".lan",
+                     ".events.data.microsoft.com", ".api.cdp.microsoft.com",
+                     ".windowsupdate.com")):
+        return True
+    return False
 
 
 def _should_persist_manifest(dyn: Path) -> bool:
@@ -423,17 +442,59 @@ def _build_revai_leads(
         elif isinstance(item, str):
             runtime_apis.append(item)
     runtime_apis = sorted(set(runtime_apis))[:100]
+    # Include ALL sample-attributed non-OS file drops/writes from BOTH
+    # observations AND fr.file_effects (fixes dyn_A2 dropping writes like
+    # wlogon.dll / crypto.dll into system32 where is_os_or_frida_path blanket-
+    # rejected the entire c:\windows\system32\ prefix even on sample writes!).
+    from .noise import OS_MODULE_NAMES as _OS_MODS
+    _drop_exts = (".exe", ".dll", ".cpl", ".sys", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".scr")
+    _effect_writes: set[str] = set()
+    _registry_persistence: set[str] = set()
+    _persist_reg_re = re.compile(
+        r"(?i)(?:\\services\\|\\winlogon\\notify|\\shellexecutehooks|"
+        r"\\currentversion\\run|\\image file execution options|"
+        r"pendingfilerenameoperations|\\currentversion\\explorer\\shell folders)")
+
+    def _is_write_target_noise(pstr: str) -> bool:
+        low = pstr.lower().replace("/", "\\")
+        if "frida-" in low or "\\temp\\frida" in low or "self-identity.plist" in low:
+            return True
+        base = low.rsplit("\\", 1)[-1]
+        if base in _OS_MODS:
+            return True
+        return False
+
+    for _fp, _eff in (fr.get("file_effects") or {}).items():
+        if not isinstance(_eff, dict):
+            continue
+        _pstr = str(_fp or "").strip()
+        if not _pstr:
+            continue
+        _wrote = (int(_eff.get("successful_writes") or 0) > 0
+                  or int(_eff.get("created_or_truncated") or 0) > 0)
+        if _persist_reg_re.search(_pstr):
+            _registry_persistence.add(_pstr)
+            continue
+        if _wrote and not _is_write_target_noise(_pstr):
+            _effect_writes.add(_pstr)
+        elif (int(_eff.get("write_attempts") or 0) > 0
+              and _pstr.lower().endswith(_drop_exts)
+              and not _is_write_target_noise(_pstr)):
+            _effect_writes.add(_pstr)
+
     dropped_files = sorted({
-        str(o.get("value") or "")
-        for o in observations
-        if o.get("kind") == "path" and o.get("value")
-        and not _is_frida_or_os_noise_path(str(o.get("value")))
+        *(str(o.get("value") or "")
+          for o in observations
+          if o.get("kind") == "path" and o.get("value")
+          and not _is_frida_or_os_noise_path(str(o.get("value")))),
+        *_effect_writes,
     })[:80]
     attributed_writes = sorted({
-        str(e.get("path") or "")
-        for e in (fr.get("file_events") or [])
-        if isinstance(e, dict) and e.get("write_succeeded") and e.get("path")
-        and not _is_frida_or_os_noise_path(str(e.get("path")))
+        *(str(e.get("path") or "")
+          for e in (fr.get("file_events") or [])
+          if isinstance(e, dict) and e.get("write_succeeded") and e.get("path")
+          and not _is_frida_or_os_noise_path(str(e.get("path")))),
+        *_effect_writes,
     })[:80]
 
     raw_sha = str(meta.get("sha256")
@@ -465,6 +526,8 @@ def _build_revai_leads(
         "runtime_apis": runtime_apis,
         "dropped_files": dropped_files,
         "attributed_writes": attributed_writes,
+        "registry_persistence": sorted(_registry_persistence)[:40],
+        "frida_decoded_strings_count": len(decoded_strings),
     }
 
 

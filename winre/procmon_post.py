@@ -279,27 +279,43 @@ def build_procmon_report(dyn_dir: Path, *, budget=None) -> dict:
         return {"status": "error", "ok": False,
                 "error": f"procmon.csv stream failed: {e}"}
 
-    # argument-spoofing suspects: processes created with a cmdline that
-    # contains the sample or is empty/odd vs the parent chain — exclude
-    # WinRE's own runner harness invocations so they never appear as threats.
+    # argument-spoofing suspects: processes created with a suspicious cmdline
+    # — exclude WinRE's own runner harness invocations AND benign inbox OS
+    # AppXDeployment rundll32 ShellRefresh tasks so they never false-positive.
+    # Fix field labels: Procmon's Process Create row has `process`/`pid` as the
+    # creator (parent) and `detail` contains `PID: <child>, Command line: ...`.
+    _BENIGN_RUNDLL32_RE = re.compile(
+        r"appxdeploymentextensions\.onecore\.dll\s*,\s*shellrefresh", re.I)
     spoof_suspects = []
-    parent_map: dict[str, str] = {}
     for r in spawns:
-        pid = r["pid"]
-        parent_map[pid] = r["path"]  # path column of Process Create = parent
-    for r in spawns:
-        pid, cmd = r["pid"], r["detail"]
-        low = (cmd or "").lower()
+        parent_pid, parent_proc, parent_path = r["pid"], r["process"], r["path"]
+        detail = r["detail"] or ""
+        m_child_pid = re.search(r"\bPID:\s*(\d+)\b", detail)
+        m_child_cmd = re.search(r"Command line:\s*(.*)$", detail, re.I)
+        child_pid = m_child_pid.group(1) if m_child_pid else "?"
+        child_cmd = (m_child_cmd.group(1) if m_child_cmd else detail).strip()
+        low = child_cmd.lower()
         if any(m in low for m in _HARNESS_CMD_MARKERS):
             continue
-        if cmd and (low.startswith("powershell") or " -enc " in low
-                    or " -e " in low or "%temp%" in low
-                    or "rundll32" in low):
+        if "rundll32" in low and _BENIGN_RUNDLL32_RE.search(low):
+            continue
+        suspicious_ps = (
+            (low.startswith("powershell") or "powershell.exe" in low)
+            and any(fl in low for fl in (" -enc ", " -encodedcommand ", " -e ", "downloadstring", "iex ", "hidden"))
+        )
+        suspicious_temp = "%temp%" in low or "\\appdata\\local\\temp\\" in low
+        suspicious_rundll = (
+            "rundll32" in low
+            and parent_proc.lower() != "services.exe"
+            and any(tok in low for tok in ("http://", "https://", "javascript:", "\\temp\\", "\\appdata\\", "\\programdata\\"))
+        )
+        if child_cmd and (suspicious_ps or suspicious_temp or suspicious_rundll):
             spoof_suspects.append({
-                "pid": pid,
-                "process": r["process"],
-                "parent": parent_map.get(pid, "?"),
-                "cmdline_head": cmd[:160],
+                "pid": child_pid,
+                "process": child_cmd.split()[0] if child_cmd else "?",
+                "parent": f"{parent_proc} (pid={parent_pid})" if parent_proc else parent_path,
+                "parent_path": parent_path or "?",
+                "cmdline_head": child_cmd[:160],
                 "why": "suspicious spawn pattern (PS -enc / temp / rundll32)",
             })
 
@@ -335,8 +351,16 @@ def build_procmon_report(dyn_dir: Path, *, budget=None) -> dict:
             "budget_exhausted": True} if budget_exhausted else {"budget_exhausted": False}),
         "rows_scanned": rows_total,
         "sample_pids": sorted(sample_pids),
+        # Preserve `persistence` (filtered VM-wide totals) and
+        # `sample_persistence` (PID-scoped sample totals) for full backwards
+        # compatibility while keeping VM-wide churn explicit in `vm_wide_background`.
         "persistence": persistence,
         "sample_persistence": sample_persistence,
+        "vm_wide_background": {
+            "persistence": persistence,
+            "process_spawns": len(spawns),
+            "scope": "VM-wide background context (not sample-attributable)",
+        },
         "dropped_files_appdata": drops[:20],
         "process_spawns": len(spawns),
         "sample_process_spawns": len(sample_creates),

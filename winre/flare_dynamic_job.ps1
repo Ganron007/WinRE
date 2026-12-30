@@ -29,7 +29,7 @@ param(
   # format". It is loaded through a host instead (rundll32 -<File>,<Entry>).
   # Empty means: derive the entry point from the file's own export directory.
   [string]$DllEntry = "",
-  [string]$Apis = "CreateFileW,WriteFile,ReadFile,DeleteFileW,RegOpenKeyExW,RegSetValueExW,VirtualAlloc,VirtualProtect,WriteProcessMemory,CreateRemoteThread,WinHttpOpen,InternetOpenW,connect,send,recv,LoadLibraryW,GetProcAddress,CreateProcessW"
+  [string]$Apis = "CreateFileW,CreateFileA,NtCreateFile,WriteFile,ReadFile,DeleteFileW,RegOpenKeyExW,RegCreateKeyExW,RegSetValueExW,RegSetValueExA,OpenSCManagerW,CreateServiceW,CreateServiceA,StartServiceW,VirtualAlloc,VirtualProtect,NtAllocateVirtualMemory,WriteProcessMemory,CreateRemoteThread,NtCreateUserProcess,WinHttpOpen,InternetOpenW,connect,send,recv,LoadLibraryW,GetProcAddress,CreateProcessW,CreateProcessA,ShellExecuteW,ShellExecuteExW,WinExec"
 )
 
 $ErrorActionPreference = "Continue"
@@ -713,13 +713,23 @@ while ((Get-Date) -lt `$deadline) {
           $hollowsRan = $true
           $hhReport = Join-Path $memDir "hollows_hunter_report.json"
           if ((Test-Path $hhLog) -and ((Get-Item $hhLog).Length -gt 0)) {
-            Copy-Item $hhLog $hhReport -Force -ErrorAction SilentlyContinue
-            try {
-              $null = Get-Content $hhReport -Raw | ConvertFrom-Json
-              $hollowsReportValid = $true
-            } catch {
-              Move-Item $hhReport (Join-Path $memDir "hollows_hunter_report.invalid.txt") -Force -ErrorAction SilentlyContinue
-              Log ("WARN: hollows_hunter report not valid JSON: {0}" -f $_.Exception.Message)
+            $hhRaw = Get-Content $hhLog -Raw -ErrorAction SilentlyContinue
+            # HollowsHunter prepends a 4-line text banner before the JSON object.
+            $hhStart = if ($hhRaw) { $hhRaw.IndexOf('{') } else { -1 }
+            $hhEnd = if ($hhRaw) { $hhRaw.LastIndexOf('}') } else { -1 }
+            if ($hhStart -ge 0 -and $hhEnd -gt $hhStart) {
+              $hhJson = $hhRaw.Substring($hhStart, $hhEnd - $hhStart + 1)
+              try {
+                $null = $hhJson | ConvertFrom-Json
+                Set-Content -Path $hhReport -Value $hhJson -Encoding UTF8 -NoNewline
+                $hollowsReportValid = $true
+              } catch {
+                Copy-Item $hhLog (Join-Path $memDir "hollows_hunter_report.invalid.txt") -Force -ErrorAction SilentlyContinue
+                Log ("WARN: hollows_hunter report not valid JSON: {0}" -f $_.Exception.Message)
+              }
+            } else {
+              Copy-Item $hhLog (Join-Path $memDir "hollows_hunter_report.invalid.txt") -Force -ErrorAction SilentlyContinue
+              Log "WARN: hollows_hunter stdout contained no JSON object"
             }
           }
         }

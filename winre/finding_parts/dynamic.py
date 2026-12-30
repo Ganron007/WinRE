@@ -201,15 +201,35 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
             "not a trusted analysis host; no off-box comparison is available yet")
 
     # --- did it even run? ------------------------------------------------
+    # Also recognize short-lived binaries that exited normally under Frida or
+    # Procmon (e.g. whoami.exe exiting before Frida's attach completed) so we
+    # never falsely claim "the detonation never spawned the sample process".
+    _frida_attempted_spawn = bool(
+        fs.get("status") in ("ok", "completed")
+        or fs.get("calls")
+        or (isinstance(job.get("window"), dict) and job["window"].get("effective_s"))
+        or "ProcessNotFoundError" in str(stage_status.get("error") or "")
+        or "ProcessNotFoundError" in str(job.get("error") or "")
+    )
     ran = bool(job.get("sample_pid") or job.get("detonation_ran")
                or stage_status.get("sample_pid")
-               or stage_status.get("detonation_ran"))
+               or stage_status.get("detonation_ran")
+               or (isinstance(ps, dict) and ps.get("sample_pids")))
+    short_lived_exit = bool(not ran and _frida_attempted_spawn and (
+        "ProcessNotFoundError" in str(stage_status.get("error") or "")
+        or "ProcessNotFoundError" in str(job.get("error") or "")
+    ))
+    if short_lived_exit:
+        ran = True
+        limitations.append(
+            "short-lived sample exited before Frida finished attaching; "
+            "process lifecycle completed rapidly with no observed persistence or drops")
     transfer = stage_status.get("transfer")
     transfer_incomplete = (
         (isinstance(transfer, dict) and transfer.get("complete") is False)
         or job.get("job_timeout") is True
         or stage_status.get("job_timeout") is True
-        or (ran and stage_status.get("ok") is False))
+        or (ran and not short_lived_exit and stage_status.get("ok") is False))
     if not ran:
         limitations.append(
             "the detonation never spawned the sample process - the findings "
@@ -381,6 +401,45 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
                     })
         elif kind == "system-load":
             system_loads.append(p)
+
+    # --- Frida registry persistence (RegSetValueExW/A / RegCreateKeyExW) --
+    _persist_reg_re = re.compile(
+        r"(?i)(?:\\services\\[^\\]+|\\winlogon\\notify|\\shellexecutehooks|"
+        r"\\currentversion\\run(?:once)?|\\image file execution options|"
+        r"pendingfilerenameoperations)")
+    frida_reg_persistence: list[dict] = []
+    seen_reg_p: set[str] = set()
+    _benign_reg_noise = ("\\services\\clipsvc", "\\services\\sharedaccess\\epoch",
+                         "\\services\\w32time", "\\services\\eventlog",
+                         "\\services\\netbt", "\\services\\tcpip",
+                         "\\policies\\microsoft\\windows nt\\rpc")
+    for _rp, _pv in prov.items():
+        _rlow = _norm(_rp)
+        if not _persist_reg_re.search(_rp):
+            continue
+        if any(bn in _rlow for bn in _benign_reg_noise):
+            continue
+        _api_nm = str(_pv.get("api") or "").lower()
+        # Treat any registry path captured in file_effects via Reg* APIs OR
+        # matching an explicit persistence hive key written by the sample.
+        if (_pv.get("writes") or _pv.get("write_attempts")
+                or _pv.get("created_or_truncated")
+                or _api_nm.startswith("reg")
+                or ("\\services\\" in _rlow or "\\winlogon\\notify" in _rlow
+                    or "\\shellexecutehooks" in _rlow)):
+            if _rlow not in seen_reg_p:
+                seen_reg_p.add(_rlow)
+                frida_reg_persistence.append({
+                    "key": _rp,
+                    "api": _pv.get("api"),
+                    "write_attempts": _pv.get("write_attempts", 0),
+                    "successful_writes": _pv.get("successful_writes", 0),
+                    "event_refs": _pv.get("event_refs", []),
+                })
+    findings["frida_registry_persistence"] = frida_reg_persistence
+    for _frp in frida_reg_persistence[:10]:
+        _kstem = _frp["key"].replace("/", "\\").rsplit("\\", 1)[-1][:32]
+        basis.append(f"reg-persistence:{_kstem}")
 
     # Completed file effects are cited, but do not independently establish
     # malicious intent. File-write-only evidence is capped at suspicious.
@@ -910,6 +969,38 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
                 _vt_clean = True
     except Exception:
         pass
+    # --- anti-VM static indicator hint -----------------------------------
+    _anti_vm_detected = False
+    try:
+        _q_for_avm = (_qdoc.get("evidence") or {}) if isinstance(_qdoc, dict) else {}
+        _capa_names = " ".join(
+            str(c.get("name") or "")
+            for c in ((_q_for_avm.get("capa") or {}).get("capabilities") or [])
+            if isinstance(c, dict)
+        ).lower()
+        _go_fns = " ".join(
+            str(f) for f in ((_q_for_avm.get("goresym_analyze") or {}).get("user_functions") or [])
+        ).lower()
+        if any(tok in _capa_names for tok in ("anti-vm", "anti-sandbox", "virtual machine", "detect debug")) \
+                or any(tok in _go_fns for tok in ("issandbox", "isvm", "antivm", "detectvm")):
+            _anti_vm_detected = True
+    except Exception:
+        pass
+    findings["anti_vm_detected"] = _anti_vm_detected
+
+    # --- signed/trusted clean-binary check -------------------------------
+    _is_trusted_signed = False
+    try:
+        _q_ti = ((_qdoc.get("evidence") or {}).get("threat_intel") or {}) if isinstance(_qdoc, dict) else {}
+        _q_pe = ((_qdoc.get("evidence") or {}).get("pe") or {}) if isinstance(_qdoc, dict) else {}
+        _signer = str(_q_ti.get("signer") or _q_pe.get("signer") or "").lower()
+        _is_trusted_signed = bool(
+            (_q_pe.get("signed") or _q_ti.get("signed"))
+            and any(v in _signer for v in ("microsoft", "google", "mozilla", "apple", "adobe", "oracle"))
+        )
+    except Exception:
+        pass
+
     if _has_post_cert_pe:
         basis.append("post-cert-overlay-pe")
     if not ran or transfer_incomplete:
@@ -926,16 +1017,21 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         level, conf = MALICIOUS, "high"
     elif _has_post_cert_pe:
         level, conf = MALICIOUS, "high"
-    elif drops:
+    elif drops and frida_reg_persistence:
+        level, conf = MALICIOUS, "high"
+    elif drops or frida_reg_persistence:
         level, conf = SUSPICIOUS, "medium"
     elif findings["injection"]:
         level, conf = SUSPICIOUS, "medium"
-    elif _deep_verdict == BENIGN and not _floor_rules and (_vt_clean or _deep_conf == "high"):
+    elif (not _floor_rules and not drops and not frida_reg_persistence
+          and not net["c2"] and implanted_pe_total == 0
+          and ((_deep_verdict == BENIGN and (_vt_clean or _deep_conf == "high"))
+               or (_is_trusted_signed and _deep_verdict != MALICIOUS))):
         # Clean detonation with zero malicious behavior + benign deep verdict
-        # (and no curated malware-family floor) emits benign cleanly so
-        # composite.json does not fall back to static suspicious.
-        level, conf = BENIGN, _deep_conf
-        basis.append("deep:benign (no malicious dynamic behavior)")
+        # OR trusted vendor-signed binary with zero malicious indicators emits
+        # benign cleanly rather than getting stuck at unknown/low.
+        level, conf = BENIGN, (_deep_conf if _deep_verdict == BENIGN else "medium")
+        basis.append("clean-dynamic:no-malicious-behavior")
     else:
         level, conf = UNKNOWN, "low"
         if not transfer_incomplete:

@@ -706,12 +706,29 @@ def _terminal(source: str, stage_dir: Path, meta: dict, job: dict,
                          or meta.get("hollows_hunter_requested"))
         if not requested:
             return {"status": "not_requested", "reason": "hollows_hunter not requested"}
-        if job.get("hollows_hunter_report_valid") or job.get("hollows_hunter_ran"):
-            return {"status": "completed" if job.get("hollows_hunter_report_valid")
-                    else "failed",
-                    "reason": ("hollows_hunter report validated"
-                               if job.get("hollows_hunter_report_valid")
-                               else "hollows_hunter ran without a valid JSON report")}
+        if job.get("hollows_hunter_report_valid"):
+            return {"status": "completed", "reason": "hollows_hunter report validated"}
+        # Legacy packs where HollowsHunter's 4-line text banner broke stdout
+        # JSON parsing still hold valid per-process scan_report.json files
+        # (and valid JSON after stripping the banner in .invalid.txt).
+        if job.get("hollows_hunter_ran"):
+            hh_dir = stage_dir / "memory" / "hollows_hunter"
+            if hh_dir.is_dir() and any(hh_dir.rglob("scan_report.json")):
+                return {"status": "completed",
+                        "reason": "hollows_hunter per-process scan_report.json validated"}
+            inv = stage_dir / "memory" / "hollows_hunter_report.invalid.txt"
+            if inv.is_file():
+                try:
+                    raw_hh = inv.read_text(encoding="utf-8", errors="replace")
+                    s_i, e_i = raw_hh.find("{"), raw_hh.rfind("}")
+                    if s_i >= 0 and e_i > s_i:
+                        json.loads(raw_hh[s_i:e_i + 1])
+                        return {"status": "completed",
+                                "reason": "hollows_hunter report validated after banner strip"}
+                except Exception:
+                    pass
+            return {"status": "failed",
+                    "reason": "hollows_hunter ran without a valid JSON report"}
         return {"status": "failed", "reason": "hollows_hunter requested but no terminal record"}
     if source == "x64dbg":
         dump = meta.get("x64dbg_dump") or {}

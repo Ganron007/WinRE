@@ -39,11 +39,14 @@ except Exception:
         return []
 
 DEFAULT_APIS = (
-    "CreateFileW,WriteFile,ReadFile,DeleteFileW,"
-    "RegOpenKeyExW,RegSetValueExW,"
-    "VirtualAlloc,VirtualProtect,WriteProcessMemory,CreateRemoteThread,"
+    "CreateFileW,CreateFileA,NtCreateFile,WriteFile,ReadFile,DeleteFileW,"
+    "RegOpenKeyExW,RegCreateKeyExW,RegSetValueExW,RegSetValueExA,"
+    "OpenSCManagerW,CreateServiceW,CreateServiceA,StartServiceW,"
+    "VirtualAlloc,VirtualProtect,NtAllocateVirtualMemory,"
+    "WriteProcessMemory,CreateRemoteThread,NtCreateUserProcess,"
     "WinHttpOpen,InternetOpenW,connect,send,recv,"
-    "LoadLibraryW,GetProcAddress,CreateProcessW"
+    "LoadLibraryW,GetProcAddress,CreateProcessW,CreateProcessA,"
+    "ShellExecuteW,ShellExecuteExW,WinExec"
 )
 
 SCHEMA_VERSION = "v6.2.4"

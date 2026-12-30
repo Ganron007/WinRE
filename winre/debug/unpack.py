@@ -5,6 +5,74 @@ from ._shared import *  # noqa: F401,F403
 from pathlib import Path
 from winre.process_util import kill_process_tree, run_bounded
 
+def _parse_module_list_response(lm: dict | None) -> list[dict]:
+    """Parse x64dbg MCP `list_modules()` returning either structured dicts
+    OR MCP text-table content (`0x400000 | 0x20000 | sample.exe`)."""
+    if not isinstance(lm, dict):
+        return []
+    out: list[dict] = []
+    raw_mods = lm.get("modules") or lm.get("result")
+    if isinstance(raw_mods, list):
+        for m in raw_mods:
+            if isinstance(m, dict):
+                base_m = m.get("base") or m.get("module_base") or m.get("addr")
+                size_m = m.get("size") or m.get("module_size") or 0
+                try:
+                    base_i = int(base_m, 16) if isinstance(base_m, str) else int(base_m)
+                except (TypeError, ValueError):
+                    continue
+                try:
+                    size_i = int(size_m, 16) if isinstance(size_m, str) else int(size_m or 0)
+                except (TypeError, ValueError):
+                    size_i = 0
+                out.append({"base": base_i, "size": size_i,
+                            "name": str(m.get("name") or m.get("module") or hex(base_i))})
+        if out:
+            return out
+    res = lm.get("result") if isinstance(lm.get("result"), dict) else lm
+    texts: list[str] = []
+    if isinstance(res.get("content"), list):
+        for part in res["content"]:
+            if isinstance(part, dict) and part.get("text"):
+                texts.append(str(part["text"]))
+    elif isinstance(res.get("text"), str):
+        texts.append(res["text"])
+    for txt in texts:
+        for line in txt.splitlines():
+            line = line.strip()
+            if not line or line.startswith(("---", "===", "Base")):
+                continue
+            if "|" in line:
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) >= 3:
+                    m_base = re.search(r"0x([0-9a-fA-F]+)|^([0-9a-fA-F]{6,16})$", parts[0])
+                    m_size = re.search(r"0x([0-9a-fA-F]+)|^([0-9a-fA-F]{1,16})$", parts[1])
+                    if m_base and m_size:
+                        base_i = int(m_base.group(1) or m_base.group(2), 16)
+                        size_i = int(m_size.group(1) or m_size.group(2), 16)
+                        out.append({"base": base_i, "size": size_i, "name": parts[2]})
+                        continue
+            # Space-separated fallback: "0x00400000 0x00020000 sample.exe"
+            m_sp = re.match(r"^(?:0x)?([0-9a-fA-F]{6,16})\s+(?:0x)?([0-9a-fA-F]{1,16})\s+(\S+)", line)
+            if m_sp:
+                out.append({"base": int(m_sp.group(1), 16),
+                            "size": int(m_sp.group(2), 16),
+                            "name": m_sp.group(3)})
+    return out
+
+
+def _rip_module_owner(xc: X64DbgClient, rip: int | None) -> str | None:
+    if not rip:
+        return None
+    try:
+        for m in _parse_module_list_response(xc.list_modules()):
+            if m["base"] <= rip < m["base"] + max(m["size"], 0x1000):
+                return m["name"]
+    except Exception:
+        pass
+    return None
+
+
 def api_loop(sample: str, api: str, xc: X64DbgClient | None = None,
              max_hits: int = 5, max_wait_s: int = 60) -> dict:
     """BP on an API (e.g. WriteProcessMemory) -> run -> capture regs/stack on
@@ -96,20 +164,9 @@ def write_bp_trace(sample: str, xc: X64DbgClient | None = None,
     except Exception as e:
         evidence.append({"label": "run_error", "error": str(e)[:150]})
 
-    # memory source: RIP + module at the hit
+    # memory source: RIP + module at the hit (handles dict AND MCP text tables)
     rip = _rip(xc)
-    mod_owner = None
-    try:
-        lm = xc.list_modules() or {}
-        mods = lm.get("result") or lm.get("modules") or []
-        for m in mods if isinstance(mods, list) else []:
-            base_m = m.get("base") or m.get("module_base") or m.get("addr")
-            size = m.get("size") or m.get("module_size") or 0
-            if isinstance(base_m, int) and rip and base_m <= rip < base_m + size:
-                mod_owner = m.get("name") or m.get("module") or hex(base_m)
-                break
-    except Exception:
-        pass
+    mod_owner = _rip_module_owner(xc, rip)
     regs = _regs(xc)
     evidence.append({"label": "hit", "rip": hex(rip) if rip else None,
                      "module_owner": mod_owner,
@@ -353,13 +410,77 @@ def _pesieve_imp_dump(xc: X64DbgClient, stem: str, pid, copy_to: str,
             "module_file": pick.get("module_file")}
 
 
+def _local_pe_static_triage(path: Path) -> dict:
+    """Pure-Python host-side PE triage for pulled unpack dumps (zero guest contact)."""
+    out: dict = {"ok": False, "import_count": 0, "imports": [], "strong_signals": [],
+                 "max_section_entropy": 0.0, "strings_sample": [],
+                 "persistence_markers": [], "size_bytes": 0}
+    if not path or not path.is_file():
+        return out
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return out
+    out["size_bytes"] = len(raw)
+    if raw[:2] != b"MZ":
+        return out
+    try:
+        import pefile
+        pe = pefile.PE(data=raw, fast_load=True)
+        pe.parse_data_directories(
+            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+        imps: list[str] = []
+        for entry in (getattr(pe, "DIRECTORY_ENTRY_IMPORT", None) or []):
+            for imp in (getattr(entry, "imports", None) or []):
+                if getattr(imp, "name", None):
+                    imps.append(imp.name.decode("ascii", "ignore"))
+                elif getattr(imp, "ordinal", None) is not None:
+                    imps.append(f"ord_{int(imp.ordinal)}")
+        ent_max = max((round(float(s.get_entropy()), 2) for s in pe.sections), default=0.0)
+        pe.close()
+        out["ok"] = True
+        out["import_count"] = len(imps)
+        out["imports"] = imps[:120]
+        out["max_section_entropy"] = ent_max
+    except Exception as exc:
+        out["error"] = str(exc)[:160]
+    # High-signal WinAPI imports (matches static pe_import_signals semantics)
+    strong_apis = (
+        "CreateRemoteThread", "WriteProcessMemory", "VirtualAllocEx",
+        "NtUnmapViewOfSection", "QueueUserAPC", "SetThreadContext",
+        "URLDownloadToFile", "CreateService", "StartService",
+        "CryptEncrypt", "BCryptEncrypt", "RegSetValue",
+    )
+    low_imps = {i.lower() for i in out["imports"]}
+    out["strong_signals"] = [
+        api for api in strong_apis
+        if any(api.lower() in li for li in low_imps)
+    ]
+    # Bounded ASCII strings & persistence/indicator markers from unpacked bytes
+    ascii_strs = [m.decode("ascii", "ignore")
+                  for m in re.findall(rb"[\x20-\x7e]{6,120}", raw[:4 * 1024 * 1024])]
+    uniq_strs = list(dict.fromkeys(ascii_strs))
+    out["strings_sample"] = uniq_strs[:60]
+    persist_re = re.compile(
+        r"(?i)(?:\\winlogon\\notify|\\shellexecutehooks|\\currentversion\\run|"
+        r"\\currentcontrolset\\services\\|pendingfilerenameoperations|"
+        r"\\windows\\system32\\[^\s\"'<>]{3,40}\.(?:dll|exe|cpl))")
+    persist_hits = []
+    for s in uniq_strs:
+        if persist_re.search(s) and s not in persist_hits:
+            persist_hits.append(s[:120])
+            if len(persist_hits) >= 20:
+                break
+    out["persistence_markers"] = persist_hits
+    return out
+
+
 def host_compare_pulled_artifact(original_local, dump_local) -> dict:
     """Host-side (control-plane) comparison of the pulled unpack dump.
 
-    No guest Malcat/SSH call is made here: the dump and the original sample
-    are local files on the trusted analysis plane. Local Malcat MCP is used
-    only when it is reachable on THIS host (mockable in tests); otherwise the
-    result records an honest PE-structure comparison.
+    No guest Malcat/SSH call is made here: runs deterministic pure-Python
+    local PE triage on original vs pulled dump (preserving the dirty-guest
+    boundary 100%) plus optional local Malcat MCP if reachable on THIS host.
     """
     orig_p = Path(str(original_local)) if original_local else None
     dump_p = Path(str(dump_local)) if dump_local else None
@@ -371,6 +492,19 @@ def host_compare_pulled_artifact(original_local, dump_local) -> dict:
                   if orig_p is not None and orig_p.is_file() else {
                       "checked": False, "parses": None, "imports": None,
                       "machine": None, "where": "local", "error": "sample absent"})
+    orig_t = _local_pe_static_triage(orig_p) if orig_p else {"ok": False}
+    dump_t = _local_pe_static_triage(dump_p) if dump_p else {"ok": False}
+
+    orig_imp_set = set(orig_t.get("imports") or [])
+    new_imports = [i for i in (dump_t.get("imports") or []) if i not in orig_imp_set]
+    new_strong = [s for s in (dump_t.get("strong_signals") or [])
+                  if s not in set(orig_t.get("strong_signals") or [])]
+    orig_pm = set(orig_t.get("persistence_markers") or [])
+    new_pm = [m for m in (dump_t.get("persistence_markers") or []) if m not in orig_pm]
+    imp_delta = int(dump_t.get("import_count") or 0) - int(orig_t.get("import_count") or 0)
+    ent_delta = round(float(dump_t.get("max_section_entropy") or 0.0)
+                      - float(orig_t.get("max_section_entropy") or 0.0), 2)
+
     orig_v = new_v = "unknown"
     orig_an = new_an = 0
     host_malcat_called = False
@@ -400,23 +534,49 @@ def host_compare_pulled_artifact(original_local, dump_local) -> dict:
     except Exception as exc:
         malcat_error = f"{type(exc).__name__}: {str(exc)[:160]}"
 
+    # Deterministic host-side unpacked verdict upgrade when new high-signal
+    # capabilities or persistence markers emerge after unpacking.
+    if new_v == "unknown" and dump_t.get("ok"):
+        if (dump_t.get("strong_signals") and new_pm) or len(new_pm) >= 2:
+            new_v = "malicious"
+        elif new_strong or new_pm or (imp_delta >= 10 and ent_delta <= -0.5):
+            new_v = "suspicious"
+
     known = {"malicious", "benign", "suspicious"}
-    conclusive = (orig_v in known or new_v in known or new_an > orig_an)
+    has_pe_delta = bool(dump_t.get("ok") and (
+        imp_delta != 0 or new_imports or new_pm or abs(ent_delta) >= 0.2))
+    conclusive = (orig_v in known or new_v in known or new_an > orig_an or has_pe_delta)
     return {
         "performed_on": "control_plane_host",
         "guest_malcat_called": False,
         "host_malcat_called": host_malcat_called,
+        "host_pe_triage_ran": bool(dump_t.get("ok")),
         "malcat_error": malcat_error,
         "dump_parse": dump_parse,
         "original_parse": orig_parse,
         "original_verdict": orig_v,
         "unpacked_verdict": new_v,
         "verdicts_match": (orig_v == new_v) and (orig_v in known),
-        "vacuous_compare": (orig_v == "unknown" and new_v == "unknown"),
+        "vacuous_compare": (orig_v == "unknown" and new_v == "unknown" and not has_pe_delta),
         "comparison_inconclusive": not conclusive,
         "original_anomalies": orig_an,
         "unpacked_anomalies": new_an,
         "anomaly_delta": new_an - orig_an,
+        "import_count_original": int(orig_t.get("import_count") or 0),
+        "import_count_unpacked": int(dump_t.get("import_count") or 0),
+        "import_count_delta": imp_delta,
+        "entropy_delta": ent_delta,
+        "new_imports": new_imports[:40],
+        "new_high_signal_imports": new_strong[:20],
+        "recovered_persistence_markers": new_pm[:20],
+        "unpacked_triage": {
+            "size_bytes": dump_t.get("size_bytes", 0),
+            "import_count": dump_t.get("import_count", 0),
+            "max_section_entropy": dump_t.get("max_section_entropy", 0.0),
+            "strong_signals": dump_t.get("strong_signals") or [],
+            "persistence_markers": dump_t.get("persistence_markers") or [],
+            "strings_sample": (dump_t.get("strings_sample") or [])[:25],
+        },
     }
 
 

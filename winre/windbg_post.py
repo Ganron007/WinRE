@@ -133,7 +133,31 @@ def _dump_meta(path: Path) -> dict:
             "dump_sha256": _sha256_file(path)}
 
 
-def _highlights(analyze_text: str) -> dict:
+_LM_ROW_RE = re.compile(
+    r"^([0-9a-fA-F]{8,16}(?:`[0-9a-fA-F]{8})?)\s+"
+    r"([0-9a-fA-F]{8,16}(?:`[0-9a-fA-F]{8})?)\s+"
+    r"(\S+)",
+    re.MULTILINE,
+)
+
+_STD_OS_LM_MODULES = frozenset({
+    "ntdll", "kernel32", "kernelbase", "user32", "gdi32", "advapi32",
+    "ws2_32", "wsock32", "ole32", "oleaut32", "shell32", "shlwapi",
+    "crypt32", "rpcrt4", "ucrtbase", "msvcrt", "combase", "sechost",
+    "bcrypt", "wininet", "winhttp", "urlmon", "psapi", "version",
+    "wow64", "wow64cpu", "wow64win", "win32u", "imm32", "cfgmgr32",
+    "msvcp140", "vcruntime140", "vcruntime140_1", "nsi", "mswsock",
+})
+
+
+def _parse_lm_modules(lm_text: str) -> list[dict]:
+    mods: list[dict] = []
+    for m in _LM_ROW_RE.finditer(lm_text or ""):
+        mods.append({"start": m.group(1), "end": m.group(2), "name": m.group(3)})
+    return mods
+
+
+def _highlights(analyze_text: str, commands: dict[str, str] | None = None) -> dict:
     out: dict = {}
     for key, pat in (
             ("bugcheck_str", r"BUGCHECK_STR:\s*(\S+)"),
@@ -145,6 +169,27 @@ def _highlights(analyze_text: str) -> dict:
         m = re.search(pat, analyze_text or "")
         if m:
             out[key] = m.group(1)
+    # Populate structured highlights on live/non-crash minidumps too!
+    if isinstance(commands, dict):
+        lm_mods = _parse_lm_modules(commands.get("lm") or "")
+        if lm_mods:
+            out["loaded_module_count"] = len(lm_mods)
+            non_os = [m["name"] for m in lm_mods
+                      if m["name"].lower().split("_")[0] not in _STD_OS_LM_MODULES]
+            if non_os:
+                out["non_os_modules"] = non_os[:12]
+        k_txt = (commands.get("k") or "").splitlines()
+        frames = [ln.strip() for ln in k_txt
+                  if ln.strip() and not ln.strip().startswith(("#", "Child-", "quit:"))][:6]
+        if frames:
+            out["top_stack_frames"] = frames
+        vt = commands.get("vertarget") or ""
+        m_os = re.search(r"^(Windows [^\r\n]+)", vt, re.MULTILINE)
+        if m_os:
+            out["target_os"] = m_os.group(1).strip()[:120]
+        m_up = re.search(r"Process Uptime:\s*([^\r\n]+)", vt)
+        if m_up:
+            out["process_uptime"] = m_up.group(1).strip()[:60]
     return out
 
 
@@ -276,9 +321,22 @@ _NTDLL_COMMANDS = ("!chkimg -d -v ntdll", "lmvm ntdll")
 def _parse_chkimg_ntdll(chk_out: str, lmvm_out: str) -> dict:
     """Classify passive `!chkimg -d ntdll` + `lmvm ntdll` output honestly."""
     mod_info: dict = {}
+    # Anchored lm table row parser FIRST (fixes loose `start\s+([0-9a-fA-F`]+)`
+    # matching the letter "e" from "start end" header prose!).
+    lm_mods = _parse_lm_modules(lmvm_out or "")
+    for row in lm_mods:
+        if row["name"].lower().startswith("ntdll"):
+            mod_info["start"] = row["start"]
+            mod_info["end"] = row["end"]
+            break
+    if "start" not in mod_info:
+        m_se = re.search(
+            r"start\s+end\s+module\s+name\s*\r?\n\s*([0-9a-fA-F]{8,16}(?:`[0-9a-fA-F]{8})?)\s+([0-9a-fA-F]{8,16}(?:`[0-9a-fA-F]{8})?)",
+            lmvm_out or "", re.IGNORECASE)
+        if m_se:
+            mod_info["start"] = m_se.group(1)
+            mod_info["end"] = m_se.group(2)
     for key, pat in (
-            ("start", r"start\s+([0-9a-fA-F`]+)"),
-            ("end", r"end\s+([0-9a-fA-F`]+)"),
             ("image_size", r"ImageSize:\s*([0-9a-fA-F]+)"),
             ("timestamp", r"Timestamp:\s*([^\r\n]+)"),
             ("checksum", r"CheckSum:\s*([0-9a-fA-F]+)")):
@@ -402,7 +460,7 @@ def _analyze_with_local_cdb(target: Path, timeout: int) -> dict:
     cmds = _split_output(r["stdout"])
     return {"ok": True, "dump": str(target), "analyzer": "local cdb",
             "cdb": str(exe), "commands": cmds,
-            "highlights": _highlights(cmds.get("!analyze -v", "")),
+            "highlights": _highlights(cmds.get("!analyze -v", ""), cmds),
             "note": ("Passive WinDbg dump analysis, run on the ANALYSIS HOST "
                      "against the pulled dump. Nothing executed on the VM after "
                      "the sample ran. Full memory-image workflows are DFIR-Nexus "
@@ -427,23 +485,32 @@ def analyze_dump(dyn_dir: Path, dump: str | None = None,
             "available_dumps": available})
 
     base = _dump_meta(target)
+    import os
+    max_dumps = max(1, int(os.environ.get("WINRE_WINDBG_MAX_DUMPS", "2")))
+    # Deduplicate distinct dumps by SHA-256 and prioritize richest (late/crash)
+    distinct_available: list[dict] = []
+    seen_shas: set[str] = set()
+    for row in available:
+        rsha = str(row.get("dump_sha256") or "")
+        if rsha and rsha in seen_shas:
+            continue
+        if rsha:
+            seen_shas.add(rsha)
+        distinct_available.append(row)
+    selected_rows = distinct_available[:max_dumps] if not dump else [base]
+    selected_names = {r["dump"] for r in selected_rows}
     meta_tail = {"dump": base["dump"],
                  "dump_size": base["dump_size"],
                  "dump_class": base["dump_class"],
                  "dump_sha256": base["dump_sha256"],
                  "available_dumps": available,
                  "per_dump": [{
-                     "dump": base["dump"],
-                     "size": base["dump_size"],
-                     "sha256": base["dump_sha256"],
-                     "selected": True,
-                     "status": "selected",
-                 }] + [{
-                     "dump": row["dump"], "size": row["dump_size"],
-                     "sha256": row["dump_sha256"], "selected": False,
-                     "status": "not_analyzed_budget",
-                 } for row in available
-                     if row.get("dump") != base["dump"]]}
+                     "dump": row["dump"],
+                     "size": row["dump_size"],
+                     "sha256": row["dump_sha256"],
+                     "selected": row["dump"] in selected_names,
+                     "status": "selected" if row["dump"] in selected_names else "not_analyzed_budget",
+                 } for row in available]}
 
     # --- preferred: a local debugger on the analysis host -------------------
     local = _analyze_with_local_cdb(target, timeout)

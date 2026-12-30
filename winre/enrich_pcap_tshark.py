@@ -55,15 +55,49 @@ def run_fields(pcap: Path, display_filter: str,
                      ((cp.stderr or cp.stdout or "tshark failed")[-500:])}
 
 
+_OS_PCAP_EXACT = frozenset({
+    "ctldl.windowsupdate.com",
+    "mobile.events.data.microsoft.com",
+    "msedge.api.cdp.microsoft.com",
+    "dns.msftncsi.com",
+    "www.msftconnecttest.com",
+    "wpad",
+    "isatap",
+    "localhost",
+})
+_OS_PCAP_SUFFIXES = (
+    ".in-addr.arpa",
+    ".ip6.arpa",
+    ".local",
+    ".lan",
+    ".events.data.microsoft.com",
+    ".api.cdp.microsoft.com",
+    ".windowsupdate.com",
+)
+
+
+def _is_os_noise_host(value: str) -> bool:
+    host = str(value or "").strip().split("\t", 1)[0].lower().rstrip(".")
+    if not host:
+        return True
+    if host in _OS_PCAP_EXACT or host.endswith(_OS_PCAP_SUFFIXES):
+        return True
+    return False
+
+
 def enrich_one(pcap: Path) -> dict[str, Any]:
     queries = {
         "dns": run_fields(pcap, "dns.qry.name", ["dns.qry.name"]),
         "http": run_fields(pcap, "http.request", ["http.host", "http.request.method", "http.request.uri"]),
         "tls_sni": run_fields(pcap, "tls.handshake.type == 1", ["tls.handshake.extensions_server_name"]),
     }
-    dns = sorted(set(queries["dns"]["values"]))
-    http = queries["http"]["values"]
-    sni = sorted(set(queries["tls_sni"]["values"]))
+    raw_dns = sorted(set(queries["dns"]["values"]))
+    raw_http = list(queries["http"]["values"])
+    raw_sni = sorted(set(queries["tls_sni"]["values"]))
+    dns = [h for h in raw_dns if not _is_os_noise_host(h)]
+    http = [h for h in raw_http if not _is_os_noise_host(h)]
+    sni = [h for h in raw_sni if not _is_os_noise_host(h)]
+    filtered_noise = (len(raw_dns) - len(dns)) + (len(raw_http) - len(http)) + (len(raw_sni) - len(sni))
     return {
         "pcap": pcap.name,
         "ok": all(result["ok"] for result in queries.values()),
@@ -71,7 +105,9 @@ def enrich_one(pcap: Path) -> dict[str, Any]:
         "dns_queries": dns[:200],
         "http_requests": http[:200],
         "tls_sni": sni[:200],
-        "counts": {"dns": len(dns), "http": len(http), "sni": len(sni)},
+        "filtered_os_noise_count": filtered_noise,
+        "counts": {"dns": len(dns), "http": len(http), "sni": len(sni),
+                   "filtered_os_noise": filtered_noise},
     }
 
 

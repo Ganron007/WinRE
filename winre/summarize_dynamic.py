@@ -244,6 +244,8 @@ def summarize_frida(trace: Path) -> dict:
         "malformed_lines": malformed_lines,
         "top_apis": apis.most_common(25),
         "decoded_paths": unique_paths[:80],
+        "decoded_strings": unique_paths[:80],
+        "decoded_strings_count": len(unique_paths[:80]),
         "sockaddrs": sorted(set(sockaddrs))[:40],
         "network_endpoints": endpoints,
         "network_endpoint_count": endpoint_count,

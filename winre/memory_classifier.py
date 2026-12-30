@@ -181,6 +181,61 @@ def _norm_va(value: Any) -> str:
     return s.lstrip("0") or "0"
 
 
+def _triage_shellcode_record(rec: dict, base_root: Path | None = None) -> None:
+    """Deterministically score raw `.shc` / shellcode blobs into `high_signal`
+    vs `low_signal_rwx` (entropy, MZ/PE markers, URL/path/API strings, size)."""
+    reasons: list[str] = []
+    score = 0
+    raw_path = rec.get("abs_path") or rec.get("path")
+    blob = b""
+    if raw_path:
+        try:
+            p = Path(str(raw_path))
+            if not p.is_file() and base_root is not None:
+                p = base_root / str(raw_path).replace("\\", "/")
+            if p.is_file():
+                blob = p.read_bytes()[:512 * 1024]
+        except OSError:
+            blob = b""
+    if not blob:
+        rec["tier"] = "low_signal_rwx"
+        rec["triage_score"] = 0
+        rec["triage_reasons"] = ["unreadable_or_missing"]
+        return
+    # Shannon entropy
+    import math
+    counts: dict[int, int] = {}
+    for b in blob:
+        counts[b] = counts.get(b, 0) + 1
+    n = len(blob)
+    ent = -sum((c / n) * math.log2(c / n) for c in counts.values()) if n else 0.0
+    rec["entropy"] = round(ent, 2)
+    if b"MZ" in blob[:64] and b"PE\x00\x00" in blob[:2048]:
+        score += 5
+        reasons.append("embedded_pe_header")
+    low_b = blob.lower()
+    if any(tok in low_b for tok in (b"http://", b"https://", b"ws2_32", b"wininet", b"winhttp")):
+        score += 3
+        reasons.append("network_string")
+    if any(tok in low_b for tok in (b"createservice", b"virtualalloc", b"writeprocessmemory",
+                                    b"createremotethread", b"loadlibrary", b"getprocaddress")):
+        score += 2
+        reasons.append("loader_api_string")
+    if any(tok in low_b for tok in (b"\\windows\\system32\\", b"\\currentversion\\run",
+                                    b"\\services\\", b"cmd.exe", b"powershell")):
+        score += 3
+        reasons.append("persistence_or_exec_string")
+    if 0.0 < ent < 6.8 and n >= 4096:
+        score += 1
+        reasons.append("code_like_entropy")
+    if ent >= 7.2:
+        score += 2
+        reasons.append("high_entropy_packed")
+    rec["triage_score"] = score
+    rec["triage_reasons"] = reasons
+    rec["tier"] = "high_signal" if score >= 3 else "low_signal_rwx"
+
+
 def _effective_implanted_pe_for_pid(
     raw_implanted: int,
     pe_vas: set[str],
@@ -673,15 +728,8 @@ def _extract_unpack_candidates(
                         }))
 
     _walk_deep(deep, root)
-    # Sibling dbg mode pack (logs/<sha>/dbg) when correlating a mode section.
-    if root.name in ("dynamic", "static", "agentic") and root.parent.is_dir():
-        dbg_root = root.parent / "dbg"
-        dbg_deep = _read_json(dbg_root / "deep" / "deep.json")
-        if dbg_deep:
-            _walk_deep(dbg_deep, dbg_root)
-
-    # Resolve anchor paths (absolute, root-relative, dynamic-relative, or
-    # basename under deep/x64dbg / sibling dbg).
+    # Strictly isolate artifact discovery to THIS mode root (never traverse
+    # sibling ../dbg/, ../static/, ../agentic/, or ../previous_runs/!).
     search_dirs = [
         root / "deep" / "x64dbg",
         root / "dbg",
@@ -689,11 +737,6 @@ def _extract_unpack_candidates(
         dyn_dir,
         root,
     ]
-    if root.name in ("dynamic", "static", "agentic") and root.parent.is_dir():
-        sibling = root.parent / "dbg"
-        search_dirs.extend([
-            sibling / "deep" / "x64dbg", sibling / "deep", sibling / "dynamic",
-        ])
     for cand_path, meta_extra in anchor_paths:
         resolved = None
         if cand_path.is_absolute() and cand_path.is_file():
@@ -723,13 +766,10 @@ def _extract_unpack_candidates(
             meta["explicit_pe_claim"] = True
         _add_candidate(candidates, resolved, meta)
 
-    # Walk x64dbg artifact directories directly.
+    # Walk x64dbg artifact directories strictly within THIS mode root.
     dirs_to_walk = [(root / "deep" / "x64dbg", "x64dbg_unpack"),
-                    (root / "dbg", "x64dbg_unpack")]
-    if root.name in ("dynamic", "static", "agentic") and root.parent.is_dir():
-        dirs_to_walk.append((root.parent / "dbg" / "deep" / "x64dbg",
-                             "x64dbg_unpack"))
-    dirs_to_walk.append((dyn_dir / "x64dbg", "x64dbg_oep"))
+                    (root / "dbg", "x64dbg_unpack"),
+                    (dyn_dir / "x64dbg", "x64dbg_oep")]
     for ddir, default_tool in dirs_to_walk:
         if not ddir.is_dir():
             continue
@@ -1056,6 +1096,10 @@ def discover_artifacts(
     shellcode_blobs = [r for r in records
                        if r.get("artifact_class") == SHELLCODE_BLOB
                        and not r.get("excluded_reason")]
+    # Deterministic triage scoring for shellcode_blobs so analysts immediately
+    # separate high-signal heap payloads from Frida/JIT RWX pages.
+    for rec in shellcode_blobs:
+        _triage_shellcode_record(rec, base_root=root_p)
     memory_minidumps = [r for r in records
                         if r.get("artifact_class") == MEMORY_MINIDUMP
                         and not r.get("excluded_reason")]
