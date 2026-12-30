@@ -519,6 +519,20 @@ def main() -> None:
     if not api_list:
         print("FATAL: --apis is empty", file=sys.stderr)
         sys.exit(1)
+    # WOW64 safety: low-level ntdll Nt* trampoline patching can destabilize
+    # 32-bit UPX/self-modifying stubs (e.g. crash at 4.6s with WER dump).
+    # Kernel32/Advapi32 hooks (VirtualAlloc, CreateProcessW/A, CreateFileW/A,
+    # CreateServiceW/A, RegCreateKeyExW) cover 32-bit behavior cleanly.
+    _target_info = _pe_info(args.target)
+    if _target_info.get("bits") == 32:
+        _wow64_skip = {"ntallocatevirtualmemory", "ntcreateuserprocess"}
+        _filtered_apis = [a for a in api_list if a.lower() not in _wow64_skip]
+        if _filtered_apis:
+            _skipped = [a for a in api_list if a.lower() in _wow64_skip]
+            if _skipped:
+                print(f"wow64: skipping unstable 32-bit ntdll hooks {','.join(_skipped)}",
+                      file=sys.stderr)
+            api_list = _filtered_apis
 
     # Allocate a deterministic per-process slice so the sum across the root
     # plus every allowed child cannot exceed the advertised trace call cap.

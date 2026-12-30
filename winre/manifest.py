@@ -119,6 +119,7 @@ _DIR_MAP: dict[str, tuple[str, str, str]] = {
     "memory/pe_sieve_report.json": ("pe_sieve", IN_GUEST, "raw_observation"),
     "memory/pe_sieve.stdout.txt": ("pe_sieve", IN_GUEST, "collector_log"),
     "memory/pe_sieve.stderr.txt": ("pe_sieve", IN_GUEST, "collector_log"),
+    "memory/hollows_hunter_report.json": ("hollows_hunter", IN_GUEST, "raw_observation"),
     "memory/hollows_hunter/": ("hollows_hunter", IN_GUEST, "raw_observation"),
     "memory/":       ("memory", IN_GUEST, "raw_observation"),
     "network_raw/":  ("network", IN_GUEST, "raw_observation"),
@@ -143,7 +144,7 @@ _EXPECTED: dict[str, tuple[str, ...]] = {
     "malcat":           ("malcat-triage.json",),
     "job":              ("META.job.json",),
     "pe_sieve":         ("memory/pe_sieve_report.json",),
-    "hollows_hunter":   ("memory/hollows_hunter/",),
+    "hollows_hunter":   ("memory/hollows_hunter_report.json", "memory/hollows_hunter/"),
     "external_capture": ("off_box/network_raw/",),
     "x64dbg":           ("x64dbg/",),
     "quick_analysis":   ("quick/quick.json",),
@@ -708,6 +709,16 @@ def _terminal(source: str, stage_dir: Path, meta: dict, job: dict,
             return {"status": "not_requested", "reason": "hollows_hunter not requested"}
         if job.get("hollows_hunter_report_valid"):
             return {"status": "completed", "reason": "hollows_hunter report validated"}
+        # Also validate BOM-prefixed or banner-prefixed hollows_hunter_report.json directly.
+        hh_rep = stage_dir / "memory" / "hollows_hunter_report.json"
+        if hh_rep.is_file():
+            try:
+                hh_obj = json.loads(hh_rep.read_text(encoding="utf-8-sig", errors="replace"))
+                if isinstance(hh_obj, dict) and int(hh_obj.get("failed_count") or 0) == 0:
+                    return {"status": "completed",
+                            "reason": "hollows_hunter_report.json validated"}
+            except Exception:
+                pass
         # Legacy packs where HollowsHunter's 4-line text banner broke stdout
         # JSON parsing still hold valid per-process scan_report.json files
         # (and valid JSON after stripping the banner in .invalid.txt).

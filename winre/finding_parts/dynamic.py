@@ -937,6 +937,7 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
     level, conf = UNKNOWN, "low"
     _deep_verdict = None
     _deep_conf = "medium"
+    _deep_conf_explicit = False
     _has_post_cert_pe = False
     _vt_clean = False
     try:
@@ -949,6 +950,7 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
             _dc = str((_dd or {}).get("confidence") or "").strip().lower()
             if _dc in ("high", "medium", "low"):
                 _deep_conf = _dc
+                _deep_conf_explicit = True
     except Exception:
         pass
     try:
@@ -1001,6 +1003,7 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
     except Exception:
         pass
 
+    _fr_calls_observed = int((fs or {}).get("calls") or 0) if isinstance(fs, dict) else 0
     if _has_post_cert_pe:
         basis.append("post-cert-overlay-pe")
     if not ran or transfer_incomplete:
@@ -1025,11 +1028,14 @@ def dynamic_findings(dyn_dir: Path, *, sha: str = "",
         level, conf = SUSPICIOUS, "medium"
     elif (not _floor_rules and not drops and not frida_reg_persistence
           and not net["c2"] and implanted_pe_total == 0
-          and ((_deep_verdict == BENIGN and (_vt_clean or _deep_conf == "high"))
+          and ((_deep_verdict == BENIGN and (
+                    _vt_clean or _deep_conf == "high"
+                    or (_deep_conf_explicit and _deep_conf == "medium" and _fr_calls_observed > 0)))
                or (_is_trusted_signed and _deep_verdict != MALICIOUS))):
         # Clean detonation with zero malicious behavior + benign deep verdict
-        # OR trusted vendor-signed binary with zero malicious indicators emits
-        # benign cleanly rather than getting stuck at unknown/low.
+        # (even when zero-target hollows_hunter or non-Windows cdb_unavailable
+        # notes appear) OR trusted vendor-signed binary with zero malicious
+        # indicators emits benign cleanly rather than getting stuck at unknown/low.
         level, conf = BENIGN, (_deep_conf if _deep_verdict == BENIGN else "medium")
         basis.append("clean-dynamic:no-malicious-behavior")
     else:

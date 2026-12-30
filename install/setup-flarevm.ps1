@@ -744,7 +744,10 @@ if ($yrBin -and (Test-Path "C:\Tools\yara-rules") -and -not $CheckMode) {
         if ($rf.Name -eq "APT_CrashOverride.yar") {
             $txt = Get-Content $rf.FullName -Raw -EA SilentlyContinue
             if ($txt -and $txt -match 'pe\.exports\("Crash"\)\s*&') {
-                $fixed = $txt -replace 'pe\.exports\("Crash"\)\s*&', '(pe.exports("Crash") != 0) &'
+                $fixed = $txt -replace 'pe\.exports\("Crash"\)\s*&', '(pe.exports("Crash") != 0) and'
+                Set-Content -Path $rf.FullName -Value $fixed -NoNewline
+            } elseif ($txt -and $txt -match '\(pe\.exports\("Crash"\)\s*!=\s*0\)\s*&') {
+                $fixed = $txt -replace '\(pe\.exports\("Crash"\)\s*!=\s*0\)\s*&', '(pe.exports("Crash") != 0) and'
                 Set-Content -Path $rf.FullName -Value $fixed -NoNewline
             }
         }
@@ -1116,7 +1119,10 @@ if ($yrBin -and (Test-Path "C:\Tools\yara-rules") -and -not $CheckMode) {
         if ($rf.Name -eq "APT_CrashOverride.yar") {
             $txt = Get-Content $rf.FullName -Raw -EA SilentlyContinue
             if ($txt -and $txt -match 'pe\.exports\("Crash"\)\s*&') {
-                $fixed = $txt -replace 'pe\.exports\("Crash"\)\s*&', '(pe.exports("Crash") != 0) &'
+                $fixed = $txt -replace 'pe\.exports\("Crash"\)\s*&', '(pe.exports("Crash") != 0) and'
+                Set-Content -Path $rf.FullName -Value $fixed -NoNewline
+            } elseif ($txt -and $txt -match '\(pe\.exports\("Crash"\)\s*!=\s*0\)\s*&') {
+                $fixed = $txt -replace '\(pe\.exports\("Crash"\)\s*!=\s*0\)\s*&', '(pe.exports("Crash") != 0) and'
                 Set-Content -Path $rf.FullName -Value $fixed -NoNewline
             }
         }

@@ -721,7 +721,7 @@ while ((Get-Date) -lt `$deadline) {
               $hhJson = $hhRaw.Substring($hhStart, $hhEnd - $hhStart + 1)
               try {
                 $null = $hhJson | ConvertFrom-Json
-                Set-Content -Path $hhReport -Value $hhJson -Encoding UTF8 -NoNewline
+                [System.IO.File]::WriteAllText($hhReport, $hhJson, [System.Text.UTF8Encoding]::new($false))
                 $hollowsReportValid = $true
               } catch {
                 Copy-Item $hhLog (Join-Path $memDir "hollows_hunter_report.invalid.txt") -Force -ErrorAction SilentlyContinue

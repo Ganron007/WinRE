@@ -201,6 +201,7 @@ _RAW_FILE_PATTERNS = [
     r"ProgramData\\USOPrivate\\UpdateStore\\store.*",
     r"ProgramData\\VMware\\VMware Tools\\",
     r"ProgramData\\Microsoft\\Windows\\WER\\ReportQueue",
+    r"ProgramData\\Microsoft\\Windows\\WER\\Temp",
     r"ProgramData\\Microsoft\\Windows\\WER$",
     r"%LocalAppData%\\Temp\\tmp[a-z0-9_]+",
     r"tools(?:-global)?\.conf$",

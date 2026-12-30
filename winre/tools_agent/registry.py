@@ -517,26 +517,41 @@ class ToolRegistry:
                                    self.remote_sample, sql, timeout=600)
 
     def ida_decompile(self, function_selector: str = "", max_rows: int = 200) -> dict:
-        """Query IDA Pro 9.3 Hex-Rays `pseudocode` table via idasql."""
+        """Query IDA Pro 9.3 Hex-Rays `pseudocode` table via idasql.
+
+        Live idasql schema uses funcs(addr, name, ...) and
+        pseudocode(func_addr, line_num, line, addr, comment, comment_placement).
+        """
         import re as _re
         sel = str(function_selector or "").strip()
         lim = int(max(1, min(int(max_rows or 200), 500)))
         if not sel:
-            sql = f"SELECT func_name, ea, line_num, code FROM pseudocode LIMIT {lim}"
+            sql = (
+                "SELECT f.name, f.addr, p.line_num, p.line "
+                "FROM pseudocode p JOIN funcs f ON f.addr = p.func_addr "
+                f"ORDER BY p.func_addr, p.line_num LIMIT {lim}"
+            )
         elif _re.fullmatch(r"(?i)(?:0x)?[0-9a-f]+", sel):
             addr_val = int(sel, 16)
-            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
-                   f"WHERE ea = {addr_val} ORDER BY line_num LIMIT {lim}")
+            sql = (
+                "SELECT f.name, f.addr, p.line_num, p.line "
+                "FROM pseudocode p JOIN funcs f ON f.addr = p.func_addr "
+                f"WHERE p.func_addr = {addr_val} ORDER BY p.line_num LIMIT {lim}"
+            )
         else:
             esc = sel.replace("'", "''")
-            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
-                   f"WHERE func_name = '{esc}' ORDER BY line_num LIMIT {lim}")
+            sql = (
+                "SELECT f.name, f.addr, p.line_num, p.line "
+                "FROM pseudocode p JOIN funcs f ON f.addr = p.func_addr "
+                f"WHERE f.name = '{esc}' ORDER BY p.line_num LIMIT {lim}"
+            )
         res = self.ida_query(sql)
         if not isinstance(res, dict) or not res.get("ok"):
             return res
         rows = res.get("rows") or []
         lines = [
-            str(r.get("code") if isinstance(r, dict) else (r[-1] if r else ""))
+            str((r.get("line") if r.get("line") is not None else r.get("code"))
+                if isinstance(r, dict) else (r[-1] if r else ""))
             for r in rows
         ]
         return {

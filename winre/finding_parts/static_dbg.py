@@ -586,14 +586,30 @@ def dbg_findings(mode_root: Path, *, sha: str = "",
                 "OEP or dump result was recorded")
         else:
             limitations.append("no unpacked OEP or dump result was recorded")
-    # A debugger route, a packer hint, an unpacked image, or proof that the
-    # target executed describes analysis coverage. None of those facts alone
-    # establishes malicious intent. The deep-stage assessment and other
-    # behavior-specific findings remain separate inputs to the composite.
-    limitations.append(
-        "debugger and process observations describe execution coverage; "
-        "they do not independently establish malicious intent")
+    # Propagate host-side unpack comparison verdict & high-signal imports when
+    # the pulled unpacked PE dump was triaged cleanly on the control-plane host.
     level, conf = UNKNOWN, "low"
+    ua = deep.get("unpack_artifact") if isinstance(deep.get("unpack_artifact"), dict) else {}
+    cmp = ua.get("comparison") if isinstance(ua.get("comparison"), dict) else {}
+    findings["unpack_comparison"] = cmp or None
+    if cmp and cmp.get("vacuous_compare") is False:
+        uv = str(cmp.get("unpacked_verdict") or "").strip().lower()
+        hs_imps = [str(x) for x in (cmp.get("new_high_signal_imports") or []) if x]
+        if uv in (MALICIOUS, SUSPICIOUS):
+            level = uv
+            conf = "medium" if uv == SUSPICIOUS else "high"
+            basis.append(f"unpack-compare:{uv}")
+        if cmp.get("import_count_delta"):
+            basis.append(f"unpack-compare:import-delta:+{cmp.get('import_count_delta')}")
+        for hi in hs_imps[:6]:
+            basis.append(f"unpack-compare:import:{hi}")
+    if level == UNKNOWN:
+        # A debugger route, a packer hint, an unpacked image, or proof that the
+        # target executed describes analysis coverage. None of those facts alone
+        # establishes malicious intent.
+        limitations.append(
+            "debugger and process observations describe execution coverage; "
+            "they do not independently establish malicious intent")
 
     # packed_signal is a route hint, and the section it names is evidence
     ps = agent.get("packed_signal") or {}

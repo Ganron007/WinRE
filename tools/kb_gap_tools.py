@@ -984,6 +984,30 @@ def sink_sites(sample: str, timeout: int = 300) -> dict:
                         "api": cur_api,
                     })
     top_count = min(len(funcs), 40)
+    # Also resolve high-signal PE IAT imports directly via pefile so Borland/MSVC
+    # PEs where r2 `aa` only discovers a handful of functions never drop real
+    # sink APIs like CreateServiceW / StartServiceW / RegSetValueExW.
+    try:
+        import pefile
+        _pe_imp = pefile.PE(sample, fast_load=True)
+        _pe_imp.parse_data_directories(
+            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+        for _entry in (getattr(_pe_imp, "DIRECTORY_ENTRY_IMPORT", None) or []):
+            _dll = _entry.dll.decode("ascii", "replace")
+            for _imp in (_entry.imports or []):
+                if not _imp.name:
+                    continue
+                _nm = _imp.name.decode("ascii", "replace")
+                _m = sink_rx.search(_nm)
+                if _m:
+                    sites.append({
+                        "function": f"IAT:{_dll}!{_nm}",
+                        "address": hex(int(_imp.address or 0)),
+                        "api": _m.group(1),
+                    })
+        _pe_imp.close()
+    except Exception:
+        pass
     # dedupe + cap
     seen: set = set()
     uniq = []
@@ -1001,7 +1025,7 @@ def sink_sites(sample: str, timeout: int = 300) -> dict:
         "functions_scanned": top_count,
         "sites": uniq,
         "sink_api_hits": sorted({s["api"] for s in uniq}),
-        "hint": ("Dangerous-API call sites with provenance (caller function). "
+        "hint": ("Dangerous-API call sites with provenance (caller function / IAT). "
                  "Feed to report section 'sinks'." if uniq else
                  "No sink calls found in scanned functions."),
     }
@@ -1074,9 +1098,12 @@ def decrypt_gate(sample: str, timeout: int = 300,
             from flare_static_tools import diec as _diec
             d = _diec(sample, timeout=min(timeout, 120))
         labels = " ".join(str(x).lower() for x in (d.get("detects") or []))
+        sec_names = " ".join(s["name"].lower() for s in secs)
         if any(k in labels for k in ("vmprotect", "themida", "vmp", "virtualiz")):
             taxonomy = "virtualization"
-        elif any(k in labels for k in ("packer", "packed", "aspack", "upx",
+        elif "upx" in labels or "upx0" in sec_names or "upx1" in sec_names:
+            taxonomy = "upx"
+        elif any(k in labels for k in ("packer", "packed", "aspack",
                                        "mpress", "molebox", "enigma")):
             taxonomy = "compression"
         elif any(k in labels for k in ("encrypt", "cryptor", "crypter",

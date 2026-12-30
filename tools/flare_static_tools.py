@@ -1698,25 +1698,48 @@ def xor_string_search(sample: str, max_results: int = 30,
             return False
         if any(c in _rare_punct_chars for c in s_stripped):
             return False
+        # Require strictly letters/spaces/underscore/hyphen (no digits/dots mixed
+        # into random shifted binary tables on clean ELF/PE binaries).
+        if not re.fullmatch(r"[A-Za-z _-]+", s_stripped):
+            return False
         letters_or_spaces = sum(1 for c in s_stripped if c.isalpha() or c == " ")
-        if letters_or_spaces / len(s_stripped) < 0.85:
+        if letters_or_spaces / len(s_stripped) < 0.90:
             return False
         alpha_chars = [c for c in s_stripped if c.isalpha()]
-        if len(alpha_chars) < 12:
+        if len(alpha_chars) < 14:
             return False
         # Require at least one space OR clear CamelCase/underscore token separation
         if " " not in s_stripped and "_" not in s_stripped and not re.search(r"[a-z][A-Z]", s_stripped):
             return False
+        words = re.findall(r"[A-Za-z]+", s_stripped)
+        if len(words) < 2 and not re.search(r"[a-z][A-Z]", s_stripped):
+            return False
+        # Reject single-char word soup (e.g. 'a b c D e F g')
+        if not any(len(w) >= 5 for w in words):
+            return False
+        if words and (sum(1 for w in words if len(w) <= 2) / len(words)) > 0.45:
+            return False
+        # Require common English bigram presence in decoded prose
         vowel_ratio = sum(1 for c in alpha_chars if c in _vowels) / len(alpha_chars)
-        if not (0.25 <= vowel_ratio <= 0.55):
+        if not (0.28 <= vowel_ratio <= 0.52):
             return False
         alpha_low = "".join(c.lower() for c in alpha_chars)
         if re.search(r"[bcdfghjklmnpqrstvwxyz]{4,}", alpha_low):
             return False
+        if re.search(r"[aeiou]{4,}", alpha_low):
+            return False
+        _common_bigrams = (
+            "th", "he", "in", "er", "an", "re", "on", "at", "en", "nd",
+            "ti", "es", "or", "te", "of", "ed", "is", "it", "al", "ar",
+            "st", "to", "nt", "ng", "se", "ha", "as", "ou", "io", "le",
+        )
+        bigrams = [alpha_low[i:i + 2] for i in range(max(0, len(alpha_low) - 1))]
+        if bigrams and (sum(1 for bg in bigrams if bg in _common_bigrams) / len(bigrams)) < 0.25:
+            return False
         if len(re.findall(r"q(?!u)", alpha_low)) >= 1:
             return False
         grams = [alpha_low[i:i + 3] for i in range(max(0, len(alpha_low) - 2))]
-        if grams and (len(set(grams)) / len(grams)) < 0.75:
+        if grams and (len(set(grams)) / len(grams)) < 0.80:
             return False
         return _has_consistent_word(s_stripped)
 
@@ -1844,10 +1867,14 @@ def olevba_analyze(sample: str, timeout: int = 120) -> dict:
         if any(k in low for k in kw_set) and not s.startswith("+"):
             if len(macros) < 80:
                 macros.append(s[:220])
-    # Extract URLs from raw olevba output as well
+    # Extract URLs from raw olevba output (excluding oletools' own banner URL)
+    _ole_banner_urls = ("decalage.info/python/oletools", "github.com/decalage2/oletools")
     for u in re.findall(r"https?://[^\s\"'<>|]{6,200}", combined, re.I):
+        if any(bu in u.lower() for bu in _ole_banner_urls):
+            continue
         if u not in iocs_found:
             iocs_found.append(u[:200])
+    iocs_found = [u for u in iocs_found if not any(bu in u.lower() for bu in _ole_banner_urls)]
     is_suspicious = bool(
         has_filepass or has_xlm_macro or hidden_sheets
         or summary_flags or macros or (rc != 0)
@@ -1868,6 +1895,20 @@ def olevba_analyze(sample: str, timeout: int = 120) -> dict:
     }
 
 
+_PDF_SCHEMA_HOSTS = (
+    "www.w3.org", "w3.org", "purl.org", "ns.adobe.com", "schema.org",
+    "schemas.openxmlformats.org", "schemas.microsoft.com",
+)
+
+
+def _is_pdf_schema_url(url: str) -> bool:
+    low = str(url or "").lower()
+    if "://" not in low:
+        return False
+    host = low.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+    return any(host == sh or host.endswith("." + sh) for sh in _PDF_SCHEMA_HOSTS)
+
+
 def _scan_pdf_structure(raw: bytes) -> tuple[dict[str, int], list[str], list[str]]:
     """Pure-Python PDF structural counter + URI/JS extractor (pdfid equivalent)."""
     element_tokens = (
@@ -1886,8 +1927,11 @@ def _scan_pdf_structure(raw: bytes) -> tuple[dict[str, int], list[str], list[str
     for tok in element_tokens[5:]:
         elements[tok] = len(re.findall(re.escape(tok.encode("ascii")) + rb"(?![A-Za-z0-9])", raw))
     urls = [
-        u.decode("ascii", "ignore").rstrip(".,;)>\x00]")
-        for u in dict.fromkeys(re.findall(rb"https?://[^\s\"'<>()\[\]]{6,240}", raw, re.I))
+        u for u in (
+            m.decode("ascii", "ignore").rstrip(".,;)>\x00]")
+            for m in dict.fromkeys(re.findall(rb"https?://[^\s\"'<>()\[\]]{6,240}", raw, re.I))
+        )
+        if not _is_pdf_schema_url(u)
     ][:40]
     js_markers: list[str] = []
     for m in re.finditer(rb"/(?:JS|JavaScript)\s*(\([^)]{1,200}\)|<[^>]{1,200}>)", raw):
@@ -1960,7 +2004,7 @@ def peepdf_analyze(sample: str, timeout: int = 120) -> dict:
                             uri = ao.get("/URI")
                             if uri:
                                 us = str(uri).strip()
-                                if us and us not in urls:
+                                if us and not _is_pdf_schema_url(us) and us not in urls:
                                     urls.append(us[:240])
                             if ao.get("/JS") and str(ao.get("/JS"))[:200] not in js_markers:
                                 js_markers.append(str(ao.get("/JS"))[:200])
@@ -2045,10 +2089,10 @@ def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
         r0 = runs[0]
         entry_point = entry_point or r0.get("start_address") or r0.get("start_addr")
     for r in runs:
-        apis = r.get("apis") or []
+        apis = r.get("apis") or r.get("api_calls") or []
         total_api_count += int(r.get("api_call_count") or len(apis) or 0)
         for a in apis:
-            if len(api_calls) < 80:
+            if len(api_calls) < 100:
                 api_calls.append(_norm_api(a))
         for ek in ("network", "file_access", "registry", "registry_access",
                    "network_events", "process_events", "injection"):
@@ -2065,10 +2109,20 @@ def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
                 errors_out.append(er)
         _flatten_strings(r.get("strings"), strings_out, 40)
 
+    # Speakeasy 3.x also places API traces on `processes[].apis[]` / `processes[].api_calls[]`
+    for pr in procs:
+        p_apis = pr.get("apis") or pr.get("api_calls") or []
+        if not runs:
+            total_api_count += int(pr.get("api_call_count") or len(p_apis) or 0)
+        for a in p_apis:
+            if len(api_calls) < 100:
+                api_calls.append(_norm_api(a))
+        _flatten_strings(pr.get("strings"), strings_out, 40)
+
     # Top-level legacy / supplemental fields
-    for item in (report.get("api_calls") or []):
+    for item in (report.get("api_calls") or report.get("apis") or []):
         total_api_count += 1
-        if len(api_calls) < 80:
+        if len(api_calls) < 100:
             api_calls.append(_norm_api(item))
     for x in (report.get("key_events") or []):
         if isinstance(x, (str, dict)) and len(key_events) < 30:
@@ -2086,7 +2140,7 @@ def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
         "processes_count": len(procs),
         "api_call_count": total_api_count,
         "key_events": key_events[:30],
-        "api_calls": api_calls[:80],
+        "api_calls": api_calls[:100],
         "strings": strings_out[:40],
         "errors": errors_out[:10],
     }
@@ -2587,48 +2641,61 @@ def ghidra_decompile(sample: str, function_addr: str = "",
                       searched=[str(p) for p in candidates],
                       script_exists=java.is_file())
         return result
-    # Reuse cached ghidrasql project with -process -noanalysis -readOnly when
-    # already analyzed (avoids a 30s+ cold -import per decompile call!).
+    # Reuse cached ghidrasql project with -process -noanalysis -readOnly ONLY
+    # when already analyzed AND not currently locked by a live ghidrasql server.
     cache_root = Path(os.environ.get("WINRE_GHIDRA_CACHE", r"C:\WinRE\cache\ghidra"))
     cached_proj_dir = None
     cached_proj_name = None
     try:
         sha16 = hashlib.sha256(Path(sample).read_bytes()).hexdigest()[:16]
         cand_dir = cache_root / sha16
-        if (cand_dir / f"{sha16}.gpr").is_file() and (cand_dir / ".winre_program_ok").is_file():
+        locked = any(cand_dir.glob("*.lock*")) if cand_dir.is_dir() else False
+        if (not locked
+                and (cand_dir / f"{sha16}.gpr").is_file()
+                and (cand_dir / ".winre_program_ok").is_file()):
             cached_proj_dir = cand_dir
             cached_proj_name = sha16
     except OSError:
         pass
     tmp_proj = None
+    p = None
     try:
+        env = os.environ.copy()
+        env["GHIDRA_DECOMP_FUNC"] = function_addr or "entry"
         if cached_proj_dir is not None:
             cmd = [str(ghidra / "support" / "analyzeHeadless.bat"),
                    str(cached_proj_dir), str(cached_proj_name),
                    "-process", Path(sample).name, "-noanalysis", "-readOnly",
                    "-scriptPath", str(java.parent),
-                   "-postScript", "DecompileFunc.java", "GHIDRA_DECOMP_FUNC"]
-        else:
-            tmp_proj = tempfile.mkdtemp(prefix="winre-gh-dec-")
-            cmd = [str(ghidra / "support" / "analyzeHeadless.bat"), tmp_proj, "dec",
-                   "-import", sample,
-                   "-scriptPath", str(java.parent),
-                   "-postScript", "DecompileFunc.java", "GHIDRA_DECOMP_FUNC",
-                   "-deleteProject"]
-        env = os.environ.copy()
-        env["GHIDRA_DECOMP_FUNC"] = function_addr or "entry"
-        try:
+                   "-postScript", "DecompileFunc.java", function_addr or "entry"]
             p = run_bounded(cmd, timeout, env=env)
             if getattr(p, "timed_out", False):
                 return {"ok": False, "error": f"headless decompile timeout {timeout}s",
                         "status": "failed", "reason_code": "ghidra_timeout",
                         "pyghidra_error": pyghidra_error,
                         "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": f"headless decompile timeout {timeout}s",
-                    "status": "failed", "reason_code": "ghidra_timeout",
-                    "pyghidra_error": pyghidra_error,
-                    "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
+            # Fall back to clean isolated temp import if cached project didn't emit JSON
+            # (e.g. locked between probe and start, or renamed program inside project).
+            if '{"function"' not in (p.stdout or "") and '"error":' not in (p.stdout or ""):
+                cached_proj_dir = None
+        if cached_proj_dir is None:
+            tmp_proj = tempfile.mkdtemp(prefix="winre-gh-dec-")
+            cmd = [str(ghidra / "support" / "analyzeHeadless.bat"), tmp_proj, "dec",
+                   "-import", sample,
+                   "-scriptPath", str(java.parent),
+                   "-postScript", "DecompileFunc.java", function_addr or "entry",
+                   "-deleteProject"]
+            p = run_bounded(cmd, timeout, env=env)
+            if getattr(p, "timed_out", False):
+                return {"ok": False, "error": f"headless decompile timeout {timeout}s",
+                        "status": "failed", "reason_code": "ghidra_timeout",
+                        "pyghidra_error": pyghidra_error,
+                        "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"headless decompile timeout {timeout}s",
+                "status": "failed", "reason_code": "ghidra_timeout",
+                "pyghidra_error": pyghidra_error,
+                "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
     finally:
         if tmp_proj:
             shutil.rmtree(tmp_proj, ignore_errors=True)

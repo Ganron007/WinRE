@@ -268,21 +268,39 @@ class IdaSqlClient:
 
     def ida_decompile(self, sample: str, function_selector: str = "",
                       max_rows: int = 200) -> dict:
-        """Query IDA Pro 9.3 Hex-Rays `pseudocode` table via idasql."""
+        """Query IDA Pro 9.3 Hex-Rays `pseudocode` table via idasql.
+
+        Live idasql schema uses:
+          - funcs(addr, name, ...)
+          - pseudocode(func_addr, line_num, line, addr, comment, comment_placement)
+        """
         sel = str(function_selector or "").strip()
+        lim = int(max(1, min(max_rows, 500)))
         if not sel:
-            sql = ("SELECT func_name, ea, line_num, code FROM pseudocode "
-                   f"LIMIT {int(max(1, min(max_rows, 500)))}")
+            sql = (
+                "SELECT f.name, f.addr, p.line_num, p.line "
+                "FROM pseudocode p JOIN funcs f ON f.addr = p.func_addr "
+                f"ORDER BY p.func_addr, p.line_num LIMIT {lim}"
+            )
         elif re.fullmatch(r"(?i)(?:0x)?[0-9a-f]+", sel):
-            addr_val = int(sel, 16) if sel.lower().startswith("0x") else int(sel, 16)
-            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
-                   f"WHERE ea = {addr_val} ORDER BY line_num LIMIT {int(max(1, min(max_rows, 500)))}")
+            addr_val = int(sel, 16)
+            sql = (
+                "SELECT f.name, f.addr, p.line_num, p.line "
+                "FROM pseudocode p JOIN funcs f ON f.addr = p.func_addr "
+                f"WHERE p.func_addr = {addr_val} ORDER BY p.line_num LIMIT {lim}"
+            )
         else:
             esc = sel.replace("'", "''")
-            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
-                   f"WHERE func_name = '{esc}' ORDER BY line_num LIMIT {int(max(1, min(max_rows, 500)))}")
+            sql = (
+                "SELECT f.name, f.addr, p.line_num, p.line "
+                "FROM pseudocode p JOIN funcs f ON f.addr = p.func_addr "
+                f"WHERE f.name = '{esc}' ORDER BY p.line_num LIMIT {lim}"
+            )
         res = self.ida_query(sample, sql, max_rows=max_rows)
-        lines = [str(r.get("code") or "") for r in (res.get("rows") or [])]
+        lines = [
+            str(r.get("line") if r.get("line") is not None else (r.get("code") or ""))
+            for r in (res.get("rows") or [])
+        ]
         return {
             **res,
             "source": "ida_decompile",
@@ -313,16 +331,27 @@ class IdaSqlClient:
                 "i64": i64["i64"]}
 
     def close(self, session_id: str) -> None:
-        entry = self._servers.pop(session_id, None)
-        if not entry:
-            return
-        proc = entry.get("proc")
-        if proc is not None:
-            kill_process_tree(proc.pid)
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
+        keys = []
+        if session_id in self._servers:
+            keys.append(session_id)
+        else:
+            # Isolated .i64 cache stems use `<sha16>_<name>` (or `<sha16>_<name>.<ext>`).
+            for sid in list(self._servers):
+                if (sid == session_id
+                        or sid.endswith(f"_{session_id}")
+                        or re.fullmatch(rf"[0-9a-fA-F]{{16}}_{re.escape(session_id)}(?:\.[^.]+)?", sid)):
+                    keys.append(sid)
+        for key in keys:
+            entry = self._servers.pop(key, None)
+            if not entry:
+                continue
+            proc = entry.get("proc")
+            if proc is not None:
+                kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
 
     def close_all(self) -> None:
         for sid in list(self._servers):

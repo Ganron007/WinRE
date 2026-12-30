@@ -286,6 +286,10 @@ def build_procmon_report(dyn_dir: Path, *, budget=None) -> dict:
     # creator (parent) and `detail` contains `PID: <child>, Command line: ...`.
     _BENIGN_RUNDLL32_RE = re.compile(
         r"appxdeploymentextensions\.onecore\.dll\s*,\s*shellrefresh", re.I)
+    _HARNESS_SPOOF_RE = re.compile(
+        r"(?:\\idund\.exe\b|\\frida-helper-[^\\]*\.exe\b|\\framework(?:64)?\\v\d+\.\d+\.\d+\\(?:csc|cvtres)\.exe\b)",
+        re.I,
+    )
     spoof_suspects = []
     for r in spawns:
         parent_pid, parent_proc, parent_path = r["pid"], r["process"], r["path"]
@@ -296,6 +300,8 @@ def build_procmon_report(dyn_dir: Path, *, budget=None) -> dict:
         child_cmd = (m_child_cmd.group(1) if m_child_cmd else detail).strip()
         low = child_cmd.lower()
         if any(m in low for m in _HARNESS_CMD_MARKERS):
+            continue
+        if _HARNESS_SPOOF_RE.search(child_cmd):
             continue
         if "rundll32" in low and _BENIGN_RUNDLL32_RE.search(low):
             continue

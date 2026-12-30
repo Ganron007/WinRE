@@ -230,7 +230,10 @@ class MalcatClient:
         return self.call("fns_search", {"path": path, "query": query})
 
     def script_decompile(self, path: str) -> dict:
-        return self.call("script_decompile", {"path": path})
+        aid, err = self._resolve_aid(path)
+        if err is not None:
+            return err
+        return self.call("script_decompile", {"analysis_id": aid})
 
     def anomalies_list(self, path: str) -> dict:
         aid, err = self._resolve_aid(path)

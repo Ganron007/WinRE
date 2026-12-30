@@ -251,6 +251,43 @@ def _parse_events(xml_path: Path, target_image: str | None = None) -> tuple[list
 
     starts = sum(e["event"] == "process_start" for e in events)
     stops = len(events) - starts
+
+    # Infer boot-time services.exe PID(s) from svchost.exe parents (services.exe
+    # starts before the ETW trace begins, so active.get(ppid) is normally None).
+    inferred_services_pids: set[int] = set()
+    for ev in events:
+        if ev["event"] != "process_start":
+            continue
+        bn = PureWindowsPath(str(ev.get("image_name") or "")).name.casefold()
+        if bn == "services.exe" and ev.get("process_id") is not None:
+            inferred_services_pids.add(int(ev["process_id"]))
+        elif bn == "svchost.exe" and ev.get("parent_process_id") is not None:
+            inferred_services_pids.add(int(ev["parent_process_id"]))
+    if inferred_services_pids:
+        seen_target_start = False
+        for ev in events:
+            if ev["event"] != "process_start":
+                continue
+            if ev.get("target_process"):
+                seen_target_start = True
+                continue
+            if not seen_target_start:
+                continue
+            ppid_val = ev.get("parent_process_id")
+            if ppid_val is None or int(ppid_val) not in inferred_services_pids:
+                continue
+            img = str(ev.get("image_name") or "")
+            bn = PureWindowsPath(img).name.casefold()
+            if (bn and bn not in _KNOWN_OS_SERVICE_BASENAMES
+                    and not _is_etw_noise_image(img)):
+                pid_val = int(ev["process_id"])
+                service_child_pids.add(pid_val)
+                related_pids.add(pid_val)
+                ev["descendant_of_target"] = True
+                if pid_val in active:
+                    active[pid_val]["descendant_of_target"] = True
+                    active[pid_val]["service_spawned"] = True
+
     # Exclude known OS/WinRE-tool background processes AND unmerged 14-char
     # truncated stop stubs from unique_images while keeping full raw events.
     raw_unique = sorted({e["image_name"] for e in events if e["image_name"]})

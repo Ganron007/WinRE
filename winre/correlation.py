@@ -332,6 +332,8 @@ def _revai_dump_record(rec: dict) -> dict:
         "kind": rec.get("dump_kind") or rec.get("artifact_class"),
         "dup_of": rec.get("dup_of"),
         "excluded_reason": rec.get("excluded_reason"),
+        **({k: rec[k] for k in ("tier", "triage_score", "triage_reasons", "entropy")
+            if k in rec and rec[k] is not None}),
     }
 
 
@@ -482,19 +484,25 @@ def _build_revai_leads(
               and not _is_write_target_noise(_pstr)):
             _effect_writes.add(_pstr)
 
+    def _norm_dos_path(val: str) -> str:
+        s = str(val or "").strip()
+        if s.startswith("\\??\\"):
+            s = s[4:]
+        return s
+
     dropped_files = sorted({
-        *(str(o.get("value") or "")
+        *(_norm_dos_path(str(o.get("value") or ""))
           for o in observations
           if o.get("kind") == "path" and o.get("value")
-          and not _is_frida_or_os_noise_path(str(o.get("value")))),
-        *_effect_writes,
+          and not _is_frida_or_os_noise_path(_norm_dos_path(str(o.get("value"))))),
+        *(_norm_dos_path(p) for p in _effect_writes),
     })[:80]
     attributed_writes = sorted({
-        *(str(e.get("path") or "")
+        *(_norm_dos_path(str(e.get("path") or ""))
           for e in (fr.get("file_events") or [])
           if isinstance(e, dict) and e.get("write_succeeded") and e.get("path")
-          and not _is_frida_or_os_noise_path(str(e.get("path")))),
-        *_effect_writes,
+          and not _is_frida_or_os_noise_path(_norm_dos_path(str(e.get("path"))))),
+        *(_norm_dos_path(p) for p in _effect_writes),
     })[:80]
 
     raw_sha = str(meta.get("sha256")
