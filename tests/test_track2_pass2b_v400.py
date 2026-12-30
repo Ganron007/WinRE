@@ -379,3 +379,76 @@ def test_ui_routes_404_slim_export_mode_root_mcp_help_settings(tmp_path: Path, m
     help_html = client.get("/help").get_data(as_text=True)
     assert "docs unavailable" not in help_html
     assert "v4.0.0" in help_html
+
+
+def test_pass2c_yara_rexw_unpacked_iocs_sub_and_builder_locators(tmp_path: Path):
+    from winre import reporting, yara_gen
+
+    # Go x64 REX.W 8-byte fragments & bare prefixes rejected
+    for junk in ("AddVectoH", "redContiH", "SystemFuH", "memprofiH", "runtime.", "reflect.H9", "r09q0s-f", "8noneuZ1"):
+        assert yara_gen._is_crt_or_noise_string(junk), f"missed Go junk: {junk}"
+
+    # iocs.py ignores sub/add numeric-table false IPs lacking network context
+    res = reporting.extract_iocs(
+        {
+            "evidence": {
+                "xor_string_search": {
+                    "candidates": [
+                        {"mode": "sub", "key": 41, "string": "3C2453435:4.3.207.6-3--?6"},
+                        {"mode": "sub", "key": 44, "string": "-109.0.4.4"},
+                        {"mode": "xor", "key": 66, "string": "185.220.101.4"},
+                        {"mode": "sub", "key": 10, "string": "http://198.51.100.7/x"},
+                    ]
+                }
+            }
+        },
+        {},
+        None,
+    )
+    assert "4.3.207.6" not in res["ips"]
+    assert "109.0.4.4" not in res["ips"]
+    assert "185.220.101.4" in res["ips"]
+    assert "198.51.100.7" in res["ips"]
+
+    # yara_gen enriches packed stub from pulled deep/x64dbg/*_unpacked.exe
+    ev = tmp_path / "dbg_ev"
+    (ev / "quick").mkdir(parents=True)
+    (ev / "deep" / "x64dbg").mkdir(parents=True)
+    (ev / "META.json").write_text(json.dumps({"sha256": "e" * 64}), encoding="utf-8")
+    (ev / "quick" / "quick.json").write_text(json.dumps({"evidence": {}}), encoding="utf-8")
+    (ev / "deep" / "deep.json").write_text(json.dumps({"agent": {"verdict": {"verdict": "suspicious"}}}), encoding="utf-8")
+    (ev / "deep" / "x64dbg" / "sample_pesieve_unpacked.exe").write_bytes(
+        b"MZ" + b"\x00" * 64 + b"ServRelLcss\x00C:\\unm0ve.txt\x00WinCryptography.Encrypt.1\x00"
+    )
+    yrep = yara_gen.generate_rules(ev, ev / "yara")
+    assert yrep["empty_rule"] is False
+    assert yrep["quality"] == "detection"
+    assert "ServRelLcss" in (yrep["evidence"]["strings_used"] or [])
+
+    # builder.py cites compact leaf locators for speakeasy_emulate and LATEST ghidra_decompile
+    pack = tmp_path / ("f" * 64) / "dynamic"
+    for sub in ("intake", "quick", "deep", "yara", "report"):
+        (pack / sub).mkdir(parents=True)
+    (pack / "intake" / "intake.json").write_text(json.dumps({"sha256": "f" * 64, "size": 500, "sample_name": "a.exe"}), encoding="utf-8")
+    (pack / "quick" / "quick.json").write_text(json.dumps({"evidence": {}}), encoding="utf-8")
+    (pack / "yara" / "rule_report.json").write_text(json.dumps({"rule_id": "CADRE_ffffffff", "empty_rule": False}), encoding="utf-8")
+    (pack / "deep" / "deep.json").write_text(
+        json.dumps({
+            "agent": {
+                "source": "llm_judge",
+                "verdict": {"verdict": "malicious"},
+                "history": [
+                    {"tool": "ghidra_decompile", "result": {"ok": True, "address": "004010fc", "function": "entry", "requested": "004010fc", "status": "completed", "engine": "ghidra", "decompiled": "void entry(){}"}},
+                    {"tool": "speakeasy_emulate", "result": {"ok": True, "runs_count": 4, "entry_points_run": 4, "api_call_count": 580, "key_events": [], "strings": ["s1"], "api_calls": [{"api_name": "kernel32.GetModuleHandleA"}]}},
+                    {"tool": "ghidra_decompile", "result": {"ok": True, "address": "0040bd6a", "function": "FUN_0040bd6a", "requested": "0040bd6a", "status": "completed", "engine": "ghidra", "decompiled": "void f(){}"}},
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+    reporting.build_report_v3(pack, review_claims=False)
+    el_txt = (pack / "report" / "evidence-locators.json").read_text(encoding="utf-8")
+    assert "deep/deep.json#$.agent.history[1].result.api_call_count" in el_txt
+    assert "deep/deep.json#$.agent.history[1].result.api_calls[0].api_name" in el_txt
+    assert "deep/deep.json#$.agent.history[2].result.address" in el_txt
+    assert "deep/deep.json#$.agent.history[0].result.address" not in el_txt

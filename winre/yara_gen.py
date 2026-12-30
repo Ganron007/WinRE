@@ -249,8 +249,18 @@ def _is_packed_or_opcode_garbage(s: str) -> bool:
         return True
     # Reject Go runtime / x64 REX.W opcode-suffixed fragments
     # (e.g. 'B.symtab', 'debugCal', 'runtime.H9', 'runtime H', 'W0H9P0tK',
-    #  'kernel32H', 'advapi32H', 'ntdll.dlH', 'winmm.dlH', 'G0I9F0t9', 'X0H;CPtTH').
-    if re.search(r"(?:^[A-Z]\.symtab$|^debug[Cc]al\b|^runtime[.\s]?H\d?$|\.(?:dl|ex|sy)H$)", t):
+    #  'kernel32H', 'advapi32H', 'ntdll.dlH', 'winmm.dlH', 'G0I9F0t9', 'X0H;CPtTH',
+    #  'AddVectoH', 'redContiH', 'SystemFuH', 'timeBegiH', 'reflect.H9', 'runtime.').
+    if re.search(r"(?:^[A-Z]\.symtab$|^debug[Cc]al\b|^runtime[.\s]?H?\d?$|^reflect\.H?\d?$|\.(?:dl|ex|sy)H$)", t):
+        return True
+    # 8-byte Go/x64 mov-imm64 chunks ending in REX.W 'H' (0x48) — e.g. 'AddVectoH', 'memprofiH'
+    if (7 <= len(t) <= 10 and not any(ch in t for ch in ("://", "\\", " "))
+            and t.endswith("H") and re.fullmatch(r"[A-Za-z0-9_]+H", t)):
+        return True
+    # Short random Go/x64 ASCII-in-opcode tokens (e.g. 'r09q0s-f', '8noneuZ1')
+    if (len(t) <= 9 and not any(ch in t for ch in ("://", "\\", " "))
+            and re.search(r"\d", t) and re.search(r"[a-z]", t)
+            and re.search(r"[A-Z\-]", t) and not t.lower().endswith((".exe", ".dll", ".cpl", ".sys"))):
         return True
     if re.search(r"(?i)^(?:kernel32|advapi32|user32|ntdll|ws2_32|wininet|winmm|ole32|shell32|gdi32|crypt32|psapi)(?:\.dl)?h$", t):
         return True
@@ -730,6 +740,52 @@ def generate_rules(evidence: Path, out_dir: Path) -> dict:
 
     strings = _strings_from_evidence(quick or {}, dynamic or None, deep=deep)
     imports = _imports_from_evidence(quick or {})
+    # For packed samples unpacked by x64dbg_unpack, enrich YARA candidates from
+    # the pulled unpacked PE dump on the control-plane host (zero execution)
+    # when the packed stub yielded fewer than 2 clean strings.
+    if len(strings) < 2 or not imports:
+        _unp_dir = evidence / "deep" / "x64dbg"
+        if _unp_dir.is_dir():
+            for _dp in sorted(_unp_dir.glob("*unpacked*.exe")):
+                try:
+                    _raw = _dp.read_bytes()
+                    if _raw[:2] != b"MZ" or len(_raw) > 16 * 1024 * 1024:
+                        continue
+                    if len(strings) < 2:
+                        _seen_s = {s.lower() for s in strings}
+                        for _m in re.finditer(rb"[\x20-\x7e]{8,120}", _raw):
+                            _cand = _m.group(0).decode("ascii", "ignore").strip()
+                            if (not _cand or _cand.lower() in _seen_s
+                                    or _is_crt_or_noise_string(_cand)):
+                                continue
+                            # Prioritize path/registry/API/extension/indicator tokens
+                            if (("\\" in _cand or "." in _cand or "_" in _cand
+                                 or re.search(r"[a-z][A-Z]", _cand))
+                                    and not re.search(r"[,;#*`~$^|<>]$", _cand)):
+                                strings.append(_cand)
+                                _seen_s.add(_cand.lower())
+                                if len(strings) >= 24:
+                                    break
+                    if not imports:
+                        try:
+                            import pefile as _pf  # type: ignore
+                            _pe = _pf.PE(data=_raw, fast_load=False)
+                            _seen_i = set()
+                            for _ent in getattr(_pe, "DIRECTORY_ENTRY_IMPORT", ()) or ():
+                                for _imp in (_ent.imports or ()):
+                                    _nm = _imp.name.decode("ascii", "ignore") if _imp.name else ""
+                                    if _nm and _nm.lower() not in _seen_i and len(_nm) >= 5:
+                                        imports.append(_nm)
+                                        _seen_i.add(_nm.lower())
+                                        if len(imports) >= 12:
+                                            break
+                                if len(imports) >= 12:
+                                    break
+                        except Exception:
+                            pass
+                    break
+                except OSError:
+                    continue
     family = (quick or {}).get("family") or None
     verdict_label = None
     for _vp in (

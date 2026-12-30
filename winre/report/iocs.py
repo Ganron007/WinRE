@@ -208,7 +208,17 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
     for index, candidate in enumerate(
             (q.get("xor_string_search") or {}).get("candidates") or []):
         if isinstance(candidate, dict) and isinstance(candidate.get("string"), str):
-            scan_text(candidate["string"],
+            _cand_s = candidate["string"]
+            _cand_mode = str(candidate.get("mode") or "xor").lower()
+            # `sub`/`add` brute force over dense Go/PE numeric tables routinely
+            # yields false dotted tuples like '3C2453435:4.3.207.6-3--?6' or '-109.0.4.4'.
+            # Skip IP-only extraction on `sub`/`add` candidates lacking network context.
+            if _cand_mode in ("sub", "add") and not re.search(
+                r"(?i)(?:https?://|hxxps?://|\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b)",
+                _cand_s,
+            ):
+                continue
+            scan_text(_cand_s,
                       f"quick/quick.json#$.evidence.xor_string_search.candidates[{index}].string")
     version_info = (q.get("pe") or {}).get("version_info") or {}
     if isinstance(version_info, dict):

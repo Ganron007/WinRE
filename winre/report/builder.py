@@ -850,18 +850,34 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
     if isinstance(se_ev, dict) and se_ev.get("ok"):
         A("### Speakeasy Emulation")
         se_hist = history_refs_by_tool.get("speakeasy_emulate") or []
-        set_evidence("quick/quick.json#$.evidence.speakeasy",
-                     "quick/quick.json#$.evidence.speakeasy_emulate", *se_hist)
+        se_ref = se_hist[-1] if se_hist else None
+        se_count_refs: list[str] = []
+        if se_ref:
+            for fk in ("runs_count", "entry_points_run", "api_call_count", "key_events", "strings"):
+                se_count_refs.append(f"{se_ref}.{fk}")
+        else:
+            se_count_refs.extend((
+                "quick/quick.json#$.evidence.speakeasy.runs_count",
+                "quick/quick.json#$.evidence.speakeasy.api_call_count",
+                "quick/quick.json#$.evidence.speakeasy_emulate.runs_count",
+                "quick/quick.json#$.evidence.speakeasy_emulate.api_call_count",
+            ))
+        set_evidence(*se_count_refs)
         A(f"- Runs: {se_ev.get('runs_count', se_ev.get('entry_points_run', 0))} | "
           f"API calls: {se_ev.get('api_call_count', len(se_ev.get('api_calls') or []))} | "
           f"key events: {len(se_ev.get('key_events') or [])} | "
           f"strings: {len(se_ev.get('strings') or [])}")
         api_names = []
-        for a_item in (se_ev.get("api_calls") or [])[:12]:
+        api_refs = []
+        for idx, a_item in enumerate((se_ev.get("api_calls") or [])[:12]):
             nm = a_item.get("api_name") if isinstance(a_item, dict) else str(a_item)
             if nm and nm not in api_names:
                 api_names.append(str(nm))
+                if se_ref and isinstance(a_item, dict):
+                    api_refs.append(f"{se_ref}.api_calls[{idx}].api_name")
         if api_names:
+            if api_refs:
+                set_evidence(*api_refs)
             A("- API trace head: " + ", ".join(f"`{n}`" for n in api_names[:10]))
         A("")
     upx_ev = ev.get("upx_unpack") or ev.get("upx") or {}
@@ -875,10 +891,21 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
         dec_ev = ev.get(dec_key) or {}
         if isinstance(dec_ev, dict) and dec_ev.get("ok"):
             d_hist = history_refs_by_tool.get(dec_key) or []
-            set_evidence(*d_hist)
-            code_txt = str(dec_ev.get("decompiled") or dec_ev.get("code") or "")
+            d_ref = d_hist[-1] if d_hist else None
+            if d_ref:
+                set_evidence(
+                    f"{d_ref}.requested",
+                    f"{d_ref}.function",
+                    f"{d_ref}.address",
+                    f"{d_ref}.ok",
+                    f"{d_ref}.status",
+                    f"{d_ref}.engine",
+                )
             sel = dec_ev.get("selector") or dec_ev.get("requested") or dec_ev.get("function") or "?"
-            A(f"- **{dec_label}:** `{sel}` ({len(code_txt)} chars)")
+            fn_name = dec_ev.get("function") or "?"
+            addr = dec_ev.get("address") or "?"
+            status = dec_ev.get("status") or "completed"
+            A(f"- **{dec_label}:** `{sel}` (function `{fn_name}`, address `{addr}`, status `{status}`)")
     if isinstance(mal, dict) and (mal.get("carved") or mal.get("virtual_files") or mal.get("script_decompile")):
         mc_parts = []
         if mal.get("carved"):
