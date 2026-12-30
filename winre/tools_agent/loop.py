@@ -552,6 +552,9 @@ speakeasy_emulate: Windows-native emulation — API calls/events WITHOUT
 dotnet_analyze: .NET metadata + IL + C# decompile (for .NET samples).
 ghidra_decompile: decompile one function (addr/FUN_ name/'entry') — use
   after finding a suspicious function via SQL.
+ida_decompile: fetch IDA Pro 9.3 Hex-Rays C pseudocode from the `pseudocode`
+  table (fast SQL lookup by hex addr or symbol name — preferred for Go/C++!).
+pyc_analyze: CPython .pyc decompile/disassembly via pycdc/pycdas.
 r2_decompile / upx_unpack / shellcode_extract / frida_static_probe:
   second-engine disasm, UPX -d unpack, shellcode+scdbg, hook candidates.
 olevba_analyze / peepdf_analyze: Office/PDF triage (not for PE).

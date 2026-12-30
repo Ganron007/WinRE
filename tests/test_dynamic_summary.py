@@ -125,5 +125,6 @@ def test_speakeasy_wrapper_enables_all_entrypoints_and_parses_entry_points(
     res = flare_static_tools.speakeasy_emulate(str(pe_file))
     assert res["ok"] is True
     assert res["api_calls"][0]["api_name"] == "KERNEL32.GetProcAddress"
-    assert "all_entrypoints=True" in captured["script"]
-    assert "report.get('entry_points')" in captured["script"]
+    assert "all_entrypoints=True" not in captured["script"]
+    assert "se.run_module(module)" in captured["script"]
+    assert "se.get_json_report()" in captured["script"]

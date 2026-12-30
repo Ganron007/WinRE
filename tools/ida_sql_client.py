@@ -47,6 +47,7 @@ I64_TIMEOUT = 900         # s; idat auto-analysis for a new sample
 
 AUDIT_LOG = Path(os.environ.get("WINRE_IDA_SQL_AUDIT",
                                 r"C:\WinRE\logs\ida-sql-audit.jsonl"))
+IDA_CACHE_DIR = Path(os.environ.get("WINRE_IDA_CACHE", r"C:\WinRE\cache\ida"))
 
 _SQL_FORBIDDEN_RE = re.compile(
     r"\b(insert|update|delete|drop|alter|create|replace|attach|detach|pragma|"
@@ -120,11 +121,22 @@ def health() -> dict:
     return out
 
 
+def _isolated_i64_path(sample: Path) -> Path:
+    """Resolve isolated cache .i64 path (never writes beside the sample binary)."""
+    import hashlib
+    digest = hashlib.sha256(sample.read_bytes()).hexdigest()[:16]
+    IDA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return IDA_CACHE_DIR / f"{digest}_{sample.name}.i64"
+
+
 def ensure_i64(sample: Path, timeout: int = I64_TIMEOUT) -> dict:
-    """Create `<sample>.i64` via `idat -A -c` when missing."""
+    """Create cached `.i64` via `idat -A -c` when missing (isolated cache dir)."""
     if not IDAT_BIN:
         return {"ok": False, "error": "idat.exe not found (IDA Pro required)"}
-    i64 = sample.with_suffix(sample.suffix + ".i64")
+    legacy_i64 = sample.with_suffix(sample.suffix + ".i64")
+    if legacy_i64.is_file():
+        return {"ok": True, "created": False, "i64": str(legacy_i64)}
+    i64 = _isolated_i64_path(sample)
     if i64.is_file():
         return {"ok": True, "created": False, "i64": str(i64)}
     tmp_i64 = i64.with_name(i64.name + ".tmp.i64")
@@ -253,6 +265,31 @@ class IdaSqlClient:
                 "row_count": len(out_rows), "total_row_count": len(row_dicts),
                 "truncated": truncated, "source": "ida_query",
                 "session_id": sample_p.stem, "audit_path": str(AUDIT_LOG)}
+
+    def ida_decompile(self, sample: str, function_selector: str = "",
+                      max_rows: int = 200) -> dict:
+        """Query IDA Pro 9.3 Hex-Rays `pseudocode` table via idasql."""
+        sel = str(function_selector or "").strip()
+        if not sel:
+            sql = ("SELECT func_name, ea, line_num, code FROM pseudocode "
+                   f"LIMIT {int(max(1, min(max_rows, 500)))}")
+        elif re.fullmatch(r"(?i)(?:0x)?[0-9a-f]+", sel):
+            addr_val = int(sel, 16) if sel.lower().startswith("0x") else int(sel, 16)
+            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
+                   f"WHERE ea = {addr_val} ORDER BY line_num LIMIT {int(max(1, min(max_rows, 500)))}")
+        else:
+            esc = sel.replace("'", "''")
+            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
+                   f"WHERE func_name = '{esc}' ORDER BY line_num LIMIT {int(max(1, min(max_rows, 500)))}")
+        res = self.ida_query(sample, sql, max_rows=max_rows)
+        lines = [str(r.get("code") or "") for r in (res.get("rows") or [])]
+        return {
+            **res,
+            "source": "ida_decompile",
+            "selector": sel or None,
+            "decompiled": "\n".join(lines)[:16000],
+            "line_count": len(lines),
+        }
 
     def ida_write(self, sample: str, sql: str) -> dict:
         """Persisting write via one-shot `idasql -w -q` (no readonly gate)."""

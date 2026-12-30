@@ -198,8 +198,37 @@ _MALCAT_VIEW_METHODS = {
     "constants": "constants_list",
     "carved": "file_list_carved",
     "virtual_files": "file_list_virtual_files",
+    "script_decompile": "script_decompile",
     "imports": "analyse_infos",
 }
+
+DOC_ARCHIVE_MAGICS = (
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",  # OLE2/CFB
+    b"%PDF-",                              # PDF
+    b"PK\x03\x04",                         # ZIP / OOXML
+)
+
+
+def _has_corrupt_pe_rawsize(path: Path) -> str | None:
+    """Detect wildly oversized PE section RawSize (e.g. VB6 corrupt 12.8 MB .text)
+    that can crash Malcat MCP's parser."""
+    try:
+        file_size = path.stat().st_size
+        head = path.read_bytes()[:2]
+        if head != b"MZ":
+            return None
+        import pefile
+        pe = pefile.PE(str(path), fast_load=True)
+        for s in pe.sections:
+            raw_end = int(s.PointerToRawData or 0) + int(s.SizeOfRawData or 0)
+            if int(s.SizeOfRawData or 0) > max(file_size * 4, 8 * 1024 * 1024) and raw_end > file_size * 2:
+                sname = s.Name.rstrip(b"\x00").decode("ascii", "replace")
+                pe.close()
+                return f"corrupt PE section {sname}: SizeOfRawData={s.SizeOfRawData} > file_size={file_size}"
+        pe.close()
+    except Exception:
+        return None
+    return None
 
 
 def malcat_analyze(path: Path, views: list[str] | None = None,
@@ -224,8 +253,13 @@ def malcat_analyze(path: Path, views: list[str] | None = None,
                 "profile": profile}
 
     t0 = time.time()
+    corrupt_reason = _has_corrupt_pe_rawsize(path)
+    if corrupt_reason:
+        return {"ok": False, "error": f"malcat guarded against crash: {corrupt_reason}",
+                "analysis_id": analysis_id, "profile": profile,
+                "elapsed_s": round(time.time() - t0, 1)}
     from winre.mcp.malcat_client import MalcatClient
-    client = MalcatClient(default_timeout=timeout)
+    client = MalcatClient(default_timeout=min(timeout, 120))
     r = client.analyse_file(str(path))
     if not r.get("ok"):
         return {"ok": False, "error": r.get("error"),
@@ -233,7 +267,16 @@ def malcat_analyze(path: Path, views: list[str] | None = None,
                 "elapsed_s": round(time.time() - t0, 1)}
     summary = _extract_mcp_json(r.get("result"))
     aid = summary.get("analysis_id", analysis_id)
-    want = views or PROFILES.get(profile, PROFILES["triage"])["views"]
+    want = list(views or PROFILES.get(profile, PROFILES["triage"])["views"])
+    # Automatically include document/archive views on OLE/PDF/ZIP inputs.
+    try:
+        magic = path.read_bytes()[:8]
+        if any(magic.startswith(m) for m in DOC_ARCHIVE_MAGICS):
+            for dv in ("carved", "virtual_files", "script_decompile"):
+                if dv not in want:
+                    want.append(dv)
+    except OSError:
+        pass
     out_views: dict = {}
     for v in want:
         meth = _MALCAT_VIEW_METHODS.get(v)
@@ -247,6 +290,12 @@ def malcat_analyze(path: Path, views: list[str] | None = None,
             continue
         out_views[v] = (_extract_mcp_json(rr.get("result"))
                         if rr.get("ok") else {"error": rr.get("error")})
+    # Release analysis handle best-effort to avoid unbounded Malcat RSS growth.
+    if aid:
+        try:
+            client.close_analysis(aid)
+        except Exception:
+            pass
     return {"ok": True, "analysis_id": aid, "profile": profile,
             "file_summary": summary, "views": out_views,
             "elapsed_s": round(time.time() - t0, 1)}

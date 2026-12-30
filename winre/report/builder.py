@@ -420,7 +420,29 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
     elif pe:
         A(f"- Machine: `{pe.get('machine')}` entrypoint `0x{pe.get('entrypoint', 0):x}` "
           f"timestamp {pe.get('compile_ts')}")
-        A(f"- Signed: **{pe.get('signed')}**")
+        A(f"- Signed: **{pe.get('signed')}**"
+          + (f" (signer: `{pe.get('signer')}`)" if pe.get("signer") else ""))
+        if pe.get("overlay_bytes"):
+            set_evidence("quick/quick.json#$.evidence.pe.overlay_bytes",
+                         "quick/quick.json#$.evidence.pe.overlay_offset",
+                         "quick/quick.json#$.evidence.pe")
+            A(f"- Overlay: {pe.get('overlay_bytes')} bytes (offset `{pe.get('overlay_offset')}`)")
+        if pe.get("export_count"):
+            set_evidence("quick/quick.json#$.evidence.pe.export_count",
+                         "quick/quick.json#$.evidence.pe.exports",
+                         "quick/quick.json#$.evidence.pe")
+            exp_names = ", ".join(
+                f"`{e.get('name')}`" for e in (pe.get("exports") or [])[:10]
+                if isinstance(e, dict) and e.get("name"))
+            A(f"- Exports: {pe.get('export_count')}" + (f" ({exp_names})" if exp_names else ""))
+        vi = pe.get("version_info") or {}
+        if isinstance(vi, dict) and vi:
+            set_evidence("quick/quick.json#$.evidence.pe.version_info")
+            vi_pairs = [f"{k}=`{str(vi[k])[:60]}`" for k in (
+                "CompanyName", "ProductName", "FileDescription",
+                "OriginalFilename", "FileVersion") if vi.get(k)]
+            if vi_pairs:
+                A("- VersionInfo: " + "; ".join(vi_pairs))
         section_rows = (pe.get("sections") or [])[:10]
         if section_rows:
             section_refs = [
@@ -451,7 +473,9 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
         else:
             set_evidence("quick/quick.json#$.evidence.pe.imports")
         if active_refs:
-            A(f"- Imports: {imp_dll_count} DLLs, {imp_count} functions")
+            ord_cnt = pe.get("ordinal_import_count") or 0
+            ord_note = f" ({ord_cnt} ordinal)" if ord_cnt else ""
+            A(f"- Imports: {imp_dll_count} DLLs, {imp_count} functions{ord_note}")
         else:
             dll_refs = [f"quick/quick.json#$.evidence.pe.imports[{idx}].dll"
                         for idx in range(min(len(pe_imports), 30))]
@@ -475,8 +499,7 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
                      "quick/quick.json#$.evidence.ghidra",
                      *(history_refs_by_tool.get("ghidra_query") or []))
         _gh_rows = gh.get("func_rows", 0)
-        _gh_cap_note = " (quick-stage cap)" if _gh_rows == 20 else ""
-        A(f"- Ghidra: {_gh_rows} functions{_gh_cap_note}")
+        A(f"- Ghidra: {_gh_rows} functions")
     else:
         set_evidence("quick/quick.json#$.tool_failures")
         A("- Ghidra: no result recorded by the quick stage.")
@@ -486,13 +509,18 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
                      "quick/quick.json#$.evidence.ida")
         A(f"- IDA: {ida.get('func_count')} functions (.i64 created at quick stage)")
     sink_scan = ev.get("sink_sites") or {}
-    if isinstance(sink_scan, dict):
+    if isinstance(sink_scan, dict) and sink_scan:
         sink_refs = history_refs_by_tool.get("sink_sites") or []
         if sink_refs:
             set_evidence(*(f"{sink_refs[-1]}.{field}"
-                           for field in ("functions_scanned", "sites")))
+                           for field in ("functions_scanned", "sites", "sink_api_hits")))
+            _sink_list = sink_scan.get("sites") or []
+            _sink_names = ", ".join(
+                f"`{s.get('api')}`@{s.get('function')}" for s in _sink_list[:8]
+                if isinstance(s, dict))
             A(f"- Sink-site scan: {sink_scan.get('functions_scanned', 0)} functions scanned; "
-              f"{len(sink_scan.get('sites') or [])} dangerous-API call sites recorded.")
+              f"{len(_sink_list)} dangerous-API call sites recorded"
+              + (f" ({_sink_names})." if _sink_names else "."))
     strings_record = ev.get("strings_tool") or {}
     if isinstance(strings_record, dict) and strings_record:
         strings_refs = history_refs_by_tool.get("strings_tool") or []
@@ -681,6 +709,153 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
                      "deep/deep.json#$.agent.history[*].result")
         A(f"- none ({imp_sig.get('import_count', 0)} imports scanned)")
     A("")
+    diec_ev = ev.get("diec") or {}
+    if isinstance(diec_ev, dict) and diec_ev:
+        A("### Detect It Easy (`diec`)")
+        diec_hist = history_refs_by_tool.get("diec") or []
+        set_evidence("quick/quick.json#$.evidence.diec",
+                     "quick/quick.json#$.evidence.diec.detects", *diec_hist)
+        d_hits = diec_ev.get("detects") or []
+        if d_hits:
+            A("- Detections: " + ", ".join(f"`{str(x)[:80]}`" for x in d_hits[:10]))
+        elif diec_ev.get("ok"):
+            A("- No packer/compiler detections reported.")
+        else:
+            A(f"- skipped/error: {diec_ev.get('skipped') or diec_ev.get('error')}")
+        A("")
+    mit_ev = ev.get("mitigations") or {}
+    if isinstance(mit_ev, dict) and mit_ev.get("flags"):
+        A("### PE Mitigations & API-Hash Check")
+        mit_hist = history_refs_by_tool.get("mitigations") or []
+        set_evidence("quick/quick.json#$.evidence.mitigations", *mit_hist)
+        fl = mit_ev.get("flags") or {}
+        enabled = [k for k, v in fl.items() if v]
+        disabled = [k for k, v in fl.items() if not v]
+        A(f"- Mitigations enabled: {', '.join(f'`{k}`' for k in enabled) or 'none'}; "
+          f"disabled: {', '.join(f'`{k}`' for k in disabled) or 'none'}.")
+        A("")
+    ahr_ev = ev.get("api_hash_resolver") or {}
+    if isinstance(ahr_ev, dict) and ahr_ev.get("ok"):
+        ahr_hist = history_refs_by_tool.get("api_hash_resolver") or []
+        set_evidence("quick/quick.json#$.evidence.api_hash_resolver", *ahr_hist)
+        A(f"- API-hash resolver: signal=`{bool(ahr_ev.get('signal'))}`; "
+          f"matches={ahr_ev.get('match_count', 0)}"
+          + (f"; APIs: {', '.join(f'`{fn}`' for fn in (ahr_ev.get('functions') or [])[:8])}"
+             if ahr_ev.get("functions") else ""))
+        A("")
+    # Specialized format / emulation / unpack / decompile static evidence cards
+    go_ev = ev.get("goresym_analyze") or {}
+    if isinstance(go_ev, dict) and go_ev.get("is_go"):
+        A("### Go Symbols (`goresym_analyze`)")
+        go_hist = history_refs_by_tool.get("goresym_analyze") or []
+        set_evidence("quick/quick.json#$.evidence.goresym_analyze", *go_hist)
+        bi = go_ev.get("build_info") or {}
+        A(f"- Go version: `{go_ev.get('go_version') or bi.get('go_version') or '?'}` | "
+          f"module path: `{bi.get('path') or '?'}` | "
+          f"user functions: {go_ev.get('function_count', 0)} | "
+          f"std functions: {go_ev.get('std_function_count', 0)}")
+        if go_ev.get("user_functions"):
+            A("- User functions: " + ", ".join(
+                f"`{fn}`" for fn in go_ev["user_functions"][:15]))
+        A("")
+    dn_ev = ev.get("dotnet_analyze") or {}
+    if isinstance(dn_ev, dict) and dn_ev.get("is_dotnet"):
+        A("### .NET Assembly (`dotnet_analyze`)")
+        dn_hist = history_refs_by_tool.get("dotnet_analyze") or []
+        set_evidence("quick/quick.json#$.evidence.dotnet_analyze", *dn_hist)
+        A(f"- Runtime: `{dn_ev.get('runtime_version') or '?'}` | "
+          f"assembly: `{dn_ev.get('assembly_name') or '?'}` | "
+          f"module: `{dn_ev.get('module_name') or '?'}` | "
+          f"C# lines: {dn_ev.get('csharp_total_lines', dn_ev.get('il_total_lines', 0))}")
+        if dn_ev.get("pinvoke_methods"):
+            A("- P/Invoke imports: " + ", ".join(
+                f"`{p}`" for p in dn_ev["pinvoke_methods"][:12]))
+        A("")
+    ole_ev = ev.get("olevba_analyze") or ev.get("olevba") or {}
+    if isinstance(ole_ev, dict) and ole_ev.get("is_office_doc"):
+        A("### Office / Macro Analysis (`olevba_analyze`)")
+        ole_hist = history_refs_by_tool.get("olevba_analyze") or []
+        set_evidence("quick/quick.json#$.evidence.olevba_analyze",
+                     "quick/quick.json#$.evidence.olevba", *ole_hist)
+        A(f"- Suspicious: `{bool(ole_ev.get('is_suspicious'))}` | "
+          f"FILEPASS: `{bool(ole_ev.get('has_filepass'))}` | "
+          f"XLM macro: `{bool(ole_ev.get('has_xlm_macro'))}` | "
+          f"hidden sheets: {len(ole_ev.get('hidden_sheets') or [])}")
+        if ole_ev.get("summary_flags"):
+            A("- Flags: " + ", ".join(f"`{x[:80]}`" for x in ole_ev["summary_flags"][:10]))
+        if ole_ev.get("iocs"):
+            A("- Extracted IOCs: " + ", ".join(f"`{x[:100]}`" for x in ole_ev["iocs"][:8]))
+        A("")
+    pdf_ev = ev.get("peepdf_analyze") or ev.get("peepdf") or {}
+    if isinstance(pdf_ev, dict) and pdf_ev.get("is_pdf"):
+        A("### PDF Structural Analysis (`peepdf_analyze`)")
+        pdf_hist = history_refs_by_tool.get("peepdf_analyze") or []
+        set_evidence("quick/quick.json#$.evidence.peepdf_analyze",
+                     "quick/quick.json#$.evidence.peepdf", *pdf_hist)
+        elems = pdf_ev.get("elements") or {}
+        if elems:
+            A("- Elements: " + ", ".join(
+                f"`{k}`={v}" for k, v in list(elems.items())[:14]))
+        if pdf_ev.get("flags"):
+            A("- Flags: " + ", ".join(f"`{f}`" for f in pdf_ev["flags"][:12]))
+        if pdf_ev.get("urls"):
+            A("- URLs: " + ", ".join(f"`{u[:120]}`" for u in pdf_ev["urls"][:8]))
+        A("")
+    sd_ev = ev.get("script_decode") or {}
+    if isinstance(sd_ev, dict) and (sd_ev.get("is_script_like") or (sd_ev.get("embedded") or {}).get("urls")):
+        A("### Script Deobfuscation (`script_decode`)")
+        sd_hist = history_refs_by_tool.get("script_decode") or []
+        set_evidence("quick/quick.json#$.evidence.script_decode", *sd_hist)
+        emb = sd_ev.get("embedded") or {}
+        A(f"- Layers decoded: {len(sd_ev.get('layers') or [])} | "
+          f"embedded PE: `{bool(emb.get('pe'))}` | shellcode: `{bool(emb.get('shellcode'))}`")
+        if emb.get("urls"):
+            A("- Embedded URLs: " + ", ".join(f"`{u[:120]}`" for u in emb["urls"][:8]))
+        A("")
+    se_ev = ev.get("speakeasy_emulate") or ev.get("speakeasy") or {}
+    if isinstance(se_ev, dict) and se_ev.get("ok"):
+        A("### Speakeasy Emulation")
+        se_hist = history_refs_by_tool.get("speakeasy_emulate") or []
+        set_evidence("quick/quick.json#$.evidence.speakeasy",
+                     "quick/quick.json#$.evidence.speakeasy_emulate", *se_hist)
+        A(f"- Runs: {se_ev.get('runs_count', se_ev.get('entry_points_run', 0))} | "
+          f"API calls: {se_ev.get('api_call_count', len(se_ev.get('api_calls') or []))} | "
+          f"key events: {len(se_ev.get('key_events') or [])} | "
+          f"strings: {len(se_ev.get('strings') or [])}")
+        api_names = []
+        for a_item in (se_ev.get("api_calls") or [])[:12]:
+            nm = a_item.get("api_name") if isinstance(a_item, dict) else str(a_item)
+            if nm and nm not in api_names:
+                api_names.append(str(nm))
+        if api_names:
+            A("- API trace head: " + ", ".join(f"`{n}`" for n in api_names[:10]))
+        A("")
+    upx_ev = ev.get("upx_unpack") or ev.get("upx") or {}
+    if isinstance(upx_ev, dict) and upx_ev.get("is_packed"):
+        upx_hist = history_refs_by_tool.get("upx_unpack") or []
+        set_evidence("quick/quick.json#$.evidence.upx_unpack",
+                     "quick/quick.json#$.evidence.upx", *upx_hist)
+        A(f"- **UPX unpack:** is_packed=`True`, unpacked_ok=`{bool(upx_ev.get('upx_ok'))}`")
+    for dec_key, dec_label in (("ida_decompile", "IDA Hex-Rays pseudocode"),
+                               ("ghidra_decompile", "Ghidra decompile")):
+        dec_ev = ev.get(dec_key) or {}
+        if isinstance(dec_ev, dict) and dec_ev.get("ok"):
+            d_hist = history_refs_by_tool.get(dec_key) or []
+            set_evidence(*d_hist)
+            code_txt = str(dec_ev.get("decompiled") or dec_ev.get("code") or "")
+            sel = dec_ev.get("selector") or dec_ev.get("requested") or dec_ev.get("function") or "?"
+            A(f"- **{dec_label}:** `{sel}` ({len(code_txt)} chars)")
+    if isinstance(mal, dict) and (mal.get("carved") or mal.get("virtual_files") or mal.get("script_decompile")):
+        mc_parts = []
+        if mal.get("carved"):
+            mc_parts.append("carved present")
+        if mal.get("virtual_files"):
+            mc_parts.append("virtual_files present")
+        if mal.get("script_decompile"):
+            mc_parts.append("script_decompile present")
+        set_evidence("quick/quick.json#$.evidence.malcat")
+        A("- Malcat multi-format views: " + ", ".join(mc_parts))
+    A("")
     pif = ev.get("pe_import_signals")  # placehlder alignment
     A("### Ghidra/IDA SQL highlights")
     if gh and gh.get("error") and gh.get("func_rows") is None:
@@ -803,7 +978,7 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
           + " - found in executable sections; config/keys may be recoverable.")
         A("")
     dg = ev.get("decrypt_gate") or {}
-    if dg.get("status") == "gate":
+    if dg.get("gate_decision") == "gate" or dg.get("status") == "gate":
         # The result lives in the deep history on every current pack (the
         # quick evidence never carries it), and the whole-history wildcard is
         # over-broad, so both refs dropped and the line published with no
@@ -944,6 +1119,18 @@ def build_report_v3(pack_root: Path, *, review_claims: bool = True,
                      "yara/rule_report.json#$.curation.short_strings",
                      "yara/rule_report.json#$.curation.string_count")
         A(f"- Curation warnings: {'; '.join(cur['warnings'])}")
+    ys = ev.get("yarascan") or {}
+    if isinstance(ys, dict) and ys:
+        ys_hist = history_refs_by_tool.get("yarascan") or []
+        set_evidence("quick/quick.json#$.evidence.yarascan", *ys_hist)
+        A(f"- **Curated `yarascan`:** total={ys.get('total', 0)} hits "
+          f"(rules_scanned={ys.get('rules_scanned', 0)}, rules_failed={ys.get('rules_failed', 0)})")
+        if ys.get("high_signal"):
+            A("  - high_signal: " + ", ".join(f"`{h}`" for h in ys["high_signal"][:10]))
+        if ys.get("packer_signal"):
+            A("  - packer_signal: " + ", ".join(f"`{h}`" for h in ys["packer_signal"][:8]))
+        if ys.get("auto_generated"):
+            A("  - auto_generated: " + ", ".join(f"`{h}`" for h in ys["auto_generated"][:8]))
     A("")
 
     A("## 8. Execution evidence")

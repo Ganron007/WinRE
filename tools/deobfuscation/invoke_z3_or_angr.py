@@ -100,13 +100,29 @@ def invoke_z3_or_angr(
     try:
         t0 = time.time()
         if claim_type == "mba_identity":
-            r = invoke_z3(claim_text or "True == True", timeout=timeout)
+            if not claim_text or not str(claim_text).strip():
+                r = DeobfuscationResult(
+                    tool="z3",
+                    claim_type=claim_type,
+                    result="no_claim",
+                    evidence="no MBA expression / claim_text supplied",
+                )
+            else:
+                r = invoke_z3(claim_text, timeout=timeout)
         elif claim_type == "path_constraint":
             r = invoke_angr(sample_path, find_addr, avoid_addrs or [], timeout=timeout)
         elif claim_type in ("cff_dispatcher", "control_flow_obfuscation"):
             r = invoke_cff_deflatten(sample_path, timeout=timeout)
         elif claim_type == "opaque_predicate":
-            r = invoke_z3(claim_text or "True == True", timeout=timeout)
+            if not claim_text or not str(claim_text).strip():
+                r = DeobfuscationResult(
+                    tool="z3",
+                    claim_type=claim_type,
+                    result="no_claim",
+                    evidence="no predicate expression / claim_text supplied",
+                )
+            else:
+                r = invoke_z3(claim_text, timeout=timeout)
         else:
             r = DeobfuscationResult(
                 tool="none",
@@ -126,33 +142,80 @@ def invoke_z3_or_angr(
         }
 
 
+_ALLOWED_Z3_NAMES = frozenset({"x", "y", "z", "w"})
+
+
+def _safe_eval_z3_expr(expr_str: str, ns: dict):
+    """Parse and evaluate a strictly bounded arithmetic/bitwise AST over {x,y,z,w}.
+
+    Rejects Call, Attribute, Subscript, Import, Lambda, Comprehensions, etc.
+    so untrusted claim_text strings can never execute arbitrary Python.
+    """
+    import ast
+    import operator
+
+    bin_ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.BitAnd: operator.and_,
+        ast.BitOr: operator.or_,
+        ast.BitXor: operator.xor,
+        ast.LShift: operator.lshift,
+        ast.RShift: operator.rshift,
+    }
+    un_ops = {
+        ast.UAdd: operator.pos,
+        ast.USub: operator.neg,
+        ast.Invert: operator.invert,
+    }
+
+    tree = ast.parse(expr_str.strip(), mode="eval")
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, bool)):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id not in _ALLOWED_Z3_NAMES:
+                raise ValueError(f"disallowed identifier: {node.id}")
+            return ns[node.id]
+        if isinstance(node, ast.UnaryOp) and type(node.op) in un_ops:
+            return un_ops[type(node.op)](_eval(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in bin_ops:
+            return bin_ops[type(node.op)](_eval(node.left), _eval(node.right))
+        raise ValueError(f"disallowed AST construct: {type(node).__name__}")
+
+    return _eval(tree)
+
+
 def invoke_z3(claim: str, *, timeout: int = DEFAULT_TIMEOUT_S) -> DeobfuscationResult:
     """Verify a single Z3 claim (e.g. '(x^y) + 2*(x&y) == x+y' unsat).
 
-    Uses the z3 Python API directly with BitVecs - more reliable than SMT2 strings.
-    The claim string is a Python expression that can reference named BitVecs:
-        x, y, z, w  (BitVec(32))
-    The claim can be either:
-        - "expr1 == expr2" (test for equality, expect unsat on Not(eq))
-        - "expr" (test for tautology, expect unsat on Not(expr))
+    Uses the z3 Python API directly with BitVecs and an AST-safe evaluator
+    (only x, y, z, w BitVec(32), integer/bool constants, and bitwise/arith ops).
     Returns DeobfuscationResult.
     """
     r = DeobfuscationResult(tool="z3", claim_type="mba_identity", result="error")
+    if not claim or not str(claim).strip():
+        r.result = "no_claim"
+        r.evidence = "no claim expression supplied"
+        return r
     try:
         import z3
         x, y, z, w = z3.BitVecs("x y z w", 32)
-        # Namespace for eval: BitVecs + z3 (so user can use z3.BV* if needed)
-        ns = {"x": x, "y": y, "z": z, "w": w, "z3": z3}
+        ns = {"x": x, "y": y, "z": z, "w": w}
         s = z3.Solver()
         s.set("timeout", int(timeout * 1000))  # ms
         if " == " in claim:
             lhs_str, rhs_str = claim.split(" == ", 1)
-            lhs_e = eval(lhs_str, {"__builtins__": {}}, ns)
-            rhs_e = eval(rhs_str, {"__builtins__": {}}, ns)
+            lhs_e = _safe_eval_z3_expr(lhs_str, ns)
+            rhs_e = _safe_eval_z3_expr(rhs_str, ns)
             s.add(z3.Not(lhs_e == rhs_e))
             test_kind = "equality"
         else:
-            claim_e = eval(claim, {"__builtins__": {}}, ns)
+            claim_e = _safe_eval_z3_expr(claim, ns)
             s.add(z3.Not(claim_e))
             test_kind = "tautology"
         check = s.check()

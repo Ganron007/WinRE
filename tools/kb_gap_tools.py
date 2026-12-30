@@ -149,6 +149,16 @@ def crypto_constants(sample: str, timeout: int = 300) -> dict:
     """FindCrypt-class scan: crypto magic constants + AES S-box presence."""
     t0 = time.time()
     try:
+        if Path(sample).read_bytes()[:2] != b"MZ":
+            return {"ok": False, "status": "not_applicable",
+                    "reason_code": "input_not_pe",
+                    "skipped": "not_applicable: not a PE file",
+                    "tool": "crypto_constants", "hits": [],
+                    "crypto_identified": []}
+    except OSError as e:
+        return {"ok": False, "error": f"crypto_constants: {e}",
+                "tool": "crypto_constants"}
+    try:
         blob, secs = _exe_sections_bytes(sample)
     except Exception as e:
         return {"ok": False, "error": f"crypto_constants: {e}",
@@ -183,13 +193,24 @@ def mitigations(sample: str, timeout: int = 120) -> dict:
     """PE mitigation/hardening catalog (sec-equivalent, deterministic)."""
     t0 = time.time()
     try:
+        if Path(sample).read_bytes()[:2] != b"MZ":
+            return {"ok": False, "status": "not_applicable",
+                    "reason_code": "input_not_pe",
+                    "skipped": "not_applicable: not a PE file",
+                    "tool": "mitigations"}
+    except OSError as e:
+        return {"ok": False, "error": f"mitigations: {e}",
+                "tool": "mitigations"}
+    try:
         import pefile
         pe = pefile.PE(sample, fast_load=True)
+        pe.parse_data_directories(
+            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                         pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG"]])
         dc = pe.OPTIONAL_HEADER.DllCharacteristics
         flags = {
             "ASLR": bool(dc & 0x40),
             "DEP/NX": bool(dc & 0x100),
-            "SEH-stripped": bool(dc & 0x400),
             "force-integrity": bool(dc & 0x80),
             "guard-CF": bool(dc & 0x4000),
             "high-entropy-va": bool(dc & 0x20),
@@ -199,16 +220,21 @@ def mitigations(sample: str, timeout: int = 120) -> dict:
         }
         major_os = pe.OPTIONAL_HEADER.MajorOperatingSystemVersion
         min_stack = pe.OPTIONAL_HEADER.SizeOfStackCommit
-        has_gs = any("__security_cookie" in str(getattr(fn, "name", b""))
-                     for fn in (getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or [])
-                     for fn2 in (getattr(fn, "imports", []) or [])
-                     for fn3 in [fn2])
+        load_cfg = getattr(pe, "DIRECTORY_ENTRY_LOAD_CONFIG", None)
+        sec_cookie = bool(load_cfg and getattr(getattr(load_cfg, "struct", None), "SecurityCookie", 0))
+        has_gs = sec_cookie or any(
+            "__security_cookie" in str(getattr(fn2, "name", b""))
+            for fn in (getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or [])
+            for fn2 in (getattr(fn, "imports", []) or [])
+        )
+        flags["GS"] = has_gs
         pe.close()
         return {
             "ok": True, "tool": "mitigations",
             "duration_s": round(time.time() - t0, 2),
             "dll_characteristics": hex(dc),
             "flags": flags,
+            "has_gs": has_gs,
             "os_major": major_os,
             "stack_commit": min_stack,
             "hint": ("Mitigation catalog — low ASLR/DEP coverage is common in "
@@ -351,6 +377,11 @@ def string_decode_emulate(sample: str, timeout: int = 300) -> dict:
         data = Path(sample).read_bytes()
     except OSError as e:
         return {"ok": False, "error": f"string_decode_emulate: {e}"}
+    if data[:2] != b"MZ":
+        return {"ok": False, "status": "not_applicable",
+                "reason_code": "input_not_pe",
+                "skipped": "not_applicable: not a PE file",
+                "tool": "string_decode_emulate", "decoded": []}
     try:
         blob, secs = _exe_sections_bytes(sample, cap=32 * 1024 * 1024)
     except Exception as e:
@@ -614,34 +645,140 @@ _WALLET_RE = {
     "xmr": re.compile(r"\b4[0-9AB][1-9A-HJ-NP-Za-km-z]{93}\b"),
     "ltc": re.compile(r"\b[LM3][a-km-zA-HJ-NP-Z1-9]{26,33}\b"),
 }
-_DEFANGED_URL = re.compile(r"hxxp[s]?://[^\s\"'<>]{6,200}", re.I)
-_DOMAIN = re.compile(r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-                     r"(?:com|net|org|info|biz|ru|cn|top|xyz|cc|io|onion)\b", re.I)
+_URL_RE = re.compile(r"(?:https?|hxxps?)://[^\s\"'<>()\[\]]{6,240}", re.I)
+_DOMAIN = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:com|net|org|info|biz|ru|cn|top|xyz|cc|io|onion|co\.za|pw|me|tk|su|site|online|club|link)"
+    r"(?![A-Za-z0-9_.-])",
+    re.I,
+)
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _EMAIL = re.compile(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.I)
 
+_IOC_BENIGN_DOMAINS = frozenset({
+    "ns.adobe.com", "adobe.com", "www.w3.org", "w3.org",
+    "purl.org", "gnu.org", "www.gnu.org", "xiph.org", "wiki.xiph.org",
+    "translationproject.org", "openssl.org", "crates.io", "index.crates.io",
+    "github.com", "gitlab.com", "stackoverflow.com", "python.org",
+    "rust-lang.org", "golang.org", "go.dev", "ietf.org", "rfc-editor.org",
+    "schemas.microsoft.com", "www.microsoft.com", "microsoft.com",
+    "crl.microsoft.com", "ocsp.digicert.com", "digicert.com",
+    "sectigo.com", "verisign.com", "globalsign.com", "letsencrypt.org",
+    "example.com", "example.net", "example.org", "system.io",
+})
+_IOC_BENIGN_SUFFIXES = (
+    ".adobe.com", ".w3.org", ".purl.org", ".gnu.org", ".xiph.org",
+    ".translationproject.org", ".crates.io", ".openssl.org",
+    ".microsoft.com", ".windowsupdate.com", ".digicert.com",
+    ".sectigo.com", ".verisign.com", ".globalsign.com", ".letsencrypt.org",
+    ".lencr.org", ".in-addr.arpa", ".ip6.arpa", ".local", ".lan",
+)
+# Code/identifier multi-extension garbage observed in Go/Rust/.NET binaries
+_IOC_GARBAGE_DOMAIN_RE = re.compile(
+    r"(?:^inf-inf\.|\.bat\.cmd\.com$|\.exe\.dll$|^eq\.io$|^fmt\.|^os\.|^net\.|^io\.)",
+    re.I,
+)
+_IOC_SKIP_EMAIL_DOMAINS = frozenset({"openssl.org", "example.com", "example.org", "gnu.org", "w3.org"})
+
+
+def _is_benign_or_garbage_domain(domain: str) -> bool:
+    d = domain.strip().lower().rstrip(".")
+    if not d or len(d) < 4:
+        return True
+    if d in _IOC_BENIGN_DOMAINS or d.endswith(_IOC_BENIGN_SUFFIXES):
+        return True
+    if _IOC_GARBAGE_DOMAIN_RE.search(d):
+        return True
+    # Reject bare 2-label code tokens ending in .io like "eq.io", "my.io"
+    labels = d.split(".")
+    if len(labels) == 2 and labels[1] == "io" and len(labels[0]) <= 3:
+        return True
+    # Reject trailing double/triple file-extension chains like foo.bat.cmd.com
+    ext_labels = {"bat", "cmd", "com", "exe", "dll", "sys", "drv", "vbs", "js", "ps1"}
+    if len(labels) >= 3 and sum(1 for lbl in labels[-3:] if lbl in ext_labels) >= 2:
+        return True
+    return False
+
+
+def _is_valid_public_ip(ip: str) -> bool:
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    if not all(0 <= n <= 255 for n in nums):
+        return False
+    a, b, c, d = nums
+    if a in (0, 10, 127) or a >= 224:
+        return False
+    if a == 169 and b == 254:
+        return False
+    if a == 192 and b == 168:
+        return False
+    if a == 172 and 16 <= b <= 31:
+        return False
+    # Reject obvious version tuples like 16.6.0.0, 4.0.0.0, 1.0.0.0, 10.0.0.0
+    if c == 0 and d == 0:
+        return False
+    if a <= 20 and b <= 30 and c == 0:
+        return False
+    return True
+
+
+def _refang(text: str) -> str:
+    return text.replace("[.]", ".").replace("(.)", ".").replace("hxxps://", "https://").replace("hxxp://", "http://")
+
 
 def ioc_extract(sample: str, timeout: int = 180) -> dict:
-    """IOC extraction: wallets + defanged URLs + domains/IPs/emails."""
+    """IOC extraction: wallets + live & defanged URLs + filtered domains/IPs/emails
+    across both UTF-8/ASCII and UTF-16LE embedded strings."""
     t0 = time.time()
     try:
         data = Path(sample).read_bytes()[:32 * 1024 * 1024]
     except OSError as e:
         return {"ok": False, "error": f"ioc_extract: {e}"}
-    text = data.decode("utf-8", "replace")
+    ascii_text = data.decode("utf-8", "replace")
+    # Also scan UTF-16LE printable runs (common in Windows PE strings)
+    u16_chunks = [m.decode("utf-16le", "ignore")
+                  for m in re.findall(rb"(?:[\x20-\x7e]\x00){6,240}", data)]
+    text = _refang(ascii_text + ("\n" + "\n".join(u16_chunks) if u16_chunks else ""))
     out: dict = {"wallets": {}, "urls": [], "domains": [], "ips": [],
                  "emails": []}
     for kind, rx in _WALLET_RE.items():
         hits = list(dict.fromkeys(rx.findall(text)))
         if hits:
             out["wallets"][kind] = hits[:20]
-    for u in dict.fromkeys(_DEFANGED_URL.findall(text)):
-        out["urls"].append(u.replace("hxxp", "http", 1) if u.lower().startswith("hxxp") else u)
-    out["domains"] = list(dict.fromkeys(_DOMAIN.findall(text)))[:40]
+    urls: list[str] = []
+    for u in dict.fromkeys(_URL_RE.findall(text)):
+        clean = u.rstrip(".,;)>]")
+        if clean.lower().startswith("hxxp"):
+            clean = "http" + clean[4:]
+        # Skip pure OSS/schema documentation URLs
+        m_host = re.match(r"https?://([^/:?#]+)", clean, re.I)
+        if m_host and _is_benign_or_garbage_domain(m_host.group(1)):
+            continue
+        if clean not in urls:
+            urls.append(clean)
+    out["urls"] = urls[:40]
+    domains: list[str] = []
+    for dom in dict.fromkeys(_DOMAIN.findall(text)):
+        dl = dom.lower()
+        if not _is_benign_or_garbage_domain(dl):
+            domains.append(dl)
+    out["domains"] = domains[:40]
     ips = [ip for ip in dict.fromkeys(_IPV4.findall(text))
-           if not ip.startswith(("127.", "0.", "255.")) and ip != "0.0.0.0"]
+           if _is_valid_public_ip(ip)]
     out["ips"] = ips[:40]
-    out["emails"] = list(dict.fromkeys(_EMAIL.findall(text)))[:20]
+    emails = []
+    for em in dict.fromkeys(_EMAIL.findall(text)):
+        dom = em.lower().split("@")[-1]
+        if dom in _IOC_SKIP_EMAIL_DOMAINS or _is_benign_or_garbage_domain(dom):
+            continue
+        if re.fullmatch(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,10}", em, re.I):
+            emails.append(em)
+    out["emails"] = emails[:20]
     out["total"] = sum(len(v) if isinstance(v, list) else sum(len(x) for x in v.values())
                        for v in out.values() if v)
     return {"ok": True, "tool": "ioc_extract",
@@ -657,57 +794,76 @@ def _is_go(data: bytes) -> bool:
 
 
 def goresym_analyze(sample: str, timeout: int = 300) -> dict:
-    """Go binary symbol recovery (goresym on VM). Format-gated: only runs
-    when Go markers are present (honest skip otherwise)."""
+    """Go binary symbol recovery (GoReSym.exe -t -d -p <sample>).
+    Format-gated: only runs when Go markers are present."""
     t0 = time.time()
     try:
         data = Path(sample).read_bytes()[:8 * 1024 * 1024]
     except OSError as e:
         return {"ok": False, "error": f"goresym_analyze: {e}"}
     if not _is_go(data):
-        return {"ok": True, "tool": "goresym_analyze", "is_go": False,
+        return {"ok": True, "status": "not_applicable",
+                "reason_code": "input_not_go",
+                "tool": "goresym_analyze", "is_go": False,
                 "note": "not a Go binary"}
     exe = None
-    for cand in (r"C:\Tools\goresym\goresym.exe",
+    for cand in (r"C:\Tools\GoReSym\GoReSym.exe",
+                 r"C:\Tools\goresym\goresym.exe",
                  r"C:\Tools\goresym\goresym_amd64.exe"):
         if Path(cand).is_file():
             exe = cand
             break
     if not exe:
         return _skipped("goresym_analyze", "goresym not installed")
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="winre-go-") as td:
-        out_json = Path(td) / "out.json"
-        # goresym CLI: <exe> [PE|Mach-O|ELF] <input> <output>
-        rc, out, err = _run([exe, "PE", sample, str(out_json)], timeout)
-        if rc != 0:
-            return {"ok": False, "error": (err or out)[-250:],
-                    "tool": "goresym_analyze"}
-        if not out_json.is_file():
-            return {"ok": False, "error": "goresym produced no output",
-                    "tool": "goresym_analyze"}
-        try:
-            d = json.loads(out_json.read_text(encoding="utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            d = {"raw_head": out_json.read_text(
-                encoding="utf-8", errors="replace")[:2000]}
-        funcs = d.get("UserFunctions") or d.get("functions") or []
-        bi = d.get("BuildInfo") if isinstance(d, dict) else None
-        if not isinstance(bi, dict):
-            bi = d.get("buildInfo") if isinstance(d, dict) else {}
-        if not isinstance(bi, dict):
-            bi = {}
-        return {
-            "ok": True, "tool": "goresym_analyze", "is_go": True,
-            "duration_s": round(time.time() - t0, 2),
-            "build_info": bi,
-            "go_version": bi.get("GoVersion"),
-            "user_functions": [f.get("FunctionName") for f in funcs[:60]
-                               if isinstance(f, dict)],
-            "function_count": len(funcs) if isinstance(funcs, list) else 0,
-            "hint": "Go symbols recovered — function names are capability "
-                    "evidence + YARA meta.",
-        }
+    # GoReSym CLI: <exe> -t -d -p <sample> (writes JSON to stdout)
+    rc, out, err = _run([exe, "-t", "-d", "-p", sample], timeout)
+    if rc != 0:
+        return {"ok": False, "error": (err or out)[-250:],
+                "tool": "goresym_analyze"}
+    raw = (out or "").strip()
+    start = raw.find("{")
+    if start < 0:
+        return {"ok": False, "error": "goresym produced no JSON output",
+                "tool": "goresym_analyze"}
+    try:
+        d = json.loads(raw[start:])
+    except json.JSONDecodeError as e:
+        return {"ok": False, "error": f"goresym JSON parse failed: {e}",
+                "tool": "goresym_analyze"}
+    user_funcs_raw = d.get("UserFunctions") or d.get("functions") or []
+    std_funcs_raw = d.get("StdFunctions") or []
+    bi = d.get("BuildInfo") if isinstance(d, dict) else None
+    if not isinstance(bi, dict):
+        bi = d.get("buildInfo") if isinstance(d, dict) else {}
+    if not isinstance(bi, dict):
+        bi = {}
+    user_funcs = []
+    user_func_details = []
+    for f in user_funcs_raw[:60]:
+        if isinstance(f, dict):
+            fn = f.get("FullName") or f.get("FunctionName") or f.get("Name") or ""
+            st = f.get("Start")
+            st_hex = hex(int(st)) if isinstance(st, int) else (str(st) if st else None)
+            if fn:
+                user_funcs.append(fn)
+                user_func_details.append({"name": fn, "start": st_hex})
+    return {
+        "ok": True,
+        "tool": "goresym_analyze",
+        "is_go": True,
+        "duration_s": round(time.time() - t0, 2),
+        "go_version": d.get("Version") or bi.get("GoVersion") or bi.get("GoVer"),
+        "build_info": {
+            "path": bi.get("Path"),
+            "go_version": d.get("Version") or bi.get("GoVersion"),
+            "settings": (bi.get("Settings") or [])[:15],
+        },
+        "user_functions": user_funcs,
+        "user_function_details": user_func_details,
+        "function_count": len(user_funcs_raw) if isinstance(user_funcs_raw, list) else 0,
+        "std_function_count": len(std_funcs_raw) if isinstance(std_funcs_raw, list) else 0,
+        "hint": "Go symbols recovered — function names & Start addresses are capability/breakpoint evidence.",
+    }
 
 
 # ── sink_sites (revai_tools_sinks/audit port, r2-assisted) ─────────────────
@@ -717,6 +873,7 @@ _SINK_APIS = (
     "NtUnmapViewOfSection", "SetThreadContext", "QueueUserAPC",
     "CreateProcessW", "CreateProcessA", "WinExec", "ShellExecuteA",
     "ShellExecuteW", "URLDownloadToFileA", "URLDownloadToFileW",
+    "CreateServiceA", "CreateServiceW", "StartServiceA", "StartServiceW",
     "RegSetValueExA", "RegSetValueExW", "CryptEncrypt", "CryptDecrypt",
     "InternetOpenA", "InternetOpenW", "WSAStartup", "send", "recv",
     "DeleteFileA", "DeleteFileW", "MoveFileA", "MoveFileW",
@@ -724,8 +881,9 @@ _SINK_APIS = (
 
 
 def sink_sites(sample: str, timeout: int = 300) -> dict:
-    """Dangerous-API call sites in named functions (r2). Bounded:
-    top-40 functions, sink list above; provenance = caller function."""
+    """Dangerous-API call sites in named functions via a single batched r2
+    session (eliminates 40x r2.exe spawns and matches thunked / DLL-prefixed
+    Borland/MSVC imports like `sym.imp.ADVAPI32.DLL_CreateServiceW`)."""
     t0 = time.time()
     r2 = Path(R2)
     if not r2.is_file():
@@ -744,59 +902,88 @@ def sink_sites(sample: str, timeout: int = 300) -> dict:
         return {"ok": True, "tool": "sink_sites", "functions_scanned": 0,
                 "sites": [],
                 "skipped": "managed/.NET assembly (native call-site disasm not applicable)"}
-    deadline = time.time() + min(timeout, 180)
-    try:
-        size = Path(sample).stat().st_size
-    except OSError:
-        size = 0
-    # full analysis first (packed binaries need aaa; light aa as fallback).
-    # aaa is bounded by the timeout and skipped for huge files.
-    analyze_cmd = "aaa" if size < 40 * 1024 * 1024 else "aa"
-    rc, out, err = _run([str(r2), "-2", "-q", "-c",
-                         f"{analyze_cmd};aflj", sample],
-                        min(timeout, 240))
+    # Single r2 invocation: analyze once, list imports + functions, and emit
+    # xrefs (axtj) to every matching sink import!
+    api_pat = "|".join(re.escape(a) for a in _SINK_APIS)
+    sink_rx = re.compile(rf"(?:^|[._:\s!])({api_pat})(?:\b|$)", re.IGNORECASE)
+    rc, out, err = _run(
+        [str(r2), "-2", "-q", "-c", "aa;iij;echo ===FUNCS===;aflj", sample],
+        min(timeout, 180),
+    )
     if rc != 0:
-        return {"ok": False, "error": (err or out)[-250:],
-                "tool": "sink_sites"}
+        return {"ok": False, "error": (err or out)[-250:], "tool": "sink_sites"}
+    imp_part, _, func_part = (out or "").partition("===FUNCS===")
     try:
-        funcs = json.loads(out)
+        imports = json.loads(imp_part.strip()) if imp_part.strip() else []
+    except json.JSONDecodeError:
+        imports = []
+    try:
+        funcs = json.loads(func_part.strip()) if func_part.strip() else []
     except json.JSONDecodeError:
         funcs = []
+    if not isinstance(imports, list):
+        imports = []
     if not isinstance(funcs, list):
         funcs = []
-    if not funcs:
-        # light re-analysis attempt: aa then aflj
-        rc2, out2, _ = _run([str(r2), "-2", "-q", "-c", "aa;aflj", sample],
-                            min(timeout, 120))
-        if rc2 == 0:
-            try:
-                funcs = json.loads(out2) or []
-            except json.JSONDecodeError:
-                funcs = []
-    if not isinstance(funcs, list):
-        funcs = []
-    top = sorted(funcs, key=lambda f: f.get("size", 0) or 0, reverse=True)[:40]
-    sites: list[dict] = []
-    # disassemble each and look for calls to the sink imports
-    for f in top:
-        remaining = deadline - time.time()
-        if remaining <= 5:
-            break  # overall budget exhausted (slow non-native disasm)
-        addr = f.get("offset")
-        if addr is None:
-            continue  # r2 entries without an address cannot be disassembled
-        name = f.get("name") or f"f_{addr:x}"
-        rc2, out2, _ = _run(
-            [str(r2), "-2", "-q", "-c", f"pd 200 @ {addr}", sample],
-            int(min(60, remaining)))
-        if rc2 != 0:
+    func_ranges = []
+    for f in funcs:
+        if isinstance(f, dict) and f.get("offset") is not None:
+            start = int(f["offset"])
+            sz = int(f.get("size") or 0)
+            func_ranges.append((start, start + max(sz, 1), f.get("name") or f"f_{start:x}"))
+    func_ranges.sort()
+    sink_imps: list[tuple[str, int]] = []
+    for imp in imports:
+        if not isinstance(imp, dict):
             continue
-        for line in (out2 or "").splitlines():
-            for api in _SINK_APIS:
-                if f"sym.imp.{api}" in line or f"imp.{api}" in line:
-                    sites.append({"function": name, "address": hex(addr),
-                                  "api": api})
-                    break
+        iname = str(imp.get("name") or "")
+        plt = imp.get("plt")
+        if plt is None:
+            continue
+        m = sink_rx.search(iname)
+        if m:
+            sink_imps.append((m.group(1), int(plt)))
+    sites: list[dict] = []
+    if sink_imps:
+        # Batch ALL axtj queries in ONE single r2 subprocess (no 40x spawns!)
+        batch_cmds = ["aa"]
+        for api, plt in sink_imps[:40]:
+            batch_cmds.append(f"echo ===API:{api}:{plt}===;axtj @ {plt}")
+        rc2, out2, _ = _run(
+            [str(r2), "-2", "-q", "-c", ";".join(batch_cmds), sample],
+            min(timeout, 120),
+        )
+        if rc2 == 0 and out2:
+            cur_api = ""
+            for chunk in out2.split("===API:"):
+                if not chunk.strip():
+                    continue
+                hdr, _, body = chunk.partition("===")
+                parts = hdr.split(":")
+                cur_api = parts[0].strip() if parts else ""
+                if not cur_api:
+                    continue
+                try:
+                    xrefs = json.loads(body.strip()) if body.strip() else []
+                except json.JSONDecodeError:
+                    xrefs = []
+                for xr in (xrefs if isinstance(xrefs, list) else []):
+                    frm = xr.get("from")
+                    if frm is None:
+                        continue
+                    frm_i = int(frm)
+                    caller = xr.get("fcn_name")
+                    if not caller:
+                        for s_a, e_a, nm in func_ranges:
+                            if s_a <= frm_i < e_a:
+                                caller = nm
+                                break
+                    sites.append({
+                        "function": caller or f"sub_{frm_i:x}",
+                        "address": hex(frm_i),
+                        "api": cur_api,
+                    })
+    top_count = min(len(funcs), 40)
     # dedupe + cap
     seen: set = set()
     uniq = []
@@ -811,7 +998,7 @@ def sink_sites(sample: str, timeout: int = 300) -> dict:
     return {
         "ok": True, "tool": "sink_sites",
         "duration_s": round(time.time() - t0, 2),
-        "functions_scanned": len(top),
+        "functions_scanned": top_count,
         "sites": uniq,
         "sink_api_hits": sorted({s["api"] for s in uniq}),
         "hint": ("Dangerous-API call sites with provenance (caller function). "
@@ -822,16 +1009,32 @@ def sink_sites(sample: str, timeout: int = 300) -> dict:
 
 # ── decrypt_gate (AMAT Track 7: is the sample analysis-ready?) ─────────────
 
-def decrypt_gate(sample: str, timeout: int = 300) -> dict:
+def decrypt_gate(sample: str, timeout: int = 300,
+                 diec_result: dict | None = None) -> dict:
     """Analysis-readiness gate: import-stripped + sparse strings + packer
     taxonomy (compression vs encryption vs virtualization).
 
-    status="clear": static tools are trustworthy.
-    status="gate":  imports/strings/code are encrypted or packed — capa and
-    string-derived evidence is UNRELIABLE; verdict must not lean on it.
+    Emits capability-safe status="completed" (or "not_applicable" on non-PE)
+    and decouples the gate verdict into gate_decision="gate"|"clear" so
+    capabilities.STATUSES never collides with gate decisions.
     """
     t0 = time.time()
-    import math
+    try:
+        head = Path(sample).read_bytes()[:2]
+    except OSError as e:
+        return {"ok": False, "error": f"decrypt_gate: {e}",
+                "tool": "decrypt_gate"}
+    if head != b"MZ":
+        return {
+            "ok": False,
+            "status": "not_applicable",
+            "reason_code": "input_not_pe",
+            "gate_decision": "not_applicable",
+            "tool": "decrypt_gate",
+            "duration_s": round(time.time() - t0, 2),
+            "taxonomy": "none",
+            "skipped": "not_applicable: non-PE file",
+        }
     try:
         import pefile
         pe = pefile.PE(sample, fast_load=True)
@@ -850,10 +1053,10 @@ def decrypt_gate(sample: str, timeout: int = 300) -> dict:
         size = pe.OPTIONAL_HEADER.SizeOfImage
         pe.close()
     except Exception as e:
-        return {"ok": False, "error": f"decrypt_gate: {e}"}
+        return {"ok": False, "error": f"decrypt_gate: {e}",
+                "tool": "decrypt_gate"}
 
     high_ent = [s for s in secs if s["entropy"] >= 7.0]
-    # strings sparsity: printable-run coverage over exec sections
     try:
         data = Path(sample).read_bytes()
     except OSError:
@@ -862,11 +1065,14 @@ def decrypt_gate(sample: str, timeout: int = 300) -> dict:
     str_ratio = printable / max(len(data[:16 * 1024 * 1024]), 1)
     sparse_strings = str_ratio < 0.35 and size > 8192
 
-    # packer taxonomy from diec labels when available
+    # Reuse caller-supplied diec_result when present to avoid redundant diec.exe run
     taxonomy = "none"
+    labels = ""
     try:
-        from flare_static_tools import diec as _diec
-        d = _diec(sample, timeout=min(timeout, 120))
+        d = diec_result
+        if not isinstance(d, dict):
+            from flare_static_tools import diec as _diec
+            d = _diec(sample, timeout=min(timeout, 120))
         labels = " ".join(str(x).lower() for x in (d.get("detects") or []))
         if any(k in labels for k in ("vmprotect", "themida", "vmp", "virtualiz")):
             taxonomy = "virtualization"
@@ -880,17 +1086,20 @@ def decrypt_gate(sample: str, timeout: int = 300) -> dict:
         labels = ""
 
     gated = (imp_count <= 2 and sparse_strings) or (high_ent and sparse_strings)
+    decision = "gate" if gated else "clear"
     return {
         "ok": True, "tool": "decrypt_gate",
         "duration_s": round(time.time() - t0, 2),
-        "status": "gate" if gated else "clear",
+        "status": "completed",
+        "reason_code": f"decrypt_gate_{decision}",
+        "gate_decision": decision,
         "taxonomy": taxonomy,
         "import_count": imp_count,
         "import_dlls": imp_dlls[:8],
         "string_ratio": round(str_ratio, 3),
         "sparse_strings": sparse_strings,
         "high_entropy_sections": [s["name"] for s in high_ent],
-        "packer_labels": labels.split()[:6],
+        "packer_labels": labels.split()[:10],
         "hint": ("GATED: imports/strings/code encrypted or packed — capa and "
                  "string evidence unreliable; unpack/decrypt before deep "
                  "static conclusions (AMAT Track 7)." if gated else

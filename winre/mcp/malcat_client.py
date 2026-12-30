@@ -59,8 +59,47 @@ class MalcatClient:
         if aid is None:
             return None, {"ok": False, "error": "no analysis_id from analyse_file",
                           "result": r.get("result")}
+        # Bound cached analysis handles so RSS stays controlled across runs.
+        if len(self._aids) >= 8:
+            oldest_path = next(iter(self._aids))
+            old_aid = self._aids.pop(oldest_path)
+            self.close_analysis(old_aid)
         self._aids[path] = aid
         return aid, None
+
+    def close_analysis(self, aid: int) -> dict:
+        """Best-effort handle release for Malcat MCP server (stops RSS bloat)."""
+        return self.call("close_file", {"analysis_id": aid}, timeout=10)
+
+    def _slice_result_list(self, resp: dict, count: int) -> dict:
+        """Enforce client-side `count` slicing when MCP ignores count args."""
+        if not resp.get("ok") or count <= 0:
+            return resp
+        res = resp.get("result")
+        if not isinstance(res, dict):
+            return resp
+        sc = res.get("structuredContent")
+        if isinstance(sc, dict):
+            for key in ("result", "functions", "strings", "rows", "items"):
+                if isinstance(sc.get(key), list) and len(sc[key]) > count:
+                    sc[key] = sc[key][:count]
+        for part in (res.get("content") or []):
+            if isinstance(part, dict) and part.get("type") == "text":
+                try:
+                    parsed = json.loads(part.get("text") or "")
+                except Exception:
+                    continue
+                if isinstance(parsed, list) and len(parsed) > count:
+                    part["text"] = json.dumps(parsed[:count])
+                elif isinstance(parsed, dict):
+                    changed = False
+                    for key in ("result", "functions", "strings", "rows", "items"):
+                        if isinstance(parsed.get(key), list) and len(parsed[key]) > count:
+                            parsed[key] = parsed[key][:count]
+                            changed = True
+                    if changed:
+                        part["text"] = json.dumps(parsed)
+        return resp
 
     # --- low-level wire ----------------------------------------------------
 
@@ -180,11 +219,12 @@ class MalcatClient:
         return self.call("fn_infos", {"analysis_id": aid, "ea": int(address)})
 
     def fns_top_list(self, path: str, count: int = 50) -> dict:
-        # NOTE: malcat.mcp.py fns_top_list expects {"analysis_id"} only.
+        # malcat.mcp.py fns_top_list ignores count and returns ~128 rows; slice client-side.
         aid, err = self._resolve_aid(path)
         if err is not None:
             return err
-        return self.call("fns_top_list", {"analysis_id": aid})
+        return self._slice_result_list(
+            self.call("fns_top_list", {"analysis_id": aid}), count)
 
     def fns_search(self, path: str, query: str) -> dict:
         return self.call("fns_search", {"path": path, "query": query})
@@ -214,7 +254,8 @@ class MalcatClient:
         aid, err = self._resolve_aid(path)
         if err is not None:
             return err
-        return self.call("strings_top_list", {"analysis_id": aid})
+        return self._slice_result_list(
+            self.call("strings_top_list", {"analysis_id": aid}), count)
 
     def strings_search(self, path: str, pattern: str) -> dict:
         return self.call("strings_search", {"path": path, "pattern": pattern})

@@ -106,14 +106,15 @@ except Exception as e:
 print(json.dumps({"ghidra_decompile": out}, default=str))
 '''
 
-TOOL_NAMES = ("ghidra_query", "ida_query", "malcat_analyze",
+TOOL_NAMES = ("ghidra_query", "ida_query", "ida_decompile", "malcat_analyze",
               "malcat_functions", "malcat_decompile",
               "capa", "floss", "pe_parse", "diec", "strings_tool", "yarascan",
               "pe_import_signals", "api_hash_resolver", "xor_string_search",
               "olevba_analyze",
               "peepdf_analyze", "speakeasy_emulate", "frida_static_probe",
               "r2_decompile", "upx_unpack", "shellcode_extract",
-              "dotnet_analyze", "z3_solve", "angr_analyze", "ghidra_decompile",
+              "dotnet_analyze", "pyc_analyze", "z3_solve", "angr_analyze",
+              "ghidra_decompile",
               "crypto_constants", "mitigations", "sink_sites",
               "rtf_predecode", "string_decode_emulate", "rolling_xor",
               "script_decode", "ioc_extract", "goresym_analyze",

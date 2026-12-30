@@ -169,13 +169,13 @@ def _malcat_capa(sample: str, timeout: int = 300):
     if not isinstance(matches, list):
         return None
     caps = []
+    # Remove deprecated mastrust field (typo in older wrapper; keep schema clean)
     for m in matches:
         if not isinstance(m, dict):
             continue
         cname = m.get("id") or m.get("name") or ""
         caps.append({
             "name": cname,
-            "mastrust": None,
             "attack": _remap_benign_capa_attack(cname, _malcat_attack(m.get("attack"))),
             "count": int(m.get("num_matches") or 0),
             "namespace": m.get("namespace"),
@@ -269,7 +269,6 @@ def capa(sample: str, timeout: int = 900) -> dict:
              for a in (meta.get("attack") or [])],
         )
         rules_hits.append({"name": rule_name,
-                           "mastrust": meta.get("mastrust"),
                            "attack": attacks,
                            "count": len(rule.get("matches") or {})})
     return {"ok": True, "tool": "capa",
@@ -321,8 +320,9 @@ def floss(sample: str, timeout: int = 900) -> dict:
                     "tool": "floss",
                     "fallback": "static_only",
                     "floss_error": (err or out)[-240:],
-                    "decoded_strings": merged_fb,
-                    "total_decoded": len(merged_fb),
+                    "decoded_strings": [],
+                    "static_fallback_strings": merged_fb,
+                    "total_decoded": 0,
                 }
             except OSError as fb_exc:
                 return {"ok": False, "error": f"{(err or out)[-200:]} | fallback_err={fb_exc}", "tool": "floss"}
@@ -340,15 +340,35 @@ def floss(sample: str, timeout: int = 900) -> dict:
     if not isinstance(d, dict):
         return {"ok": False, "error": "floss non-JSON output",
                 "stdout_tail": (out or "")[-200:], "tool": "floss"}
-    strings = []
-    for feat in (d.get("strings") or {}).get("decoded_strings", []):
-        s = feat.get("string", "")
-        if 6 <= len(s) <= 200:
-            strings.append(s)
-    # dedupe, cap at 60 for evidence size
-    uniq = list(dict.fromkeys(strings))[:60]
-    return {"ok": True, "tool": "floss", "decoded_strings": uniq,
-            "total_decoded": len(strings)}
+    _st = d.get("strings") or {}
+    # Filter Borland/MSVC CRT assertion noise so real strings survive the cap.
+    def _is_crt_noise(s: str) -> bool:
+        low = s.lower()
+        return (low.startswith("assertion failed:") and "xx.cpp" in low) or \
+            ("borland" in low and "assertion" in low)
+
+    def _collect(bucket: str, limit: int = 60) -> list[str]:
+        raw_list = []
+        for feat in (_st.get(bucket) or []):
+            s = feat.get("string", "") if isinstance(feat, dict) else str(feat)
+            if 6 <= len(s) <= 200 and not _is_crt_noise(s):
+                raw_list.append(s)
+        return list(dict.fromkeys(raw_list))[:limit]
+
+    decoded = _collect("decoded_strings", 60)
+    stack = _collect("stack_strings", 40)
+    tight = _collect("tight_strings", 40)
+    all_decoded_total = len(_st.get("decoded_strings") or [])
+    # Keep backward-compatible decoded_strings strictly for decoded+stack+tight
+    # (never polluted by static-only fallback strings!).
+    merged = list(dict.fromkeys(decoded + stack + tight))[:80]
+    return {"ok": True, "tool": "floss",
+            "decoded_strings": merged,
+            "stack_strings": stack,
+            "tight_strings": tight,
+            "total_decoded": all_decoded_total,
+            "total_stack": len(_st.get("stack_strings") or []),
+            "total_tight": len(_st.get("tight_strings") or [])}
 
 
 def lief_parse(sample: str, timeout: int = 300) -> dict:
@@ -362,36 +382,72 @@ def lief_parse(sample: str, timeout: int = 300) -> dict:
     if importlib.util.find_spec("pefile") is None:
         return _skipped("pefile")
     try:
+        head = Path(sample).read_bytes()[:2]
+    except OSError as e:
+        return {"ok": False, "error": str(e)[:200], "tool": "pefile"}
+    if head != b"MZ":
+        return {"ok": False, "status": "not_applicable",
+                "reason_code": "input_not_pe",
+                "skipped": "not_applicable: not a PE file (missing MZ header)",
+                "tool": "pefile"}
+    try:
         import pefile
         pe = pefile.PE(sample, fast_load=True)
         pe.parse_data_directories(
             directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                         pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"],
+                         pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"],
                          pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"],
                          pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]])
         imports = []
+        total_import_funcs = 0
+        ordinal_import_count = 0
         for imp in (getattr(pe, "DIRECTORY_ENTRY_IMPORT", None) or []):
-            fns = [(getattr(e, "name", b"") or b"").decode("ascii", "replace")
-                   for e in (imp.imports or [])]
+            fns_all = []
+            for e in (imp.imports or []):
+                nm = getattr(e, "name", None)
+                if nm:
+                    fns_all.append(nm.decode("ascii", "replace"))
+                elif getattr(e, "ordinal", None) is not None:
+                    ordinal_import_count += 1
+                    fns_all.append(f"ord_{int(e.ordinal)}")
+                else:
+                    fns_all.append("ord_unknown")
+            total_import_funcs += len(fns_all)
             imports.append({"dll": imp.dll.decode("ascii", "replace"),
-                            "functions": fns[:40]})
+                            "functions": fns_all[:40],
+                            "function_count": len(fns_all)})
+        exports = []
+        exp_dir = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
+        if exp_dir and getattr(exp_dir, "symbols", None):
+            for sym in exp_dir.symbols:
+                snm = (sym.name.decode("ascii", "replace")
+                       if getattr(sym, "name", None) else f"ord_{getattr(sym, 'ordinal', 0)}")
+                exports.append({"name": snm, "ordinal": int(getattr(sym, "ordinal", 0) or 0),
+                                "rva": hex(int(getattr(sym, "address", 0) or 0))})
         sections = [{"name": s.Name.rstrip(b"\x00").decode("ascii", "replace"),
                      "size": s.Misc_VirtualSize,
+                     "raw_size": s.SizeOfRawData,
                      "entropy": round(s.get_entropy(), 2)} for s in pe.sections]
         has_sig = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]].VirtualAddress)
         is_dotnet = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]].VirtualAddress)
+        # General overlay detection (works for signed AND unsigned PEs!)
+        file_size = Path(sample).stat().st_size
+        sec_end = max(
+            (int(s.PointerToRawData or 0) + int(s.SizeOfRawData or 0)
+             for s in pe.sections),
+            default=0,
+        )
+        overlay_offset = sec_end if (sec_end > 0 and file_size > sec_end) else None
+        overlay_bytes = (file_size - sec_end) if overlay_offset is not None else 0
         post_cert_overlay_pe = None
         if has_sig:
             try:
                 sec_dd = pe.OPTIONAL_HEADER.DATA_DIRECTORY[
                     pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]]
                 cert_end = int(sec_dd.VirtualAddress or 0) + int(sec_dd.Size or 0)
-                sec_end = max(
-                    (int(s.PointerToRawData or 0) + int(s.SizeOfRawData or 0)
-                     for s in pe.sections),
-                    default=0,
-                )
                 raw_data = Path(sample).read_bytes()
                 scan_start = max(cert_end, sec_end)
                 if scan_start > 0 and len(raw_data) - scan_start > 1024:
@@ -425,14 +481,18 @@ def lief_parse(sample: str, timeout: int = 300) -> dict:
 
         info = {}
         try:
-            for fi in (pe.FileInfo or []):
-                for entry in fi:
+            for fi in (getattr(pe, "FileInfo", None) or []):
+                for entry in (fi if isinstance(fi, (list, tuple)) else [fi]):
                     if hasattr(entry, "StringTable"):
                         for st in entry.StringTable:
-                            info = {k.decode(): v.decode()
-                                    for k, v in (st.entries or {}).items()}
+                            for k, v in (st.entries or {}).items():
+                                dk = k.decode("utf-8", "replace") if isinstance(k, (bytes, bytearray)) else str(k)
+                                dv = v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
+                                if dv:
+                                    info[dk] = dv
         except Exception:
             pass
+        pe.close()
         return {"ok": True, "tool": "pefile",
                 "machine": hex(pe.FILE_HEADER.Machine),
                 "is_dotnet": is_dotnet,
@@ -440,9 +500,14 @@ def lief_parse(sample: str, timeout: int = 300) -> dict:
                 "entrypoint": pe.OPTIONAL_HEADER.AddressOfEntryPoint,
                 "imports": imports,
                 "import_dll_count": len(imports),
-                "import_function_count": sum(len(x.get("functions") or []) for x in imports),
+                "import_function_count": total_import_funcs,
+                "ordinal_import_count": ordinal_import_count,
+                "exports": exports[:40],
+                "export_count": len(exports),
                 "sections": sections,
                 "signed": has_sig,
+                "overlay_offset": overlay_offset,
+                "overlay_bytes": overlay_bytes,
                 "post_cert_overlay_pe": post_cert_overlay_pe,
                 "version_info": info,
                 "compile_ts": pe.FILE_HEADER.TimeDateStamp}
@@ -450,11 +515,60 @@ def lief_parse(sample: str, timeout: int = 300) -> dict:
         return {"ok": False, "error": str(e)[:200], "tool": "pefile"}
 
 
+def _parse_diec_detects(payload: dict) -> tuple[list[str], list[dict]]:
+    """Parse diec -j nested detects[].values[] schema cleanly.
+
+    Returns (display_names, structured_values). Unknown: Unknown entries are
+    filtered out so clean/unrecognized files produce detected=False.
+    """
+    names: list[str] = []
+    items: list[dict] = []
+    for block in (payload.get("detects") or []):
+        if not isinstance(block, dict):
+            continue
+        values = block.get("values")
+        if isinstance(values, list):
+            for v in values:
+                if not isinstance(v, dict):
+                    continue
+                vname = str(v.get("name") or "").strip()
+                vtype = str(v.get("type") or "").strip()
+                vver = str(v.get("version") or "").strip()
+                vstr = str(v.get("string") or "").strip()
+                if not vname and not vstr:
+                    continue
+                if vname.lower() == "unknown" and vtype.lower() == "unknown":
+                    continue
+                if vstr.lower() in ("unknown: unknown", "unknown"):
+                    continue
+                label = vstr or (f"{vtype}: {vname}" if vtype else vname)
+                if vver and vver not in label:
+                    label = f"{label}({vver})"
+                if label not in names:
+                    names.append(label)
+                items.append({
+                    "name": vname,
+                    "type": vtype,
+                    "version": vver,
+                    "string": vstr or label,
+                })
+        elif block.get("name"):
+            # Legacy flat shape fallback
+            bname = str(block.get("name")).strip()
+            if bname.lower() != "unknown":
+                if bname not in names:
+                    names.append(bname)
+                items.append({"name": bname, "type": str(block.get("type") or ""),
+                              "version": str(block.get("version") or ""),
+                              "string": bname})
+    return names, items
+
+
 def diec(sample: str, timeout: int = 300) -> dict:
     exe = DIEC_EXE
     if not exe or not exe.is_file():
         return _skipped("diec", "diec.exe not found (C:\\Tools\\die or PATH)")
-    rc, out, err = _run([str(exe), "-j", sample], timeout)
+    rc, out, err = _run([str(exe), "-j", "--heuristicscan", sample], timeout)
     if rc != 0:
         return {"ok": False, "error": (err or out)[-200:], "tool": "diec"}
     # diec prints a stderr-style banner ("[!] Heuristic scan...") before the
@@ -464,9 +578,11 @@ def diec(sample: str, timeout: int = 300) -> dict:
         return {"ok": False, "error": "diec non-JSON", "tool": "diec"}
     try:
         d = json.loads(out[start:])
-        detects = (d.get("detects") or [])
-        names = [x.get("name") for x in detects if x.get("name")][:10]
-        return {"ok": True, "tool": "diec", "detects": names}
+        names, items = _parse_diec_detects(d)
+        return {"ok": True, "tool": "diec",
+                "detected": bool(names),
+                "detects": names[:20],
+                "values": items[:20]}
     except json.JSONDecodeError:
         return {"ok": False, "error": "diec non-JSON", "tool": "diec"}
 
@@ -475,7 +591,8 @@ def ilspy(sample: str, timeout: int = 600) -> dict:
     exe = Path(ILSPY) if ILSPY else None
     if not exe or not exe.is_file():
         return _skipped("ilspycmd", "ilspycmd not installed (dotnet tool or C:\\Tools\\ilspycmd)")
-    rc, out, err = _run([str(exe), sample, "-lc", "20"], timeout)
+    # ilspycmd v11 (System.CommandLine) removed deprecated -lc flag.
+    rc, out, err = _run([str(exe), sample], timeout)
     if rc != 0:
         return {"ok": False, "error": (err or out)[-200:], "tool": "ilspy"}
     text = out
@@ -674,22 +791,19 @@ def yarascan(sample: str, timeout: int = 600) -> dict:
                 "reason_code": "curated_rules_missing",
                 "tool": "yarascan", "hits": [],
                 "skipped": "no rules staged in C:\\Tools\\yara-rules (operator adds curated sets)"}
-    # Scan per-file: one bad rule must never kill the whole batch.
-    # JSON + matched patterns: classify each match as high-signal
-    # (family-distinctive) or generic (common API/DLL/DOS-stub noise).
+    # Batch scan FIRST (1 yr.exe invocation instead of 60!). If a single bad
+    # rule causes the batch to fail, fall back to per-file scanning so one bad
+    # rule never kills the whole ruleset.
     hits: list[str] = []
+    seen_rules: set[str] = set()
     high: list[str] = []
     generic: list[str] = []
     packer: list[str] = []
     auto_gen: list[str] = []
     detail: dict = {}
     bad = 0
-    for rf in yar_files:
-        rc, out, err = _run([yr, "scan", "-o", "json", "-s=120",
-                             str(rf), sample], min(120, timeout))
-        if rc != 0:
-            bad += 1
-            continue
+
+    def _record_yara_out(out: str) -> None:
         parsed = None
         try:
             parsed = json.loads(out or "")
@@ -700,8 +814,9 @@ def yarascan(sample: str, timeout: int = 600) -> dict:
                 if not isinstance(m, dict):
                     continue
                 rule = str(m.get("rule") or "").strip()
-                if not rule or rule in hits:
+                if not rule or rule in seen_rules:
                     continue
+                seen_rules.add(rule)
                 hits.append(f"{rule} {sample}")
                 matched = [str(s.get("match") or "")
                            for s in (m.get("strings") or [])
@@ -709,38 +824,58 @@ def yarascan(sample: str, timeout: int = 600) -> dict:
                 if matched:
                     detail[rule] = [t[:60] for t in matched[:4]]
                 if _packer_rule(rule):
-                    # packer/compressor family (or auto-gen packer rule) -
-                    # packed legit binaries hit these constantly
                     packer.append(rule)
                 elif str(rule).startswith("CADRE_v2_"):
-                    # auto-generated CADRE rules are LEADS, never proof: their
-                    # literal sets routinely match legitimate tooling
                     auto_gen.append(rule)
                 elif not matched or _specific_match(matched):
-                    high.append(rule)   # no printed strings (hex/imphash/pe) = specific
+                    high.append(rule)
                 else:
                     generic.append(rule)
-                if len(hits) >= 40:
-                    break
         else:
-            # text fallback (older yr builds) — names only, treated as
-            # evidence-only until specificity can be classified
             for line in (out or "").splitlines():
                 line = line.strip()
-                if line and line not in hits:
-                    hits.append(line)
-                    generic.append(line.split()[0])
-                if len(hits) >= 40:
-                    break
-        if len(hits) >= 40:
-            break
-    return {"ok": True, "tool": "yarascan", "hits": hits[:40],
-            "high_signal": high[:40], "generic": generic[:40],
-            "packer_signal": packer[:40],
-            "auto_generated": auto_gen[:40],
+                if not line:
+                    continue
+                rname = line.split()[0]
+                if rname in seen_rules:
+                    continue
+                seen_rules.add(rname)
+                hits.append(line)
+                generic.append(rname)
+
+    rc_b, out_b, _err_b = _run(
+        [yr, "scan", "-o", "json", "-s=120", *(str(rf) for rf in yar_files), sample],
+        min(180, timeout),
+    )
+    if rc_b == 0:
+        _record_yara_out(out_b)
+    else:
+        for rf in yar_files:
+            rc, out, err = _run([yr, "scan", "-o", "json", "-s=120",
+                                 str(rf), sample], min(120, timeout))
+            if rc != 0:
+                bad += 1
+                continue
+            _record_yara_out(out)
+    return {"ok": True, "tool": "yarascan", "hits": hits[:100],
+            "high_signal": high[:100], "generic": generic[:100],
+            "packer_signal": packer[:100],
+            "auto_generated": auto_gen[:100],
             "match_detail": detail,
             "total": len(hits), "rules_scanned": len(yar_files),
             "rules_failed": bad}
+
+
+def _is_string_noise(s: str) -> bool:
+    """Filter x64 function-prologue opcode soup and DOS-stub boilerplate."""
+    low = s.lower()
+    if "this program cannot be run in dos mode" in low:
+        return True
+    if re.fullmatch(r"[A-Z0-9$@\s_\\]{8,}", s) and re.search(r"(?:UVW|AVAW|ATAVA|SUVW|AWAV|WATAU)", s):
+        return True
+    if re.fullmatch(r"[A-Z]{8,}", s) and not any(v in s for v in "AEIOU"):
+        return True
+    return False
 
 
 def strings(sample: str, timeout: int = 300) -> dict:
@@ -750,7 +885,7 @@ def strings(sample: str, timeout: int = 300) -> dict:
     rc, out, err = _run([str(exe), "-accepteula", "-nobanner", "-n", "8", sample],
                         timeout)
     lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
-    interesting = [l for l in lines if len(l) >= 8][:80]
+    interesting = [l for l in lines if len(l) >= 8 and not _is_string_noise(l)][:80]
     return {"ok": True, "tool": "strings", "total": len(lines),
             "strings": interesting}
 
@@ -797,6 +932,18 @@ def pe_import_signals(sample: str, timeout: int = 300) -> dict:
     """PE import table high-signal API map (pefile). NOT capa — never label
     as capa. Verbatim port of RevAI v2_lib.pe_import_signals."""
     t0 = time.time()
+    try:
+        if Path(sample).read_bytes()[:2] != b"MZ":
+            return {"ok": False, "status": "not_applicable",
+                    "reason_code": "input_not_pe",
+                    "skipped": "not_applicable: not a PE file",
+                    "tool": "pe_import_signals", "engine": "pe_imports",
+                    "signal_count": 0, "signals": [],
+                    "strong_signals": [], "strong_count": 0}
+    except OSError as e:
+        return {"ok": False, "error": f"pe_import_signals failed: {e}",
+                "engine": "pe_imports", "signal_count": 0, "signals": [],
+                "strong_signals": [], "strong_count": 0}
     imports_seen: list[str] = []
     try:
         import pefile
@@ -882,40 +1029,109 @@ def kesakode_offline(sample: str, timeout: int = 600) -> dict:
             "error": (err or out)[-300:] or "no JSON from malcat_kesakode.py"}
 
 
+_KNOWN_TOOL_FILENAMES = frozenset({
+    "procmon.exe", "procmon64.exe", "procexp.exe", "procexp64.exe",
+    "autoruns.exe", "autorunsc.exe", "tcpview.exe", "portmon.exe",
+    "vmmap.exe", "rammap.exe", "sigcheck.exe", "sigcheck64.exe",
+    "strings.exe", "strings64.exe", "sysmon.exe", "sysmon64.exe",
+    "processhacker.exe", "systeminformer.exe", "procdump.exe", "procdump64.exe",
+    "dumpit.exe", "winpmem.exe", "pe-sieve.exe", "hollows_hunter.exe",
+    "wireshark.exe", "tshark.exe", "networkminer.exe", "fiddler.exe",
+    "fakenet.exe", "nmap.exe", "hashcat.exe", "ida.exe", "ida64.exe",
+    "x64dbg.exe", "x32dbg.exe", "windbg.exe", "dnspy.exe", "de4dot.exe",
+    "pestudio.exe", "pe-bear.exe", "die.exe", "diec.exe", "capa.exe",
+    "floss.exe", "yara.exe", "yr.exe", "exiftool.exe", "kape.exe",
+    "evtxecmd.exe", "recmd.exe", "mftecmd.exe", "amcacheparser.exe",
+    "srumecmd.exe", "bstrings.exe", "jlcmd.exe", "lecmd.exe",
+})
+
+# Strict multi-word or unambiguous product banners only (NEVER short substrings
+# like "nmap", "capa", "dfir", "die ", "soc " which match UnmapViewOfFile,
+# FindFirstFileExW, and "capabilities").
+_STRICT_TOOL_BANNERS = (
+    "sysinternals", "process explorer", "process monitor", "process hacker",
+    "system informer", "detect it easy", "john the ripper", "magnet forensics",
+    "ftk imager", "hollows_hunter", "pe-sieve", "ida professional",
+    "binary ninja", "wireshark", "networkminer", "amcacheparser",
+    "incident response", "malware analysis", "threat hunting",
+)
+
+
+def _extract_pdb_path(pe) -> str:
+    """Extract CodeView PDB path from IMAGE_DIRECTORY_ENTRY_DEBUG if present."""
+    try:
+        for dbg in (getattr(pe, "DIRECTORY_ENTRY_DEBUG", None) or []):
+            ent = getattr(dbg, "entry", None)
+            if ent is not None and hasattr(ent, "PdbFileName"):
+                raw = ent.PdbFileName or b""
+                if isinstance(raw, (bytes, bytearray)):
+                    return raw.rstrip(b"\x00").decode("utf-8", "replace")
+                return str(raw)
+    except Exception:
+        pass
+    return ""
+
+
+def _match_word_bounded(marker: str, text: str) -> bool:
+    return bool(re.search(rf"(?<![a-z0-9_]){re.escape(marker.strip())}(?![a-z0-9_])", text))
+
+
 def threat_intel(sample: str, timeout: int = 120) -> dict:
-    """Known-tool / publisher identification for triage (offline)."""
+    """Known-tool / publisher identification for triage (offline).
+
+    Matches ONLY structured identity evidence: Authenticode signer/publisher,
+    PE VersionInfo fields, PDB path / exact executable filename, or strict
+    word-bounded product banners inside structured metadata. Never scans raw
+    binary bytes for short substrings (which matched UnmapViewOfFile /
+    FindFirstFileExW / "capabilities" and poisoned verdicts!).
+    """
     from pathlib import Path as _P
     t0 = time.time()
     out: dict = {"ok": True, "tool": "threat_intel", "known_tool": False,
                  "vendor": None, "publisher_markers": [],
                  "tool_markers": [], "signer": "", "signed": False,
-                 "is_dotnet": False, "kesakode": None, "reasons": []}
+                 "is_dotnet": False, "kesakode": None, "reasons": [],
+                 "version_info": {}, "pdb_path": ""}
+    vi_fields: dict[str, str] = {}
+    pdb_path = ""
+    is_pe = False
     try:
-        import pefile
-        pe = pefile.PE(sample, fast_load=True)
-        pe.parse_data_directories(
-            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"],
-                         pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]])
-        out["signed"] = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[
-            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]].VirtualAddress)
-        out["is_dotnet"] = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[
-            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]].VirtualAddress)
-        vi = []
+        is_pe = _P(sample).read_bytes()[:2] == b"MZ"
+    except OSError:
+        pass
+    if is_pe:
         try:
-            for fi in (pe.FileInfo or []):
-                for entry in fi:
+            import pefile
+            pe = pefile.PE(sample, fast_load=True)
+            pe.parse_data_directories(
+                directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"],
+                             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"],
+                             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"],
+                             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]])
+            out["signed"] = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]].VirtualAddress)
+            out["is_dotnet"] = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]].VirtualAddress)
+            for fi in (getattr(pe, "FileInfo", None) or []):
+                for entry in (fi if isinstance(fi, (list, tuple)) else [fi]):
                     if hasattr(entry, "StringTable"):
                         for st in entry.StringTable:
-                            vi.extend([v.decode(errors="replace")
-                                       for v in (st.entries or {}).values()])
-        except Exception:
-            pass
-        pe.close()
-        vi_text = " ".join(vi).lower()
-        out["version_info_keys_found"] = bool(vi)
-    except Exception as e:
-        out["pe_error"] = str(e)[:120]
-        vi_text = ""
+                            for k, v in (st.entries or {}).items():
+                                dk = k.decode("utf-8", "replace") if isinstance(k, (bytes, bytearray)) else str(k)
+                                dv = v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
+                                if dv:
+                                    vi_fields[dk] = dv
+            pdb_path = _extract_pdb_path(pe)
+            pe.close()
+        except Exception as e:
+            out["pe_error"] = str(e)[:120]
+    else:
+        out["non_pe"] = True
+
+    out["version_info"] = vi_fields
+    out["version_info_keys_found"] = bool(vi_fields)
+    out["pdb_path"] = pdb_path
+
     if out["signed"]:
         try:
             ps = ("(Get-AuthenticodeSignature -LiteralPath "
@@ -924,24 +1140,42 @@ def threat_intel(sample: str, timeout: int = 120) -> dict:
             out["signer"] = (r[1] or "").strip()
         except Exception:
             pass
-    text = ""
-    try:
-        with _P(sample).open("rb") as fh:
-            text = fh.read(4 * 1024 * 1024).decode("latin-1", "ignore").lower()
-    except OSError:
-        pass
-    hay = text + " " + vi_text + " " + (out["signer"] or "").lower()
-    out["publisher_markers"] = sorted({m for m in _PUBLISHER_MARKERS if m in hay})[:6]
-    out["tool_markers"] = sorted({m.strip() for m in _SECURITY_TOOL_MARKERS if m in hay})[:8]
+
+    identity_keys = ("ProductName", "CompanyName", "OriginalFilename",
+                     "InternalName", "FileDescription")
+    vi_identity_text = " ".join(vi_fields.get(k, "") for k in identity_keys).lower()
+    orig_fname = vi_fields.get("OriginalFilename", "").strip().lower()
+    sample_fname = _P(sample).name.lower()
+    pdb_low = pdb_path.lower()
+    signer_low = (out["signer"] or "").lower()
+
+    meta_hay = " ".join(p for p in (vi_identity_text, pdb_low, signer_low) if p)
+    out["publisher_markers"] = sorted(
+        {m for m in _PUBLISHER_MARKERS if _match_word_bounded(m, signer_low + " " + vi_identity_text)}
+    )[:6]
+    tool_hits = {m for m in _STRICT_TOOL_BANNERS if _match_word_bounded(m, meta_hay)}
+    if sample_fname in _KNOWN_TOOL_FILENAMES:
+        tool_hits.add(sample_fname)
+    if orig_fname and orig_fname in _KNOWN_TOOL_FILENAMES:
+        tool_hits.add(orig_fname)
+    # Also allow exact tool stem in VersionInfo ProductName / InternalName / PDB basename
+    pdb_base = _P(pdb_path.replace("\\", "/")).name.lower() if pdb_path else ""
+    if pdb_base:
+        for tfn in _KNOWN_TOOL_FILENAMES:
+            stem = tfn.removesuffix(".exe")
+            if pdb_base == f"{stem}.pdb":
+                tool_hits.add(tfn)
+    out["tool_markers"] = sorted(tool_hits)[:8]
+
     if out["signer"]:
         out["vendor"] = out["signer"].split("CN=")[-1].split(",")[0][:60]
-    # known tool when: signed by a known publisher OR strong security-tool markers
-    if any(m in (out["signer"] or "").lower() for m in _PUBLISHER_MARKERS):
+    # known tool ONLY when: signed by a known publisher OR structured tool identity match
+    if any(_match_word_bounded(m, signer_low) for m in _PUBLISHER_MARKERS):
         out["known_tool"] = True
         out["reasons"].append(f"signed by known vendor: {out['vendor']}")
     elif out["tool_markers"]:
         out["known_tool"] = True
-        out["reasons"].append("security-tool markers: " +
+        out["reasons"].append("structured security-tool identity: " +
                               ", ".join(out["tool_markers"][:4]))
     out["duration_s"] = round(time.time() - t0, 2)
     return out
@@ -1170,6 +1404,16 @@ def api_hash_resolver(sample: str, timeout: int = 300) -> dict:
     t0 = time.time()
     deadline = time.monotonic() + max(0.05, float(timeout or 0))
     try:
+        if Path(sample).read_bytes()[:2] != b"MZ":
+            return {"ok": False, "status": "not_applicable",
+                    "reason_code": "input_not_pe",
+                    "skipped": "not_applicable: not a PE file",
+                    "tool": "api_hash_resolver", "signal": False,
+                    "match_count": 0, "functions": []}
+    except OSError as e:
+        return {"ok": False, "error": f"api_hash_resolver: {e}",
+                "tool": "api_hash_resolver"}
+    try:
         import pefile
         pe = pefile.PE(sample, fast_load=True)
         target = b""
@@ -1261,64 +1505,84 @@ def signature_match(func_name: str = "", imports: list | None = None,
             continue
         for path in sorted(d.glob("*.json")):
             try:
-                data = json.loads(path.read_text())
-                entries.extend(data.get("signatures", []))
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                for ent in data.get("signatures", []):
+                    if isinstance(ent, dict):
+                        ent_copy = dict(ent)
+                        ent_copy["_src_db"] = path.name
+                        entries.append(ent_copy)
             except Exception:
                 continue
     if not entries:
         return {"matched": False, "error": "no signature DBs found"}
     imports_set = set(imports or [])
     strings_set = {s.lower() for s in (strings or [])}
-    constants_set = set(constants or [])
+    constants_set = set()
+    for c in (constants or []):
+        try:
+            constants_set.add(int(c, 16) if isinstance(c, str) else int(c))
+        except (ValueError, TypeError):
+            continue
     threshold = 0.80
     best = None
-    best_src = "unknown"
     for entry in entries:
-        path = entry.get("_src_db", "")
+        src_db = entry.get("_src_db", "unknown")
         ind = entry.get("indicators", {})
         heur = entry.get("heuristics", {})
-        score = 0.0
-        hits = []
         min_size, max_size = ind.get("min_size"), ind.get("max_size")
-        if min_size is not None and size < min_size:
+        if min_size is not None and size and size < min_size:
             continue
-        if max_size is not None and size > max_size:
+        if max_size is not None and size and size > max_size:
             continue
+        # Normalize score over indicator categories actually defined on this
+        # entry so single-category entries (e.g. winapi.json 42/42 and most of
+        # crypto.json) are not mathematically capped below threshold=0.80.
+        defined_weight = 0.0
+        achieved_weight = 0.0
+        hits = []
         ext = ind.get("external_symbol_contains", [])
-        if ext and any(any(p.lower() in imp.lower() for p in ext)
-                       for imp in imports_set):
-            score += 0.45
-            hits.append("external_symbol")
+        if ext:
+            defined_weight += 0.45
+            if any(any(p.lower() in imp.lower() for p in ext)
+                   for imp in imports_set):
+                achieved_weight += 0.45
+                hits.append("external_symbol")
         want_strings = {s.lower() for s in ind.get("string_refs", [])}
-        if want_strings and strings_set & want_strings:
-            score += 0.35
-            hits.append("string_ref")
-        # constants_hex: AES S-box style constants, compared as ints
+        if want_strings:
+            defined_weight += 0.35
+            if strings_set & want_strings:
+                achieved_weight += 0.35
+                hits.append("string_ref")
         want_hex = ind.get("constants_hex", [])
-        for h in want_hex:
-            try:
-                val = int(h, 16)
-                if val in constants_set:
-                    score += 0.20
-                    hits.append(f"constant_{h}")
-                    break
-            except ValueError:
-                continue
-        # Heuristic adjustments (RevAI semantics)
+        if want_hex:
+            defined_weight += 0.20
+            for h in want_hex:
+                try:
+                    val = int(h, 16)
+                    if val in constants_set:
+                        achieved_weight += 0.20
+                        hits.append(f"constant_{h}")
+                        break
+                except ValueError:
+                    continue
+        if not hits or defined_weight <= 0.0:
+            continue
+        score = (achieved_weight / defined_weight) * float(entry.get("score", 0.85))
+        # Heuristic bonuses when available
         if heur.get("cyclomatic_max") is not None:
-            score += 0.10
+            score += 0.05
         if heur.get("call_out_max") is not None:
-            score += 0.10
+            score += 0.05
         h_str = {s.lower() for s in heur.get("string_hints", [])}
         if h_str and strings_set & h_str:
             score += 0.10
-        score = min(score, entry.get("score", 0.85))
+        score = min(score, float(entry.get("score", 0.85)))
         if score >= threshold and (best is None or score > best["score"]):
             import re as _re
             canonical = _re.sub(r"[^A-Za-z0-9_]", "_", entry["name"])
             best = {"matched": True, "name": canonical,
                     "score": round(score, 3), "matched_rules": hits,
-                    "notes": ind.get("notes", ""), "source_db": best_src}
+                    "notes": ind.get("notes", ""), "source_db": src_db}
     return best or {"matched": False}
 
 
@@ -1331,8 +1595,8 @@ def xor_string_search(sample: str, max_results: int = 30,
         data = Path(sample).read_bytes()
     except OSError as e:
         return {"ok": False, "error": f"file not found: {e}", "candidates": []}
-    if len(data) > 8 * 1024 * 1024:
-        data = data[:8 * 1024 * 1024]  # cap scan window
+    if len(data) > 2 * 1024 * 1024:
+        data = data[:2 * 1024 * 1024]  # bounded 2 MB scan window (avoids 36s+ stalls on Rust)
     candidates: list[dict] = []
     printable = set(range(0x20, 0x7F))
     is_pe_file = data[:2] == b"MZ"
@@ -1424,34 +1688,35 @@ def xor_string_search(sample: str, max_results: int = 30,
             if not _has_strong_ind and raw_printable / len(raw_slice) >= 0.75:
                 return False
             return True
-        # Strict readable English/identifier gate for non-indicator strings.
-        if len(s_stripped) < 12:
+        # Non-indicator fallback requires high-confidence readable English word
+        # structure (eliminates gibberish like 'hkinkiihiiihlc' on clean /usr/bin/ls).
+        if len(s_stripped) < 16:
             return False
-        if re.search(r"(.)\1{3,}", s_stripped):
+        if re.search(r"(.)\1{2,}", s_stripped):
             return False
         if not _clean_readable_re.match(s_stripped):
             return False
         if any(c in _rare_punct_chars for c in s_stripped):
             return False
         letters_or_spaces = sum(1 for c in s_stripped if c.isalpha() or c == " ")
-        if letters_or_spaces / len(s_stripped) < 0.80:
+        if letters_or_spaces / len(s_stripped) < 0.85:
             return False
         alpha_chars = [c for c in s_stripped if c.isalpha()]
-        if len(alpha_chars) < 8:
+        if len(alpha_chars) < 12:
+            return False
+        # Require at least one space OR clear CamelCase/underscore token separation
+        if " " not in s_stripped and "_" not in s_stripped and not re.search(r"[a-z][A-Z]", s_stripped):
             return False
         vowel_ratio = sum(1 for c in alpha_chars if c in _vowels) / len(alpha_chars)
-        if not (0.18 <= vowel_ratio <= 0.65):
+        if not (0.25 <= vowel_ratio <= 0.55):
             return False
-        # Reject high-entropy pseudo-word collisions (e.g. 'zeqrzdqw...',
-        # 'qnzoqoznqn...') that lack natural English/identifier structure.
         alpha_low = "".join(c.lower() for c in alpha_chars)
-        if re.search(r"[bcdfghjklmnpqrstvwxyz]{5,}", alpha_low):
+        if re.search(r"[bcdfghjklmnpqrstvwxyz]{4,}", alpha_low):
             return False
-        if len(re.findall(r"q(?!u)", alpha_low)) >= 2:
+        if len(re.findall(r"q(?!u)", alpha_low)) >= 1:
             return False
-        # Reject repetitive 2-char/3-char byte-pattern artifacts
         grams = [alpha_low[i:i + 3] for i in range(max(0, len(alpha_low) - 2))]
-        if grams and (len(set(grams)) / len(grams)) < 0.65:
+        if grams and (len(set(grams)) / len(grams)) < 0.75:
             return False
         return _has_consistent_word(s_stripped)
 
@@ -1533,7 +1798,7 @@ def xor_string_search(sample: str, max_results: int = 30,
 
 
 def olevba_analyze(sample: str, timeout: int = 120) -> dict:
-    """VBA macro extraction (oletools/olevba)."""
+    """VBA / XLM macro and Office container analysis (oletools/olevba)."""
     try:
         magic = Path(sample).read_bytes()[:8]
     except OSError as e:
@@ -1546,79 +1811,285 @@ def olevba_analyze(sample: str, timeout: int = 120) -> dict:
     if importlib.util.find_spec("oletools") is None:
         return _skipped("olevba", "oletools not installed")
     exe = Path(PY).parent / "Scripts" / "olevba.exe"
-    cmd = ([str(exe), "--decode", "-c", sample] if exe.is_file()
-           else [PY, "-m", "oletools.olevba", "--decode", "-c", sample])
+    cmd = ([str(exe), "--decode", sample] if exe.is_file()
+           else [PY, "-m", "oletools.olevba", "--decode", sample])
     rc, out, err = _run(cmd, timeout)
-    macros = []
-    for line in (out or "").splitlines()[:200]:
-        low = line.lower()
-        if any(k in low for k in ("autoexec", "document_open", "auto_open",
-                                  "shell", "createobject", "wscript",
-                                  "powershell", "auto_")):
-            if line.strip() and not line.startswith("+"):
-                macros.append(line.strip()[:200])
-    return {"ok": rc == 0, "tool": "olevba", "is_office_doc": True,
-            "macros": macros, "returncode": rc}
+    combined = (out or "") + ("\n" + err if err else "")
+    low_all = combined.lower()
+    has_filepass = "filepass" in low_all or "encrypted" in low_all or "password" in low_all
+    has_xlm_macro = "xlm_macro" in low_all or "excel 4.0" in low_all or "xlm macro" in low_all
+    hidden_sheets: list[str] = []
+    macros: list[str] = []
+    summary_flags: list[str] = []
+    iocs_found: list[str] = []
+    kw_set = ("autoexec", "document_open", "auto_open", "shell",
+              "createobject", "wscript", "powershell", "auto_",
+              "exec", "formula", "urlmon", "urldownloadtofile",
+              "call", "register", "char(", "run(")
+    for line in combined.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if "boundsheet" in low and "hidden" in low:
+            hidden_sheets.append(s[:200])
+        elif s.startswith("|") and not s.startswith("|--"):
+            parts = [p.strip() for p in s.strip("|").split("|")]
+            if len(parts) >= 2 and parts[0].lower() in (
+                    "autoexec", "suspicious", "ioc", "hex string",
+                    "base64 string", "dridex string", "vba obfuscated"):
+                summary_flags.append(f"{parts[0]}: {parts[1]}"[:180])
+                if parts[0].lower() == "ioc":
+                    iocs_found.append(parts[1][:180])
+        if any(k in low for k in kw_set) and not s.startswith("+"):
+            if len(macros) < 80:
+                macros.append(s[:220])
+    # Extract URLs from raw olevba output as well
+    for u in re.findall(r"https?://[^\s\"'<>|]{6,200}", combined, re.I):
+        if u not in iocs_found:
+            iocs_found.append(u[:200])
+    is_suspicious = bool(
+        has_filepass or has_xlm_macro or hidden_sheets
+        or summary_flags or macros or (rc != 0)
+    )
+    return {
+        "ok": True,
+        "tool": "olevba",
+        "is_office_doc": True,
+        "is_suspicious": is_suspicious,
+        "has_filepass": has_filepass,
+        "has_xlm_macro": has_xlm_macro,
+        "hidden_sheets": hidden_sheets[:20],
+        "summary_flags": summary_flags[:40],
+        "iocs": iocs_found[:30],
+        "macros": macros[:80],
+        "macro_excerpt": (out or "")[:4000],
+        "returncode": rc,
+    }
+
+
+def _scan_pdf_structure(raw: bytes) -> tuple[dict[str, int], list[str], list[str]]:
+    """Pure-Python PDF structural counter + URI/JS extractor (pdfid equivalent)."""
+    element_tokens = (
+        "/Obj", "/Endobj", "/Stream", "/Endstream", "/Page",
+        "/Encrypt", "/ObjStm", "/JS", "/JavaScript", "/AA",
+        "/OpenAction", "/AcroForm", "/JBIG2Decode", "/RichMedia",
+        "/Launch", "/EmbeddedFile", "/XFA", "/URI",
+    )
+    elements: dict[str, int] = {}
+    # Count exact PDF name tokens (word-bounded so /Page doesn't match /Pages)
+    elements["/Obj"] = len(re.findall(rb"\b\d+\s+\d+\s+obj\b", raw))
+    elements["/Endobj"] = len(re.findall(rb"\bendobj\b", raw))
+    elements["/Stream"] = len(re.findall(rb"\bstream(?:\r?\n)", raw))
+    elements["/Endstream"] = len(re.findall(rb"\bendstream\b", raw))
+    elements["/Page"] = len(re.findall(rb"/Type\s*/Page(?![sA-Za-z0-9])", raw))
+    for tok in element_tokens[5:]:
+        elements[tok] = len(re.findall(re.escape(tok.encode("ascii")) + rb"(?![A-Za-z0-9])", raw))
+    urls = [
+        u.decode("ascii", "ignore").rstrip(".,;)>\x00]")
+        for u in dict.fromkeys(re.findall(rb"https?://[^\s\"'<>()\[\]]{6,240}", raw, re.I))
+    ][:40]
+    js_markers: list[str] = []
+    for m in re.finditer(rb"/(?:JS|JavaScript)\s*(\([^)]{1,200}\)|<[^>]{1,200}>)", raw):
+        js_markers.append(m.group(0).decode("latin-1", "replace")[:200])
+        if len(js_markers) >= 10:
+            break
+    return elements, urls, js_markers
 
 
 def peepdf_analyze(sample: str, timeout: int = 120) -> dict:
-    """PDF analysis: pdfid element counts/flags + pypdf JS/object extraction.
-    (jesparza peepdf.py is Python-2-only; this gives the same evidence —
-    JS markers, suspicious objects, embedded files — via maintained tools.)"""
-    magic = Path(sample).read_bytes()[:5] if Path(sample).is_file() else b""
-    if magic != b"%PDF-":
+    """PDF analysis: pdfid (when installed) + pure-Python structural parser
+    + pypdf action/annotation/attachment extraction. Never returns silent
+    empty ok=True when pdfid.py is absent."""
+    p = Path(sample)
+    raw = p.read_bytes() if p.is_file() else b""
+    if raw[:5] != b"%PDF-":
         return {"ok": True, "tool": "peepdf", "is_pdf": False}
     flags: list[str] = []
-    elements: dict = {}
-    # 1. pdfid.py (DidierStevens, Py3) — element counts
+    elements: dict[str, int] = {}
+    parser_used = "builtin_pdf_scanner"
+    # 1. pdfid.py (DidierStevens, Py3) when present
     pdfid = Path(r"C:\Tools\peepdf\pdfid.py")
     if pdfid.is_file():
         rc, out, err = _run([PY, str(pdfid), sample], timeout)
-        # pdfid format: " /Name              <count>" (whitespace, no colon)
-        for line in (out or "").splitlines():
-            s = line.strip()
-            if s.startswith("/") and " " in s:
-                parts = s.split()
-                if len(parts) >= 2:
-                    try:
-                        elements[parts[0]] = int(parts[-1])
-                    except ValueError:
-                        pass
-        for name, flag in (("/JS", "JavaScript"), ("/JavaScript", "JavaScript"),
-                           ("/OpenAction", "OpenAction"), ("/Launch", "Launch"),
-                           ("/EmbeddedFile", "EmbeddedFile"),
-                           ("/AcroForm", "AcroForm"), ("/RichMedia", "RichMedia"),
-                           ("/ObjStm", "ObjStm"), ("/XFA", "XFA")):
-            if elements.get(name, 0) > 0:
-                flags.append(flag)
-    # 2. pypdf — JS + embedded files (best-effort)
-    js_markers: list[str] = []
+        if rc == 0:
+            parser_used = "pdfid+builtin"
+            for line in (out or "").splitlines():
+                s = line.strip()
+                if s.startswith("/") and " " in s:
+                    parts = s.split()
+                    if len(parts) >= 2:
+                        try:
+                            elements[parts[0]] = int(parts[-1])
+                        except ValueError:
+                            pass
+    # 2. Always augment with built-in structural scan (fills missing counts & URIs)
+    builtin_elems, raw_urls, raw_js = _scan_pdf_structure(raw)
+    for k, v in builtin_elems.items():
+        if k not in elements or elements[k] == 0:
+            elements[k] = v
+    urls: list[str] = list(raw_urls)
+    js_markers: list[str] = list(raw_js)
     embedded: list[str] = []
+    # 3. pypdf — catalog /OpenAction /AA /Names + page annotations /URI /JS + attachments
     try:
         import importlib.util
         if importlib.util.find_spec("pypdf") is not None:
             from pypdf import PdfReader
             reader = PdfReader(sample)
-            for i, page in enumerate(reader.pages[:10]):
+            root = getattr(reader, "trailer", {}).get("/Root") if getattr(reader, "trailer", None) else None
+            if root is not None:
                 try:
-                    for annot in (page.get("/Annots") or [])[:10]:
+                    root_obj = root.get_object()
+                    for key, flag in (("/OpenAction", "OpenAction"), ("/AA", "AA"), ("/AcroForm", "AcroForm")):
+                        if root_obj.get(key) is not None and flag not in flags:
+                            flags.append(flag)
+                            elements[key] = max(elements.get(key, 0), 1)
+                except Exception:
+                    pass
+            for page in reader.pages[:20]:
+                try:
+                    for annot in (page.get("/Annots") or [])[:25]:
                         o = annot.get_object()
                         js = o.get("/JS")
                         if js:
                             js_markers.append(str(js)[:200])
+                        act = o.get("/A")
+                        if act is not None:
+                            ao = act.get_object()
+                            uri = ao.get("/URI")
+                            if uri:
+                                us = str(uri).strip()
+                                if us and us not in urls:
+                                    urls.append(us[:240])
+                            if ao.get("/JS") and str(ao.get("/JS"))[:200] not in js_markers:
+                                js_markers.append(str(ao.get("/JS"))[:200])
                 except Exception:
                     continue
             try:
-                for name in (reader.attachments or {})[:10]:
+                for name in list((reader.attachments or {}).keys())[:10]:
                     embedded.append(str(name)[:120])
             except Exception:
                 pass
     except Exception:
         pass
-    return {"ok": True, "tool": "peepdf", "is_pdf": True,
-            "elements": elements, "flags": flags,
-            "is_suspicious": bool(flags or js_markers),
-            "js_markers": js_markers[:10], "embedded": embedded[:10]}
+    for name, flag in (("/JS", "JavaScript"), ("/JavaScript", "JavaScript"),
+                       ("/AA", "AA"), ("/OpenAction", "OpenAction"),
+                       ("/Launch", "Launch"), ("/EmbeddedFile", "EmbeddedFile"),
+                       ("/AcroForm", "AcroForm"), ("/RichMedia", "RichMedia"),
+                       ("/ObjStm", "ObjStm"), ("/XFA", "XFA"), ("/URI", "URI")):
+        if elements.get(name, 0) > 0 and flag not in flags:
+            flags.append(flag)
+    if urls and "URI" not in flags:
+        flags.append("URI")
+    return {
+        "ok": True,
+        "tool": "peepdf",
+        "is_pdf": True,
+        "parser": parser_used,
+        "elements": elements,
+        "flags": flags,
+        "urls": list(dict.fromkeys(urls))[:40],
+        "is_suspicious": bool(flags or js_markers or urls or embedded),
+        "js_markers": list(dict.fromkeys(js_markers))[:10],
+        "embedded": embedded[:10],
+    }
+
+
+def _extract_speakeasy_summary(report: dict, fallback_base=None) -> dict:
+    """Normalize Speakeasy v1 (`entry_points`) AND v2/3+ (`runs`/`processes`)
+    reports, recursively flattening nested `strings` dicts."""
+    def _flatten_strings(obj, out: list[str], limit: int = 40) -> None:
+        if len(out) >= limit:
+            return
+        if isinstance(obj, str):
+            s = obj.strip()
+            if s and s not in out:
+                out.append(s[:200])
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                _flatten_strings(v, out, limit)
+                if len(out) >= limit:
+                    break
+        elif isinstance(obj, list):
+            for v in obj:
+                _flatten_strings(v, out, limit)
+                if len(out) >= limit:
+                    break
+
+    def _norm_api(item):
+        if isinstance(item, dict):
+            return {
+                "api_name": item.get("api_name") or item.get("name") or item.get("api"),
+                "args": (item.get("args") or [])[:4],
+                "ret_val": item.get("ret_val"),
+            }
+        return str(item)
+
+    api_calls: list = []
+    key_events: list = []
+    strings_out: list[str] = []
+    errors_out: list = []
+    total_api_count = 0
+    entry_point = report.get("entry_point")
+    module_base = report.get("module_base") or fallback_base
+    entry_points_run = 0
+
+    # Speakeasy v2/3+ schema: top-level `runs` (and optional `processes`)
+    runs = [r for r in (report.get("runs") or []) if isinstance(r, dict)]
+    if not runs:
+        runs = [e for e in (report.get("entry_points") or []) if isinstance(e, dict)]
+    procs = [pr for pr in (report.get("processes") or []) if isinstance(pr, dict)]
+    entry_points_run = len(runs)
+    if runs:
+        r0 = runs[0]
+        entry_point = entry_point or r0.get("start_address") or r0.get("start_addr")
+    for r in runs:
+        apis = r.get("apis") or []
+        total_api_count += int(r.get("api_call_count") or len(apis) or 0)
+        for a in apis:
+            if len(api_calls) < 80:
+                api_calls.append(_norm_api(a))
+        for ek in ("network", "file_access", "registry", "registry_access",
+                   "network_events", "process_events", "injection"):
+            vals = r.get(ek)
+            if isinstance(vals, list) and vals:
+                for v in vals[:5]:
+                    if len(key_events) < 30:
+                        key_events.append({"kind": ek, "detail": v})
+            elif isinstance(vals, dict) and any(vals.values()) and len(key_events) < 30:
+                key_events.append({"kind": ek, "detail": vals})
+        errs = r.get("errors") or []
+        for er in errs[:5]:
+            if len(errors_out) < 10:
+                errors_out.append(er)
+        _flatten_strings(r.get("strings"), strings_out, 40)
+
+    # Top-level legacy / supplemental fields
+    for item in (report.get("api_calls") or []):
+        total_api_count += 1
+        if len(api_calls) < 80:
+            api_calls.append(_norm_api(item))
+    for x in (report.get("key_events") or []):
+        if isinstance(x, (str, dict)) and len(key_events) < 30:
+            key_events.append(x)
+    _flatten_strings(report.get("strings"), strings_out, 40)
+    if total_api_count == 0:
+        total_api_count = len(api_calls)
+
+    return {
+        "speakeasy_ok": True,
+        "module_base": module_base,
+        "entry_point": entry_point,
+        "entry_points_run": entry_points_run,
+        "runs_count": len(runs),
+        "processes_count": len(procs),
+        "api_call_count": total_api_count,
+        "key_events": key_events[:30],
+        "api_calls": api_calls[:80],
+        "strings": strings_out[:40],
+        "errors": errors_out[:10],
+    }
 
 
 def speakeasy_emulate(sample: str, timeout: int = 900) -> dict:
@@ -1642,85 +2113,49 @@ def speakeasy_emulate(sample: str, timeout: int = 900) -> dict:
                 "skipped": True,
                 "reason": "native emulation does not apply to managed .NET"}
     script = (
-        "import sys\n"
-        "import json\n"
+        "import sys, json\n"
         "from pathlib import Path\n"
         "from speakeasy import Speakeasy\n"
         "p = Path(sys.argv[1])\n"
         "se = Speakeasy()\n"
         "module = se.load_module(str(p))\n"
+        "se.run_module(module)\n"
+        "report = None\n"
         "try:\n"
-        "    se.run_module(module, all_entrypoints=True)\n"
-        "except TypeError:\n"
-        "    se.run_module(module)\n"
-        "report = se.get_report()\n"
+        "    raw_j = se.get_json_report()\n"
+        "    report = json.loads(raw_j) if isinstance(raw_j, str) else raw_j\n"
+        "except Exception:\n"
+        "    report = None\n"
         "if not isinstance(report, dict):\n"
-        "    report = se.get_json_report()\n"
+        "    report = se.get_report()\n"
         "if not isinstance(report, dict):\n"
-        "    try:\n"
-        "        report = json.loads(str(report))\n"
-        "    except Exception:\n"
-        "        report = {'raw': str(report)[:4000]}\n"
-        "eps = [e for e in (report.get('entry_points') or []) if isinstance(e, dict)]\n"
-        "api_calls = []\n"
-        "for item in (report.get('api_calls') or []):\n"
-        "    if isinstance(item, dict):\n"
-        "        api_calls.append({'api_name': item.get('api_name') or item.get('name') or item.get('api'),\n"
-        "                          'args': (item.get('args') or [])[:4], 'ret_val': item.get('ret_val')})\n"
-        "    elif isinstance(item, str):\n"
-        "        api_calls.append(item)\n"
-        "for ep in eps:\n"
-        "    for a in (ep.get('apis') or []):\n"
-        "        if len(api_calls) >= 60:\n"
-        "            break\n"
-        "        if isinstance(a, dict):\n"
-        "            api_calls.append({'api_name': a.get('api_name') or a.get('name') or a.get('api'),\n"
-        "                              'args': (a.get('args') or [])[:4], 'ret_val': a.get('ret_val')})\n"
-        "        elif isinstance(a, str):\n"
-        "            api_calls.append(a)\n"
-        "key_events = [x for x in (report.get('key_events') or []) if isinstance(x, (str, dict))][:20]\n"
-        "for ep in eps:\n"
-        "    for ek in ('file_access', 'registry_access', 'network_events', 'process_events'):\n"
-        "        vals = ep.get(ek)\n"
-        "        if isinstance(vals, list) and vals:\n"
-        "            for v in vals[:5]:\n"
-        "                if len(key_events) < 20:\n"
-        "                    key_events.append({'kind': ek, 'detail': v})\n"
-        "        elif isinstance(vals, dict) and any(vals.values()) and len(key_events) < 20:\n"
-        "            key_events.append({'kind': ek, 'detail': vals})\n"
-        "strings = [s for s in (report.get('strings') or []) if isinstance(s, str)][:20]\n"
-        "if not strings:\n"
-        "    strings = [s for ep in eps for s in (ep.get('strings') or []) if isinstance(s, str)][:20]\n"
-        "ep0 = eps[0] if eps else {}\n"
-        "summary = {'speakeasy_ok': True,\n"
-        "  'module_base': report.get('module_base') or getattr(module, 'base', None),\n"
-        "  'entry_point': report.get('entry_point') or ep0.get('start_addr'),\n"
-        "  'entry_points_run': len(eps),\n"
-        "  'key_events': key_events[:20],\n"
-        "  'api_calls': api_calls[:60],\n"
-        "  'strings': strings[:20]}\n"
-        "print(json.dumps(summary, default=str)[:12000])\n")
-    # suppress setuptools pkg_resources DeprecationWarning that pollutes stdout
+        "    report = {'raw': str(report)[:4000]}\n"
+        "print(json.dumps({'base': getattr(module, 'base', None), 'report': report}, default=str))\n"
+    )
     _env = os.environ.copy()
     _env["PYTHONWARNINGS"] = _env.get("PYTHONWARNINGS", "ignore::DeprecationWarning")
     rc, out, err = _run([PY, "-c", script, sample], timeout, env=_env)
     if rc != 0:
         return {"ok": False, "error": (err or out)[-400:], "tool": "speakeasy"}
-    # parse the LAST JSON object on stdout — setuptools pkg_resources
-    # DeprecationWarning can pollute stdout; scanning for the object is robust
     blob = (out or "").strip()
-    start = blob.rfind("{")
+    start = blob.find('{"base"')
+    if start < 0:
+        start = blob.rfind("{")
     end = blob.rfind("}")
     if start >= 0 and end > start:
         try:
-            d = json.loads(blob[start:end + 1])
-            if isinstance(d, dict):
-                return {"ok": True, "tool": "speakeasy", **d}
+            wrapped = json.loads(blob[start:end + 1])
+            if isinstance(wrapped, dict) and isinstance(wrapped.get("report"), dict):
+                summary = _extract_speakeasy_summary(wrapped["report"], wrapped.get("base"))
+                return {"ok": True, "tool": "speakeasy", **summary}
+            if isinstance(wrapped, dict):
+                summary = _extract_speakeasy_summary(wrapped)
+                return {"ok": True, "tool": "speakeasy", **summary}
         except json.JSONDecodeError:
             pass
     try:
         d = json.loads(blob.splitlines()[-1])
-        return {"ok": True, "tool": "speakeasy", **d}
+        return {"ok": True, "tool": "speakeasy", **_extract_speakeasy_summary(d)}
     except Exception as e:
         return {"ok": False, "error": f"parse: {e}: {(out or '')[:200]}",
                 "tool": "speakeasy"}
@@ -1798,7 +2233,10 @@ def r2_decompile(sample: str, function_addrs: list | None = None,
 
 
 def upx_unpack(sample: str, timeout: int = 120) -> dict:
-    """Detect + unpack UPX-packed binaries (writes <sample>.unpacked)."""
+    """Detect + unpack UPX-packed binaries into an isolated temp/output dir
+    (never writes .unpacked beside the original sample file)."""
+    import hashlib
+    import tempfile
     exe = UPX_EXE
     if not exe or not exe.is_file():
         return _skipped("upx", "upx.exe not found (C:\\Tools\\upx or PATH)")
@@ -1807,7 +2245,11 @@ def upx_unpack(sample: str, timeout: int = 120) -> dict:
     out = {"is_packed": is_packed, "probe": (probe or "")[:200]}
     if not is_packed:
         return {"ok": True, "tool": "upx_unpack", **out}
-    unpacked = sample + ".unpacked"
+    iso_dir = Path(os.environ.get("WINRE_UNPACK_DIR")
+                   or (Path(tempfile.gettempdir()) / "winre-upx-unpack"))
+    iso_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(Path(sample).read_bytes()).hexdigest()[:16]
+    unpacked = str(iso_dir / f"{digest}_{Path(sample).name}.unpacked")
     rc, uout, uerr = _run([str(exe), "-d", sample, "-o", unpacked], timeout)
     out["returncode"] = rc
     if rc == 0 and Path(unpacked).is_file() and Path(unpacked).stat().st_size > 0:
@@ -1817,12 +2259,21 @@ def upx_unpack(sample: str, timeout: int = 120) -> dict:
 
 
 def shellcode_extract(sample: str, timeout: int = 300) -> dict:
-    """Extract high-entropy executable sections + scdbg emulation.
-    Uses pefile (crash-proof) instead of lief."""
+    """Extract high-entropy executable sections + scdbg emulation in an
+    isolated temp dir (never writes beside the sample)."""
     import importlib.util
     import math
+    import tempfile
     if importlib.util.find_spec("pefile") is None:
         return _skipped("pefile")
+    try:
+        if Path(sample).read_bytes()[:2] != b"MZ":
+            return {"ok": False, "status": "not_applicable",
+                    "reason_code": "input_not_pe",
+                    "skipped": "not_applicable: not a PE file",
+                    "tool": "shellcode_extract"}
+    except OSError as e:
+        return {"ok": False, "error": str(e)[:200], "tool": "shellcode_extract"}
     scdbg = Path(r"C:\Tools\scdbg\scdbg.exe")
     try:
         import pefile
@@ -1841,18 +2292,19 @@ def shellcode_extract(sample: str, timeout: int = 300) -> dict:
             if entropy >= 6.5 and (s.Characteristics & 0x20000000):
                 candidates.append((s.Name.rstrip(b"\x00").decode("ascii", "replace"),
                                    entropy, data))
+        pe.close()
         out_sections = []
         emulated = []
-        tmp = Path(sample + ".shellcode.bin")
-        for name, ent, data in candidates[:3]:
-            out_sections.append({"section": name, "entropy": round(ent, 2),
-                                 "size": len(data)})
-            if scdbg.is_file() and len(data) <= 512 * 1024:
-                tmp.write_bytes(data)
-                rc, s_out, s_err = _run([str(scdbg), "-f", str(tmp), "-s", "-120"],
-                                        timeout)
-                emulated.append({"section": name, "scdbg_head": (s_out or "")[:1500]})
-        tmp.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(prefix="winre-sc-") as td:
+            tmp = Path(td) / "section.bin"
+            for name, ent, data in candidates[:3]:
+                out_sections.append({"section": name, "entropy": round(ent, 2),
+                                     "size": len(data)})
+                if scdbg.is_file() and len(data) <= 512 * 1024:
+                    tmp.write_bytes(data)
+                    rc, s_out, s_err = _run([str(scdbg), "-f", str(tmp), "-s", "-120"],
+                                            timeout)
+                    emulated.append({"section": name, "scdbg_head": (s_out or "")[:1500]})
         return {"ok": True, "tool": "shellcode_extract",
                 "sections_analyzed": out_sections, "scdbg": emulated,
                 "candidates_found": len(candidates)}
@@ -1861,41 +2313,91 @@ def shellcode_extract(sample: str, timeout: int = 300) -> dict:
 
 
 def dotnet_analyze(sample: str, timeout: int = 600) -> dict:
-    """.NET assembly analysis: dnfile metadata + ilspycmd IL/C# decompile.
-    Port of RevAI v2_lib.dotnet_analyze (monodis -> ilspycmd on Windows)."""
+    """.NET assembly analysis: dnfile metadata + ilspycmd C# decompile.
+    Checks bool(pe.net) accurately so native PEs are never misclassified."""
     import importlib.util
     if importlib.util.find_spec("dnfile") is None:
         return _skipped("dnfile")
     out: dict = {"is_dotnet": False}
     try:
+        if Path(sample).read_bytes()[:2] != b"MZ":
+            return {"ok": False, "status": "not_applicable",
+                    "reason_code": "input_not_pe",
+                    "is_dotnet": False, "tool": "dotnet_analyze"}
+    except OSError as e:
+        return {**out, "ok": False, "error": str(e)[:120], "tool": "dotnet_analyze"}
+    try:
         import dnfile
         pe = dnfile.dnPE(sample)
     except Exception as e:
-        return {**out, "error": f"dnfile open failed: {e}", "tool": "dotnet_analyze"}
+        return {**out, "ok": False, "error": f"dnfile open failed: {e}", "tool": "dotnet_analyze"}
+    if not getattr(pe, "net", None):
+        try:
+            pe.close()
+        except Exception:
+            pass
+        return {"ok": True, "status": "not_applicable",
+                "reason_code": "input_not_dotnet",
+                "tool": "dotnet_analyze", "is_dotnet": False}
     out["is_dotnet"] = True
     try:
-        out["runtime_version"] = f"v{pe.net.Flags.version}" if pe.net else None
-        asm = pe.net.mdtables.Assembly if pe.net and pe.net.mdtables else None
-        if asm and asm.rows:
-            out["assembly_name"] = asm.rows[0].Name
-        mod = pe.net.mdtables.Module if pe.net and pe.net.mdtables else None
-        if mod and mod.rows:
-            out["module_name"] = mod.rows[0].Name
+        md = getattr(pe.net, "metadata", None)
+        if md and getattr(md, "struct", None):
+            ver = getattr(md.struct, "Version", None)
+            if isinstance(ver, (bytes, bytearray)):
+                out["runtime_version"] = ver.rstrip(b"\x00").decode("ascii", "replace")
+            elif ver:
+                out["runtime_version"] = str(ver)
+        tables = getattr(pe.net, "mdtables", None)
+        asm = getattr(tables, "Assembly", None) if tables else None
+        if asm and getattr(asm, "rows", None):
+            out["assembly_name"] = str(asm.rows[0].Name)
+        mod = getattr(tables, "Module", None) if tables else None
+        if mod and getattr(mod, "rows", None):
+            out["module_name"] = str(mod.rows[0].Name)
+        impl_map = getattr(tables, "ImplMap", None) if tables else None
+        pinvokes: list[str] = []
+        if impl_map and getattr(impl_map, "rows", None):
+            for row in impl_map.rows[:40]:
+                try:
+                    mod_ref = row.ImportScope.row.Name if getattr(row, "ImportScope", None) and getattr(row.ImportScope, "row", None) else ""
+                    fn_name = str(getattr(row, "ImportName", "") or "")
+                    if fn_name:
+                        pinvokes.append(f"{mod_ref}!{fn_name}" if mod_ref else fn_name)
+                except Exception:
+                    continue
+        if pinvokes:
+            out["pinvoke_methods"] = pinvokes
     except Exception:
         pass
+    finally:
+        try:
+            pe.close()
+        except Exception:
+            pass
     ilspy = Path(ILSPY) if ILSPY else None
     if ilspy and ilspy.is_file():
-        # v11 System.CommandLine: bare assembly decompiles to stdout
-        rc, il_out, err = _run([str(ilspy), sample], timeout)
-        lines = (il_out or "").splitlines()
+        # v11 System.CommandLine: bare assembly decompiles C# to stdout
+        rc, cs_out, err = _run([str(ilspy), sample], timeout)
+        lines = (cs_out or "").splitlines()
+        out["csharp_total_lines"] = len(lines)
+        out["csharp_excerpt"] = "\n".join(lines[:120])
+        out["csharp_head"] = "\n".join(lines[:80])[:3000]
+        # Backward-compat aliases
         out["il_total_lines"] = len(lines)
         out["il_excerpt"] = "\n".join(lines[:120])
-        out["csharp_head"] = "\n".join(lines[:80])[:3000]
     return {"ok": True, "tool": "dotnet_analyze", **out}
 
 
-def z3_solve(sample: str, timeout: int = 120) -> dict:
-    """MBA identity solving via the deobfuscation extension (RevAI port)."""
+def z3_solve(sample: str, timeout: int = 120, claim_text: str | None = None) -> dict:
+    """MBA identity solving via the deobfuscation extension (RevAI port).
+    Requires an explicit claim_text — never proves a hardcoded tautology."""
+    if not claim_text or not str(claim_text).strip():
+        return {"ok": False, "status": "not_applicable",
+                "reason_code": "no_mba_claim",
+                "tool": "z3_solve",
+                "result": {"tool": "z3", "result": "no_claim",
+                           "evidence": "no MBA expression / claim_text supplied"}}
     ext = Path(__file__).resolve().parents[1] / "tools" / "deobfuscation"
     if not (ext / "invoke_z3_or_angr.py").is_file():
         return _skipped("z3_solve", "deobfuscation extension missing")
@@ -1903,10 +2405,43 @@ def z3_solve(sample: str, timeout: int = 120) -> dict:
     try:
         import invoke_z3_or_angr as iza  # type: ignore
         iza.ENABLE_DEOBFUSCATION_PASS_DEFAULT = True
-        r = iza.invoke_z3_or_angr("mba_identity", sample, timeout=timeout)
-        return {"ok": True, "tool": "z3_solve", "result": r}
+        r = iza.invoke_z3_or_angr("mba_identity", sample,
+                                  timeout=timeout, claim_text=claim_text)
+        ok = isinstance(r, dict) and r.get("result") in ("sat", "unsat", "verified")
+        return {"ok": ok, "tool": "z3_solve", "result": r}
     except Exception as e:
         return {"ok": False, "error": str(e)[:250], "tool": "z3_solve"}
+
+
+def pyc_analyze(sample: str, timeout: int = 120) -> dict:
+    """CPython bytecode (.pyc) decompilation / disassembly via pycdc / pycdas."""
+    p = Path(sample)
+    if p.suffix.lower() != ".pyc":
+        return {"ok": False, "status": "not_applicable",
+                "reason_code": "input_not_pyc",
+                "tool": "pyc_analyze", "is_pyc": False}
+    pycdc = _first(os.environ.get("WINRE_PYCDC"),
+                   r"C:\Tools\pycdc\pycdc.exe",
+                   r"C:\Tools\decompyle++\pycdc.exe") or _which("pycdc.exe")
+    pycdas = _first(os.environ.get("WINRE_PYCDAS"),
+                    r"C:\Tools\pycdc\pycdas.exe",
+                    r"C:\Tools\decompyle++\pycdas.exe") or _which("pycdas.exe")
+    if not pycdc and not pycdas:
+        return _skipped("pyc_analyze", "pycdc/pycdas not installed")
+    out: dict = {"ok": False, "tool": "pyc_analyze", "is_pyc": True}
+    if pycdc and pycdc.is_file():
+        rc, stdout, stderr = _run([str(pycdc), sample], timeout)
+        if rc == 0 and (stdout or "").strip():
+            out["ok"] = True
+            out["decompiled"] = stdout[:8000]
+        else:
+            out["pycdc_error"] = (stderr or stdout)[-200:]
+    if pycdas and pycdas.is_file():
+        rc, stdout, stderr = _run([str(pycdas), sample], timeout)
+        if rc == 0 and (stdout or "").strip():
+            out["ok"] = True
+            out["disassembly"] = stdout[:8000]
+    return out
 
 
 def angr_analyze(sample: str, timeout: int = 300) -> dict:
@@ -2031,11 +2566,13 @@ def ghidra_decompile(sample: str, function_addr: str = "",
                                 "function": str(func.getName()),
                                 "address": resolved_addr,
                                 "requested": function_addr,
+                                "decompiled": code[:12000],
                                 "code": code[:12000]}
                 if function_addr.casefold() != "entry":
                     pyghidra_error = "requested function was not resolved by pyghidra"
     except Exception as e:
         pyghidra_error = f"{type(e).__name__}: {str(e)[:220]}"
+    import hashlib
     import tempfile
     candidates = _ghidra_install_candidates()
     ghidra = next((g for g in candidates
@@ -2050,26 +2587,51 @@ def ghidra_decompile(sample: str, function_addr: str = "",
                       searched=[str(p) for p in candidates],
                       script_exists=java.is_file())
         return result
-    proj = tempfile.mkdtemp(prefix="winre-gh-dec-")
-    cmd = [str(ghidra / "support" / "analyzeHeadless.bat"), proj, "dec",
-           "-import", sample,
-           "-scriptPath", str(java.parent),
-           "-postScript", "DecompileFunc.java", "GHIDRA_DECOMP_FUNC",
-           "-deleteProject"]
-    env = os.environ.copy()
-    env["GHIDRA_DECOMP_FUNC"] = function_addr or "entry"
+    # Reuse cached ghidrasql project with -process -noanalysis -readOnly when
+    # already analyzed (avoids a 30s+ cold -import per decompile call!).
+    cache_root = Path(os.environ.get("WINRE_GHIDRA_CACHE", r"C:\WinRE\cache\ghidra"))
+    cached_proj_dir = None
+    cached_proj_name = None
     try:
-        p = run_bounded(cmd, timeout, env=env)
-        if getattr(p, "timed_out", False):
+        sha16 = hashlib.sha256(Path(sample).read_bytes()).hexdigest()[:16]
+        cand_dir = cache_root / sha16
+        if (cand_dir / f"{sha16}.gpr").is_file() and (cand_dir / ".winre_program_ok").is_file():
+            cached_proj_dir = cand_dir
+            cached_proj_name = sha16
+    except OSError:
+        pass
+    tmp_proj = None
+    try:
+        if cached_proj_dir is not None:
+            cmd = [str(ghidra / "support" / "analyzeHeadless.bat"),
+                   str(cached_proj_dir), str(cached_proj_name),
+                   "-process", Path(sample).name, "-noanalysis", "-readOnly",
+                   "-scriptPath", str(java.parent),
+                   "-postScript", "DecompileFunc.java", "GHIDRA_DECOMP_FUNC"]
+        else:
+            tmp_proj = tempfile.mkdtemp(prefix="winre-gh-dec-")
+            cmd = [str(ghidra / "support" / "analyzeHeadless.bat"), tmp_proj, "dec",
+                   "-import", sample,
+                   "-scriptPath", str(java.parent),
+                   "-postScript", "DecompileFunc.java", "GHIDRA_DECOMP_FUNC",
+                   "-deleteProject"]
+        env = os.environ.copy()
+        env["GHIDRA_DECOMP_FUNC"] = function_addr or "entry"
+        try:
+            p = run_bounded(cmd, timeout, env=env)
+            if getattr(p, "timed_out", False):
+                return {"ok": False, "error": f"headless decompile timeout {timeout}s",
+                        "status": "failed", "reason_code": "ghidra_timeout",
+                        "pyghidra_error": pyghidra_error,
+                        "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
+        except subprocess.TimeoutExpired:
             return {"ok": False, "error": f"headless decompile timeout {timeout}s",
                     "status": "failed", "reason_code": "ghidra_timeout",
                     "pyghidra_error": pyghidra_error,
                     "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"headless decompile timeout {timeout}s",
-                "status": "failed", "reason_code": "ghidra_timeout",
-                "pyghidra_error": pyghidra_error,
-                "ghidra_install": str(ghidra), "tool": "ghidra_decompile"}
+    finally:
+        if tmp_proj:
+            shutil.rmtree(tmp_proj, ignore_errors=True)
     blob = (p.stdout or "")
     # DecompileFunc.java emits {"function": ...} — Ghidra INFO lines may
     # appear before AND after it. raw_decode parses the first complete
@@ -2121,6 +2683,7 @@ def ghidra_decompile(sample: str, function_addr: str = "",
                     "tool": "ghidra_decompile"}
         return {"ok": True, "tool": "ghidra_decompile", "engine": "headless",
                 "requested": function_addr, "pyghidra_error": pyghidra_error,
+                "code": decompiled[:12000],
                 **d}
     except json.JSONDecodeError as e:
         return {"ok": False, "error": f"parse: {e}", "tail": blob[start:start + 300],
@@ -2149,6 +2712,7 @@ def main() -> int:
                   "r2_decompile": r2_decompile, "upx": upx_unpack,
                   "shellcode_extract": shellcode_extract,
                   "dotnet_analyze": dotnet_analyze,
+                  "pyc_analyze": pyc_analyze,
                   "z3_solve": z3_solve, "angr_analyze": angr_analyze,
                   "ghidra_decompile": ghidra_decompile,
                   **KB_TOOL_FUNCS}

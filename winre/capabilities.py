@@ -94,7 +94,7 @@ def census(history: list[dict] | None, *,
         })
     failures = [f"{row['tool']}:{row['status']}:{row.get('reason_code')}"
                 for row in summary
-                if row["required"] and row["status"] != "completed"]
+                if row["required"] and row["status"] not in ("completed", "not_applicable")]
     warnings = [f"{row['tool']}:{row['status']}:{row.get('reason_code')}"
                 for row in summary
                 if not row["required"] and row["status"] not in

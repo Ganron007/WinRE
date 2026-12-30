@@ -379,4 +379,5 @@ def test_blocker4_t1055_removed_from_bare_virtualalloc_and_floss_falls_back(tmp_
         res = fst.floss(str(sample))
     assert res["ok"] is True
     assert res.get("fallback") == "static_only"
-    assert any("WHALE_UPDATER_MARKER_12345" in s for s in res["decoded_strings"])
+    assert res["decoded_strings"] == []
+    assert any("WHALE_UPDATER_MARKER_12345" in s for s in res["static_fallback_strings"])

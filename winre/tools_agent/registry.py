@@ -401,11 +401,20 @@ class ToolRegistry:
         return self._vm_tool("shellcode_extract")
 
     def dotnet_analyze(self) -> dict:
-        """.NET analysis: dnfile metadata + ilspycmd IL + C# decompile."""
+        """.NET analysis: dnfile metadata + ilspycmd C# decompile."""
         return self._vm_tool("dotnet_analyze")
 
-    def z3_solve(self) -> dict:
-        """MBA identity solving (z3 via deobfuscation extension)."""
+    def pyc_analyze(self) -> dict:
+        """CPython bytecode (.pyc) decompile/disassembly via pycdc/pycdas."""
+        return self._vm_tool("pyc_analyze")
+
+    def z3_solve(self, claim_text: str = "") -> dict:
+        """MBA identity solving (z3 via deobfuscation extension). Requires claim_text."""
+        if not str(claim_text or "").strip():
+            return {"ok": False, "status": "not_applicable",
+                    "reason_code": "no_mba_claim",
+                    "tool": "z3_solve",
+                    "error": "z3_solve requires an explicit MBA claim_text expression"}
         return self._vm_tool("z3_solve")
 
     def angr_analyze(self) -> dict:
@@ -455,20 +464,26 @@ class ToolRegistry:
         return out.get("ghidra_decompile") or out
 
     def ida_query(self, sql: str) -> dict:
-        """SQL against the IDA database on the VM (funcs/imports/strings).
-        Skips honestly when no .i64 exists yet (idat analysis is a deep-stage
-        pre-step; running it here burns the agent's budget)."""
+        """SQL against the IDA database on the VM (funcs/imports/strings/pseudocode).
+        Checks both isolated WINRE_IDA_CACHE and legacy <sample>.i64 paths."""
         if self.mode == "local":
-            i64 = Path(self.remote_sample).with_suffix(
+            import hashlib as _hashlib
+            legacy_i64 = Path(self.remote_sample).with_suffix(
                 Path(self.remote_sample).suffix + ".i64")
-            if not i64.is_file():
+            cache_dir = Path(os.environ.get("WINRE_IDA_CACHE", r"C:\WinRE\cache\ida"))
+            cached_i64 = None
+            try:
+                if Path(self.remote_sample).is_file():
+                    dig = _hashlib.sha256(Path(self.remote_sample).read_bytes()).hexdigest()[:16]
+                    cand = cache_dir / f"{dig}_{Path(self.remote_sample).name}.i64"
+                    if cand.is_file():
+                        cached_i64 = cand
+            except OSError:
+                cached_i64 = None
+            if not legacy_i64.is_file() and cached_i64 is None:
                 return {"status": "unavailable", "reason_code": "ida_database_missing",
                         "skipped": "no .i64 on VM yet",
                         "hint": "use ghidra_query / ghidra_decompile instead"}
-            # HTTP transport on an existing .i64 is fast; the one-shot path
-            # re-runs idat auto-analysis (10+ min on packed) — never in the
-            # checklist. IDA is commercial-OPTIONAL: if the HTTP server can't
-            # start fast, degrade to an honest skip (Ghidra is primary).
             tools = Path(r"C:\WinRE\tools")
             p = run_bounded([sys.executable, str(tools / "flarevm_ida_query.py"),
                              self.remote_sample, sql, "--http", "--json"],
@@ -486,17 +501,51 @@ class ToolRegistry:
                         "detail": str(res.get("error") or "")[:200],
                         "hint": "use ghidra_query instead"}
             return res
-        # remote mode: SSH existence check + scp'd helper
+        # remote mode: SSH existence check for legacy OR isolated cache .i64
         i64_remote = f"{self.remote_sample}.i64"
-        r = remote_driver.ssh_run(self.cfg, f'powershell -NoProfile -Command "Test-Path '
-                                  f"-LiteralPath '{i64_remote}'\"",
-                                  timeout=30)
+        cache_check = (
+            f"powershell -NoProfile -Command \"if (Test-Path -LiteralPath '{i64_remote}') {{ 'True' }} "
+            f"elseif (Test-Path -Path 'C:\\WinRE\\cache\\ida\\*{(self.sha or '')[:16]}*.i64') {{ 'True' }} "
+            f"else {{ 'False' }}\""
+        )
+        r = remote_driver.ssh_run(self.cfg, cache_check, timeout=30)
         if "True" not in (r.stdout or ""):
             return {"status": "unavailable", "reason_code": "ida_database_missing",
                     "skipped": "no .i64 on VM yet (deep dive pre-step creates it)",
                     "hint": "use ghidra_query / ghidra_decompile instead"}
         return self._run_remote_py("_remote_sql_helper", "ida",
                                    self.remote_sample, sql, timeout=600)
+
+    def ida_decompile(self, function_selector: str = "", max_rows: int = 200) -> dict:
+        """Query IDA Pro 9.3 Hex-Rays `pseudocode` table via idasql."""
+        import re as _re
+        sel = str(function_selector or "").strip()
+        lim = int(max(1, min(int(max_rows or 200), 500)))
+        if not sel:
+            sql = f"SELECT func_name, ea, line_num, code FROM pseudocode LIMIT {lim}"
+        elif _re.fullmatch(r"(?i)(?:0x)?[0-9a-f]+", sel):
+            addr_val = int(sel, 16)
+            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
+                   f"WHERE ea = {addr_val} ORDER BY line_num LIMIT {lim}")
+        else:
+            esc = sel.replace("'", "''")
+            sql = (f"SELECT func_name, ea, line_num, code FROM pseudocode "
+                   f"WHERE func_name = '{esc}' ORDER BY line_num LIMIT {lim}")
+        res = self.ida_query(sql)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return res
+        rows = res.get("rows") or []
+        lines = [
+            str(r.get("code") if isinstance(r, dict) else (r[-1] if r else ""))
+            for r in rows
+        ]
+        return {
+            **res,
+            "tool": "ida_decompile",
+            "selector": sel or None,
+            "decompiled": "\n".join(lines)[:16000],
+            "line_count": len(lines),
+        }
 
 
     def _malcat(self, tool: str, args: dict) -> dict:
@@ -809,7 +858,18 @@ class GhidraQueryArgs(BaseModel):
 
 
 class IdaQueryArgs(BaseModel):
-    sql: str = Field(..., description="SQL against IDA tables")
+    sql: str = Field(..., description="SQL against IDA tables (funcs/imports/strings/pseudocode)")
+
+
+class IdaDecompileArgs(BaseModel):
+    function_selector: str = Field(
+        "", description="Exact IDA function name or hex address (0x...) to fetch Hex-Rays pseudocode")
+    max_rows: int = Field(200, description="max pseudocode lines")
+
+
+class Z3SolveArgs(BaseModel):
+    claim_text: str = Field(
+        "", description="Explicit MBA equality expression (e.g. '(x^y) + 2*(x&y) == x+y')")
 
 
 class GhidraDecompileArgs(BaseModel):
@@ -843,6 +903,7 @@ class WindbgDumpArgs(BaseModel):
 _ARG_MODELS: dict[str, type[BaseModel]] = {
     "ghidra_query": GhidraQueryArgs,
     "ida_query": IdaQueryArgs,
+    "ida_decompile": IdaDecompileArgs,
     "malcat_analyze": EmptyArgs,
     "malcat_functions": MalcatFnArgs,
     "malcat_decompile": MalcatDecompileArgs,
@@ -873,7 +934,8 @@ _ARG_MODELS: dict[str, type[BaseModel]] = {
     "upx_unpack": EmptyArgs,
     "shellcode_extract": EmptyArgs,
     "dotnet_analyze": EmptyArgs,
-    "z3_solve": EmptyArgs,
+    "pyc_analyze": EmptyArgs,
+    "z3_solve": Z3SolveArgs,
     "angr_analyze": EmptyArgs,
     "ghidra_decompile": GhidraDecompileArgs,
     "x64dbg_oep": EmptyArgs,

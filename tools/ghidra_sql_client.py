@@ -59,12 +59,30 @@ def _find_ghidra_home() -> Path | None:
     return None
 
 
+def _find_java_home() -> str:
+    env = os.environ.get("WINRE_JAVA_HOME") or os.environ.get("JAVA_HOME")
+    if env and (Path(env) / "bin" / "server" / "jvm.dll").is_file():
+        return env
+    for base in (Path(r"C:\Program Files\Eclipse Adoptium"),
+                 Path(r"C:\Program Files\Java"),
+                 Path(r"C:\Program Files\Microsoft")):
+        if not base.is_dir():
+            continue
+        jvms = sorted(base.glob(r"*\bin\server\jvm.dll"), reverse=True)
+        for jvm in jvms:
+            home = jvm.parents[2]
+            if "21" in home.name:
+                return str(home)
+        if jvms:
+            return str(jvms[0].parents[2])
+    return env or r"C:\Program Files\Eclipse Adoptium\jdk-21"
+
+
 GHIDRA_HOME = _find_ghidra_home()
 CACHE_DIR = Path(os.environ.get("WINRE_GHIDRA_CACHE", r"C:\WinRE\cache\ghidra"))
 AUDIT_LOG = Path(os.environ.get("WINRE_GHIDRA_SQL_AUDIT",
                                 r"C:\WinRE\logs\ghidra-sql-audit.jsonl"))
-JAVA_HOME = os.environ.get(
-    "WINRE_JAVA_HOME", r"C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot")
+JAVA_HOME = _find_java_home()
 
 HOST = "127.0.0.1"
 PORT_DEFAULT = int(os.environ.get("GHIDRASQL_PORT", "18080"))
@@ -132,39 +150,121 @@ def _project_paths(sample: Path) -> tuple[Path, str, str, str]:
     return proj_dir, sha[:16], sample.name, sha
 
 
-def ensure_project(sample: Path, timeout: int = PROJECT_TIMEOUT) -> dict:
-    """Create the Ghidra project for `sample` if missing (import + analyze)."""
+def _cleanup_locks(proj_dir: Path) -> None:
+    """Remove stale Ghidra .lock / .lock~ files inside a project directory."""
+    if not proj_dir.is_dir():
+        return
+    for lp in proj_dir.glob("*.lock*"):
+        try:
+            lp.unlink()
+        except OSError:
+            pass
+
+
+def _record_analysis_failure(proj_dir: Path, reason: str, attempts: int) -> None:
+    try:
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / ".winre_analysis_failed").write_text(
+            json.dumps({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "attempts": attempts,
+                "reason": str(reason)[:600],
+            }),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def ensure_project(sample: Path, timeout: int = PROJECT_TIMEOUT,
+                   max_retries: int = 1) -> dict:
+    """Create the Ghidra project for `sample` if missing (import + analyze).
+
+    Uses a terminal failure marker (`.winre_analysis_failed`) with bounded
+    retries (`max_retries=1`) so a binary that times out or crashes analysis
+    NEVER triggers an infinite wipe-and-rebuild loop on every SQL query.
+    """
     if not GHIDRA_HOME:
         return {"ok": False, "error": "Ghidra install not found (GHIDRA_HOME)"}
     proj_dir, proj_name, prog_name, sha = _project_paths(sample)
     gpr = proj_dir / f"{proj_name}.gpr"
     ok_marker = proj_dir / ".winre_program_ok"
-    if gpr.exists() and not ok_marker.exists():
-        # A hard-killed headless host can leave a project with data but no
-        # program (observed: OpenProgram failed -> program not found). The
-        # marker is written only after a query actually succeeded; without it
-        # the project is treated as corrupt and rebuilt.
-        _kill_all_servers()
-        import shutil
-        shutil.rmtree(proj_dir, ignore_errors=True)
-    if gpr.exists():
+    fail_marker = proj_dir / ".winre_analysis_failed"
+
+    prev_attempts = 0
+    if fail_marker.exists():
+        try:
+            meta = json.loads(fail_marker.read_text(encoding="utf-8"))
+            prev_attempts = int(meta.get("attempts") or 1)
+            prev_reason = str(meta.get("reason") or "prior analysis failure")
+        except (OSError, json.JSONDecodeError, ValueError):
+            prev_attempts = max_retries + 1
+            prev_reason = "prior analysis failure"
+        if prev_attempts > max_retries:
+            return {
+                "ok": False,
+                "error": (f"Ghidra analysis skipped (bounded retry limit reached: "
+                          f"{prev_attempts} failed attempts; last: {prev_reason[:200]})"),
+                "analysis_failed_marker": str(fail_marker),
+                "project_dir": str(proj_dir),
+            }
+
+    if gpr.exists() and ok_marker.exists():
         return {"ok": True, "created": False, "project_dir": str(proj_dir),
                 "project_name": proj_name, "program": prog_name, "sha256": sha,
                 "ok_marker": str(ok_marker)}
+
+    if gpr.exists() and not ok_marker.exists():
+        # Rebuild at most once; track attempts via .winre_analysis_failed so a
+        # broken/huge binary cannot wipe+reanalyze forever.
+        prev_attempts += 1
+        if prev_attempts > max_retries:
+            _record_analysis_failure(
+                proj_dir, "project exists without .winre_program_ok after retry",
+                prev_attempts)
+            return {
+                "ok": False,
+                "error": (f"Ghidra project incomplete after {prev_attempts} attempts "
+                          "(refusing infinite rebuild loop)"),
+                "analysis_failed_marker": str(fail_marker),
+                "project_dir": str(proj_dir),
+            }
+        _kill_all_servers()
+        _cleanup_locks(proj_dir)
+        import shutil
+        shutil.rmtree(proj_dir, ignore_errors=True)
+        _record_analysis_failure(proj_dir, "rebuilding incomplete project", prev_attempts)
+
     proj_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["JAVA_HOME"] = JAVA_HOME
     cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless.bat"),
            str(proj_dir), proj_name, "-import", str(sample), "-overwrite"]
+    attempt_num = prev_attempts + 1
     try:
         p = run_bounded(cmd, timeout, env=env)
         if getattr(p, "timed_out", False):
+            _cleanup_locks(proj_dir)
+            _record_analysis_failure(proj_dir, f"analyzeHeadless timeout {timeout}s",
+                                     attempt_num)
             return {"ok": False, "error": f"analyzeHeadless timeout {timeout}s"}
     except subprocess.TimeoutExpired:
+        _cleanup_locks(proj_dir)
+        _record_analysis_failure(proj_dir, f"analyzeHeadless timeout {timeout}s",
+                                 attempt_num)
         return {"ok": False, "error": f"analyzeHeadless timeout {timeout}s"}
     if not gpr.exists():
         tail = ((p.stdout or "") + "\n" + (p.stderr or ""))[-1200:]
+        _cleanup_locks(proj_dir)
+        _record_analysis_failure(proj_dir, f"project not created (rc={p.returncode})",
+                                 attempt_num)
         return {"ok": False, "error": f"project not created (rc={p.returncode}): {tail}"}
+    # Project built cleanly; clear any transient rebuild marker before query.
+    try:
+        if fail_marker.exists():
+            fail_marker.unlink()
+    except OSError:
+        pass
     return {"ok": True, "created": True, "project_dir": str(proj_dir),
             "project_name": proj_name, "program": prog_name, "sha256": sha}
 
@@ -261,10 +361,13 @@ class GhidraSqlClient:
                 "session_id": proj["project_name"],
                 "audit_path": str(AUDIT_LOG)}
 
-    def close(self, session_id: str, force: bool = False) -> None:
-        """By default the server is LEFT RUNNING (reuse is required: killing a
-        server that holds an open Ghidra project can roll it back). force=True
-        is used only by the post-run sweep."""
+    def close(self, session_id: str, force: bool = True) -> None:
+        """Terminate ghidrasql server (and child JVM tree) and clean stale locks.
+
+        Defaults to force=True on explicit close so no JVM/ghidrasql processes
+        or .lock files leak after a run; pass force=False when keeping a server
+        warm across batched queries in the same helper.
+        """
         entry = self._servers.pop(session_id, None)
         if not entry:
             return
@@ -277,6 +380,9 @@ class GhidraSqlClient:
                 proc.wait(timeout=5)
             except Exception:
                 pass
+        proj_dir = entry.get("project_dir")
+        if proj_dir:
+            _cleanup_locks(Path(proj_dir))
         _registry_del(session_id)
 
     def close_all(self, force: bool = False) -> None:

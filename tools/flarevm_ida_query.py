@@ -108,15 +108,27 @@ def _ida_edition_note() -> dict:
     return {"edition": "missing", "detail": "no IDA license found"}
 
 
+def _isolated_i64_path(p: Path) -> Path:
+    import hashlib
+    cache_dir = Path(os.environ.get("WINRE_IDA_CACHE", r"C:\WinRE\cache\ida"))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    return cache_dir / f"{digest}_{p.name}.i64"
+
+
 def _ensure_i64(db_path: str, timeout: int = 900) -> tuple[bool, str]:
     """If the target has no .i64 database yet, run IDA headless auto-analysis
-    (`idat -A -c -o<file>.i64`) to create one. idasql can only query an
-    existing database — a raw .exe fails with rc=1 after 'Opening:'.
-    Returns (ok, path_or_error)."""
+    (`idat -A -c -o<cache>.i64`) into an isolated cache directory (never beside
+    the sample binary). Returns (ok, path_or_error)."""
     p = Path(db_path)
     if not p.exists():
         return False, f"file not found: {db_path}"
-    i64 = p.with_suffix(p.suffix + ".i64")
+    if p.suffix.lower() in (".i64", ".idb"):
+        return True, str(p)
+    legacy_i64 = p.with_suffix(p.suffix + ".i64")
+    if legacy_i64.exists():
+        return True, str(legacy_i64)
+    i64 = _isolated_i64_path(p)
     if i64.exists():
         return True, str(i64)
     ida = _find_ida_exe("idat.exe")
@@ -209,33 +221,36 @@ def query_oneshot(db_path: str, sql: str, write: bool = False) -> dict:
     except FileNotFoundError:
         return {"ok": False,
                 "skipped": f"idasql not found at {IDASQL} (licensed, optional)"}
-    stdout = result.stdout
-    if result.returncode != 0 or "Error" in stdout:
-        detail = ((stdout or "") + "\n" + (getattr(result, "stderr", "") or "")).strip()
+    stdout = result.stdout or ""
+    # Only treat non-zero returncode or explicit leading engine/SQL error lines
+    # as failures — never fail valid queries whose results contain symbol names
+    # like GetLastError / SetLastError / ErrorHandler!
+    _has_engine_err = any(
+        ln.lstrip().startswith(("Error:", "ERROR:", "SQL error:", "SQLite error:",
+                                "Failed to open", "FATAL:"))
+        for ln in stdout.splitlines()
+        if not ln.lstrip().startswith("|")
+    )
+    if result.returncode != 0 or _has_engine_err:
+        detail = (stdout + "\n" + (getattr(result, "stderr", "") or "")).strip()
         return {
             "ok": False,
             "returncode": result.returncode,
             "error": detail[-500:] or f"idasql rc={result.returncode} (no output)",
         }
 
-    # Parse the table output from idasql
-    # Format:
-    #   +-------+
-    #   | col   |
-    #   +-------+
-    #   | val   |
-    #   +-------+
-    #   1 row(s)
+    # Parse the table output from idasql and return list-of-dicts matching
+    # query_http so both transports share one consistent row schema.
     lines = stdout.splitlines()
-    columns = []
-    rows = []
+    columns: list[str] = []
+    rows: list[dict] = []
     for line in lines:
         if line.startswith("|") and "---" not in line and "+" not in line:
             cells = [c.strip() for c in line.split("|")[1:-1]]
             if not columns:
                 columns = cells
             else:
-                rows.append(cells)
+                rows.append(dict(zip(columns, cells)))
     return {
         "ok": True,
         "columns": columns,
@@ -357,15 +372,17 @@ def main():
         # Pretty-print table
         col_w = [max(len(c), 12) for c in cols]
         for r in result["rows"]:
-            for i, c in enumerate(r):
+            vals = ([r.get(c, "") for c in cols] if isinstance(r, dict) else list(r))
+            for i, v in enumerate(vals):
                 if i < len(col_w):
-                    col_w[i] = max(col_w[i], len(str(c)))
+                    col_w[i] = max(col_w[i], len(str(v)))
         sep = "+" + "+".join("-" * (w + 2) for w in col_w) + "+"
         print(sep)
         print("| " + " | ".join(c.ljust(w) for c, w in zip(cols, col_w)) + " |")
         print(sep)
         for r in result["rows"]:
-            print("| " + " | ".join(str(c).ljust(w) for c, w in zip(r, col_w)) + " |")
+            vals = ([r.get(c, "") for c in cols] if isinstance(r, dict) else list(r))
+            print("| " + " | ".join(str(v).ljust(w) for v, w in zip(vals, col_w)) + " |")
         print(sep)
         print(f"{result['row_count']} row(s)")
 

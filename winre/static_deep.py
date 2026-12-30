@@ -83,7 +83,7 @@ def _rules_verdict(ev: dict) -> dict:
     # 0. decrypt gate (AMAT Track 7): when the sample is gated, capa and
     # string-derived clusters are UNRELIABLE — do not lean verdicts on them.
     dg = _dict_of(ev.get("decrypt_gate"))
-    gated = dg.get("status") == "gate"
+    gated = (dg.get("gate_decision") == "gate" or dg.get("status") == "gate")
     if gated:
         reasons.append(
             f"decrypt-gate: {dg.get('taxonomy', 'unknown')} packing — "

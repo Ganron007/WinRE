@@ -72,11 +72,18 @@ def run(script, *args, timeout=1800):
         return {"ok": False, "error": (p.stderr or p.stdout)[-200:]}
 
 tools = Path(__file__).resolve().parents[1] / "tools"
-g = run(tools / "flare_ghidra_sql.py", "query", "@funcs", "--file", str(sample), "--json")
+g = run(tools / "flare_ghidra_sql.py", "query",
+        "SELECT count(*) AS cnt FROM funcs", "--file", str(sample), "--json")
 if g.get("ok"):
-    out["ghidra"] = {"func_rows": len(g.get("rows") or [])}
+    _grows = g.get("rows") or []
+    _cnt = _grows[0][0] if (_grows and _grows[0]) else 0
+    out["ghidra"] = {"func_rows": int(_cnt or 0)}
 else:
-    out["ghidra"] = {"error": g.get("error")}
+    g2 = run(tools / "flare_ghidra_sql.py", "query", "@funcs", "--file", str(sample), "--json")
+    if g2.get("ok"):
+        out["ghidra"] = {"func_rows": g2.get("total_row_count") or len(g2.get("rows") or [])}
+    else:
+        out["ghidra"] = {"error": g.get("error") or g2.get("error")}
 
 g_imp = run(tools / "flare_ghidra_sql.py", "query", "@imports", "--file", str(sample), "--json")
 if g_imp.get("ok"):
@@ -128,6 +135,14 @@ else:
             "strings": (_m(lambda: mc.strings_top_list(str(sample), 60))
                         .get("strings") if True else []),
         }
+        try:
+            _magic = sample.read_bytes()[:8]
+            if _magic.startswith((b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"%PDF-", b"PK\x03\x04")):
+                out["malcat"]["carved"] = _m(lambda: mc.file_list_carved(str(sample)))
+                out["malcat"]["virtual_files"] = _m(lambda: mc.file_list_virtual_files(str(sample)))
+                out["malcat"]["script_decompile"] = _m(lambda: mc.script_decompile(str(sample)))
+        except Exception:
+            pass
 
 # RevAI-parity static evidence (all free, all tolerant of absence)
 try:
@@ -195,30 +210,23 @@ try:
 except Exception:
     pass
 
-i64 = sample.with_suffix(sample.suffix + ".i64")
-if i64.is_file():
-    i = run(tools / "flarevm_ida_query.py", str(sample), "SELECT count(*) FROM funcs", "--json")
-    if i.get("ok"):
-        rows = i.get("rows") or []
-        out["ida"] = {"func_count": rows[0][0] if rows and rows[0] else None}
+i = run(tools / "flarevm_ida_query.py", str(sample), "SELECT count(*) FROM funcs",
+        "--json", timeout=1500)
+if i.get("ok"):
+    rows = i.get("rows") or []
+    _first = rows[0] if rows else None
+    if isinstance(_first, dict):
+        _ida_cnt = next(iter(_first.values()), None)
     else:
-        out["ida"] = {"error": i.get("error")}
+        _ida_cnt = _first[0] if _first else None
+    out["ida"] = {"func_count": _ida_cnt}
 else:
-    # IDA runs EQUALLY (licensed) — create the .i64 NOW via idat auto-analysis
-    # (same as RevAI's intake bridge) so deep's ida_query participates fully.
-    i = run(tools / "flarevm_ida_query.py", str(sample), "SELECT count(*) FROM funcs",
-            "--json", timeout=1500)
-    if i.get("ok"):
-        rows = i.get("rows") or []
-        out["ida"] = {"func_count": rows[0][0] if rows and rows[0] else None,
-                      "i64_created": True}
+    err_txt = i.get("error") or ""
+    if "timeout" in err_txt.lower():
+        out["ida"] = {"error": err_txt[:120],
+                      "note": "idat auto-analysis budget exceeded; .i64 may exist partially"}
     else:
-        err_txt = i.get("error") or ""
-        if "timeout" in err_txt.lower():
-            out["ida"] = {"error": err_txt[:120],
-                          "note": "idat auto-analysis budget exceeded; .i64 may exist partially"}
-        else:
-            out["ida"] = {"error": err_txt[:200]}
+        out["ida"] = {"error": err_txt[:200]}
 
 print(json.dumps({"evidence": out}))
 '''

@@ -733,6 +733,41 @@ if (-not (Test-Path "C:\Tools\yara-rules") -and (Test-Path "C:\Tools-staged\yara
         Copy-Item "C:\Tools-staged\yara-rules\*" "C:\Tools\yara-rules" -Recurse -Force
     }
 }
+# Quarantine YARA rules that fail yara-x strict typing (e.g. APT_CrashOverride.yar)
+$yrBin = Resolve-Tool @("C:\Tools\yr\yr.exe", "C:\Tools\yara-x\yr.exe") @("yr.exe", "yara-x.exe")
+if ($yrBin -and (Test-Path "C:\Tools\yara-rules") -and -not $CheckMode) {
+    $badDir = "C:\Tools\yara-rules\_quarantined"
+    $probeFile = Join-Path $env:TEMP "winre_yr_probe.bin"
+    if (-not (Test-Path $probeFile)) { [IO.File]::WriteAllBytes($probeFile, [byte[]](0x4D, 0x5A)) }
+    Get-ChildItem "C:\Tools\yara-rules" -Filter "*.yar" -File -EA SilentlyContinue | ForEach-Object {
+        $rf = $_
+        if ($rf.Name -eq "APT_CrashOverride.yar") {
+            $txt = Get-Content $rf.FullName -Raw -EA SilentlyContinue
+            if ($txt -and $txt -match 'pe\.exports\("Crash"\)\s*&') {
+                $fixed = $txt -replace 'pe\.exports\("Crash"\)\s*&', '(pe.exports("Crash") != 0) &'
+                Set-Content -Path $rf.FullName -Value $fixed -NoNewline
+            }
+        }
+        & $yrBin scan $rf.FullName $probeFile 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            New-Item -ItemType Directory -Force -Path $badDir | Out-Null
+            Move-Item -Path $rf.FullName -Destination (Join-Path $badDir $rf.Name) -Force -EA SilentlyContinue
+            Warn "quarantined invalid yara-x rule -> $($rf.Name)"
+        }
+    }
+    Remove-Item $probeFile -Force -EA SilentlyContinue
+}
+# Stage pdfid.py (DidierStevens, Py3) when provided in C:\Tools-staged\peepdf
+if (-not (Test-Path "C:\Tools\peepdf\pdfid.py") -and (Test-Path "C:\Tools-staged\peepdf\pdfid.py")) {
+    Act "install staged pdfid.py -> C:\Tools\peepdf\pdfid.py"
+    if (-not $CheckMode) {
+        New-Item -ItemType Directory -Force -Path "C:\Tools\peepdf" | Out-Null
+        Copy-Item "C:\Tools-staged\peepdf\pdfid.py" "C:\Tools\peepdf\pdfid.py" -Force
+    }
+}
+if (-not (Test-Path "C:\Tools\peepdf\pdfid.py")) {
+    Info "pdfid.py absent (WinRE built-in pure-Python PDF structural parser remains active)"
+}
 foreach ($t in @(
         @("capa (REQUIRED free; pip fallback auto-used)", @("C:\Tools\capa\capa.exe"), @("capa.exe")),
         @("capa-rules dir (REQUIRED free; mandiant/capa-rules)", @("C:\Tools\capa-rules"), @()),
@@ -1069,6 +1104,41 @@ if (-not (Test-Path "C:\Tools\yara-rules") -and (Test-Path "C:\Tools-staged\yara
         New-Item -ItemType Directory -Force -Path "C:\Tools\yara-rules" | Out-Null
         Copy-Item "C:\Tools-staged\yara-rules\*" "C:\Tools\yara-rules" -Recurse -Force
     }
+}
+# Quarantine YARA rules that fail yara-x strict typing (e.g. APT_CrashOverride.yar)
+$yrBin = Resolve-Tool @("C:\Tools\yr\yr.exe", "C:\Tools\yara-x\yr.exe") @("yr.exe", "yara-x.exe")
+if ($yrBin -and (Test-Path "C:\Tools\yara-rules") -and -not $CheckMode) {
+    $badDir = "C:\Tools\yara-rules\_quarantined"
+    $probeFile = Join-Path $env:TEMP "winre_yr_probe.bin"
+    if (-not (Test-Path $probeFile)) { [IO.File]::WriteAllBytes($probeFile, [byte[]](0x4D, 0x5A)) }
+    Get-ChildItem "C:\Tools\yara-rules" -Filter "*.yar" -File -EA SilentlyContinue | ForEach-Object {
+        $rf = $_
+        if ($rf.Name -eq "APT_CrashOverride.yar") {
+            $txt = Get-Content $rf.FullName -Raw -EA SilentlyContinue
+            if ($txt -and $txt -match 'pe\.exports\("Crash"\)\s*&') {
+                $fixed = $txt -replace 'pe\.exports\("Crash"\)\s*&', '(pe.exports("Crash") != 0) &'
+                Set-Content -Path $rf.FullName -Value $fixed -NoNewline
+            }
+        }
+        & $yrBin scan $rf.FullName $probeFile 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            New-Item -ItemType Directory -Force -Path $badDir | Out-Null
+            Move-Item -Path $rf.FullName -Destination (Join-Path $badDir $rf.Name) -Force -EA SilentlyContinue
+            Warn "quarantined invalid yara-x rule -> $($rf.Name)"
+        }
+    }
+    Remove-Item $probeFile -Force -EA SilentlyContinue
+}
+# Stage pdfid.py (DidierStevens, Py3) when provided in C:\Tools-staged\peepdf
+if (-not (Test-Path "C:\Tools\peepdf\pdfid.py") -and (Test-Path "C:\Tools-staged\peepdf\pdfid.py")) {
+    Act "install staged pdfid.py -> C:\Tools\peepdf\pdfid.py"
+    if (-not $CheckMode) {
+        New-Item -ItemType Directory -Force -Path "C:\Tools\peepdf" | Out-Null
+        Copy-Item "C:\Tools-staged\peepdf\pdfid.py" "C:\Tools\peepdf\pdfid.py" -Force
+    }
+}
+if (-not (Test-Path "C:\Tools\peepdf\pdfid.py")) {
+    Info "pdfid.py absent (WinRE built-in pure-Python PDF structural parser remains active)"
 }
 foreach ($t in @(@("FakeNet-NG (REQUIRED free)", @("C:\Tools\fakenet\fakenet3.5\fakenet.exe"), @("fakenet.exe")),
                  @("Procmon (REQUIRED free)", @("C:\Tools\sysinternals\Procmon64.exe"), @("Procmon64.exe")),

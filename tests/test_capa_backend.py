@@ -89,7 +89,8 @@ def test_malcat_capa_keeps_the_standalone_output_contract(monkeypatch):
     out = fst.capa("C:/samples/x.exe")
 
     cap = out["capabilities"][0]
-    assert set(cap) >= {"name", "mastrust", "attack", "count"}
+    assert set(cap) >= {"name", "attack", "count"}
+    assert "mastrust" not in cap
     assert cap["name"] == "read file on Windows"
     # 'Tactic::Technique [T1083]' -> 'Tactic:Technique' (the capa contract)
     assert cap["attack"] == ["Discovery:File and Directory Discovery"]

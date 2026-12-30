@@ -87,8 +87,11 @@ def test_ida_partial_tmp_is_not_promoted_on_failure_or_timeout(tmp_path,
 
     sample = tmp_path / "sample.exe"
     sample.write_bytes(b"MZ" + b"\x00" * 64)
-    i64 = sample.with_suffix(sample.suffix + ".i64")
+    cache_dir = tmp_path / "ida_cache"
+    monkeypatch.setattr(ida, "IDA_CACHE_DIR", cache_dir)
+    i64 = ida._isolated_i64_path(sample)
     tmp_i64 = i64.with_name(i64.name + ".tmp.i64")
+    legacy_i64 = sample.with_suffix(sample.suffix + ".i64")
 
     def make_fake(rc):
         def fake(cmd, timeout, **kw):
@@ -103,16 +106,17 @@ def test_ida_partial_tmp_is_not_promoted_on_failure_or_timeout(tmp_path,
     monkeypatch.setattr(ida, "run_bounded", make_fake(1))
     res = ida.ensure_i64(sample)
     assert res["ok"] is False
-    assert not i64.exists() and not tmp_i64.exists(), (
+    assert not i64.exists() and not tmp_i64.exists() and not legacy_i64.exists(), (
         "failed idat left/promoted a partial .i64")
 
-    # Success atomically renames the temp database.
+    # Success atomically renames the temp database into the isolated cache dir.
     monkeypatch.setattr(ida, "run_bounded", make_fake(0))
     res = ida.ensure_i64(sample)
-    assert res["ok"] is True and i64.is_file() and not tmp_i64.exists()
+    assert res["ok"] is True and i64.is_file() and not tmp_i64.exists() and not legacy_i64.exists()
 
     # Same atomicity contract in the other IDA wrapper.
     i64.unlink()
+    monkeypatch.setenv("WINRE_IDA_CACHE", str(cache_dir))
     monkeypatch.setattr(fq, "_find_ida_exe", lambda name: "idat.exe")
     monkeypatch.setattr(fq, "_ida_edition_note", lambda: {"edition": "pro"})
     monkeypatch.setattr(fq, "run_bounded", make_fake(1))

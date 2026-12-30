@@ -122,6 +122,51 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
                 add("domains", domain, source_ref)
 
     q = (quick or {}).get("evidence") or {}
+    # Also merge deep-stage history outputs for ioc_extract / script_decode /
+    # peepdf_analyze / olevba_analyze so URLs recovered during deep triage
+    # survive cleanly into iocs.json.
+    deep_by_tool: dict[str, tuple[dict, str]] = {}
+    for h_idx, h in enumerate(((deep or {}).get("agent") or {}).get("history") or []):
+        res = h.get("result")
+        tname = h.get("tool")
+        if isinstance(res, dict) and tname:
+            deep_by_tool[str(tname)] = (res, f"deep/deep.json#$.agent.history[{h_idx}].result")
+
+    # OSS/schema/code-identifier filter matching kb_gap_tools.ioc_extract
+    _extra_benign_doms = {
+        "ns.adobe.com", "adobe.com", "purl.org", "gnu.org", "www.gnu.org",
+        "xiph.org", "wiki.xiph.org", "translationproject.org", "openssl.org",
+        "crates.io", "index.crates.io", "system.io",
+    }
+    _garbage_dom_re = re.compile(
+        r"(?:^inf-inf\.|\.bat\.cmd\.com$|\.exe\.dll$|^eq\.io$)", re.I)
+
+    def _ioc_host_ok(val: str) -> bool:
+        low = str(val or "").strip().lower()
+        m_h = re.match(r"https?://([^/:?#]+)", low)
+        host = m_h.group(1) if m_h else low
+        if host in _extra_benign_doms or any(host.endswith("." + d) for d in _extra_benign_doms):
+            return False
+        if _garbage_dom_re.search(host):
+            return False
+        if is_background_host(val):
+            return False
+        return True
+
+    def _ioc_ip_ok(ip: str) -> bool:
+        parts = ip.split(":")[0].split(".")
+        if len(parts) != 4:
+            return False
+        try:
+            a, b, c, d = (int(p) for p in parts)
+        except ValueError:
+            return False
+        if a in (0, 10, 127) or a >= 224 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31):
+            return False
+        if (c == 0 and d == 0) or (a <= 20 and b <= 30 and c == 0):
+            return False
+        return True
+
     mal = q.get("malcat") or {}
     for index, value in enumerate(mal.get("strings") or []):
         if isinstance(value, str):
@@ -139,11 +184,49 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
                       f"quick/quick.json#$.evidence.xor_string_search.candidates[{index}].string")
     version_info = (q.get("pe") or {}).get("version_info") or {}
     if isinstance(version_info, dict):
-        # The compact metadata object preserves exact fields while avoiding
-        # invalid JSON-path expressions for arbitrary version-info keys.
         source_ref = "quick/quick.json#$.evidence.pe.version_info"
         for key, value in version_info.items():
             scan_text(f"{key}={value}", source_ref)
+
+    # Wire filtered ioc_extract, script_decode, peepdf_analyze, and olevba_analyze
+    # (from quick evidence OR deep history) directly into iocs.json.
+    def _ingest_tool_iocs(tkey: str) -> None:
+        obj = q.get(tkey)
+        ref_base = f"quick/quick.json#$.evidence.{tkey}"
+        if not isinstance(obj, dict) and tkey in deep_by_tool:
+            obj, ref_base = deep_by_tool[tkey]
+        if not isinstance(obj, dict):
+            return
+        if tkey == "ioc_extract":
+            for i_u, u in enumerate(obj.get("urls") or []):
+                if isinstance(u, str) and _ioc_host_ok(u):
+                    add("urls", u, f"{ref_base}.urls[{i_u}]")
+            for i_d, dom in enumerate(obj.get("domains") or []):
+                if isinstance(dom, str) and _ioc_host_ok(dom):
+                    add("domains", dom.lower(), f"{ref_base}.domains[{i_d}]")
+            for i_ip, ip in enumerate(obj.get("ips") or []):
+                if isinstance(ip, str) and _ioc_ip_ok(ip):
+                    add("ips", ip, f"{ref_base}.ips[{i_ip}]")
+            for i_e, em in enumerate(obj.get("emails") or []):
+                if isinstance(em, str) and "@" in em and _ioc_host_ok(em.split("@")[-1]):
+                    add("emails", em.lower(), f"{ref_base}.emails[{i_e}]")
+        elif tkey == "script_decode":
+            emb = obj.get("embedded") or {}
+            for i_u, u in enumerate(emb.get("urls") or []):
+                if isinstance(u, str) and _ioc_host_ok(u):
+                    add("urls", u, f"{ref_base}.embedded.urls[{i_u}]")
+        elif tkey == "peepdf_analyze":
+            for i_u, u in enumerate(obj.get("urls") or []):
+                if isinstance(u, str) and _ioc_host_ok(u):
+                    add("urls", u, f"{ref_base}.urls[{i_u}]")
+        elif tkey == "olevba_analyze":
+            for i_u, u in enumerate(obj.get("iocs") or []):
+                if isinstance(u, str):
+                    if u.lower().startswith(("http://", "https://")) and _ioc_host_ok(u):
+                        add("urls", u, f"{ref_base}.iocs[{i_u}]")
+
+    for _tk in ("ioc_extract", "script_decode", "peepdf_analyze", "olevba_analyze"):
+        _ingest_tool_iocs(_tk)
 
     limits = {"urls": 80, "ips": 80, "domains": 80, "emails": 40,
               "file_paths": 60, "mutexes": 40, "registry_keys": 40,
@@ -193,7 +276,8 @@ def extract_iocs(quick: dict, deep: dict, dynamic: dict | None) -> dict:
         "indicators": indicators,
         "network_observations": network_observations,
         "sources": ["malcat_strings", "floss_decoded_strings", "strings_tool",
-                    "xor_string_search", "pe_version_info"],
+                    "xor_string_search", "pe_version_info", "ioc_extract",
+                    "script_decode", "peepdf_analyze", "olevba_analyze"],
         "excluded_sources": ["agent_llm_narrative", "vm_wide_packet_capture"],
     }
     return result
